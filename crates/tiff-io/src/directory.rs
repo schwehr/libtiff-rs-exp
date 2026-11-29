@@ -400,6 +400,25 @@ impl TiffDirectory {
         }
     }
 
+    pub(crate) fn clear_tracked(&mut self, tracker: &mut AllocTracker) {
+        self.release_tracked(tracker);
+        self.tags.clear();
+        self.custom_tags.clear();
+        self.dirty = false;
+        self.non_strile_dirty = false;
+        self.strile_dirty = false;
+        self.subifd_remaining = 0;
+        self.strip_offsets = None;
+        self.strip_byte_counts = None;
+        self.strile_offsets_loc = None;
+        self.strile_bytecounts_loc = None;
+        self.is_strip_chopped = false;
+        self.is_tiled = false;
+        self.defer_strile_writing = false;
+        self.on_disk_entry_capacity = None;
+        self.on_disk_slots.clear();
+    }
+
     /// Returns a shared map of all non-strile tags stored in this directory.
     pub fn tags(&self) -> &BTreeMap<u32, TagValue> {
         &self.tags
@@ -3646,6 +3665,89 @@ impl TiffDocument {
             return Ok(prev_offset);
         }
         self.append_data(data)
+    }
+
+    /// Releases codec state, tracked tag/strile allocations, and all cached fields in the
+    /// current directory (`TIFFFreeDirectory`), leaving registered field descriptors intact.
+    pub fn free_directory(&mut self) {
+        self.codec_hooks.cleanup();
+        self.current_dir.clear_tracked(&mut self.tracker);
+        self.encode_dirty = false;
+    }
+
+    /// Initializes zeroed strip/tile offset and byte-count arrays from current directory geometry
+    /// when unset (`TIFFSetupStrips`).
+    pub fn setup_strips(&mut self) -> TiffResult<()> {
+        let geom = self.geometry()?;
+        let is_tiled = self.is_tiled();
+        let is_unspecified = geom.length == 0
+            && if is_tiled {
+                self.current_dir.tags.contains_key(&TIFFTAG_TILEWIDTH)
+                    || self.current_dir.tags.contains_key(&TIFFTAG_TILELENGTH)
+            } else {
+                self.current_dir.tags.contains_key(&TIFFTAG_ROWSPERSTRIP)
+            };
+        let n_striles_u32 = if is_unspecified {
+            u32::from(geom.samples_per_pixel)
+        } else if is_tiled {
+            geom.number_of_tiles()?
+        } else {
+            geom.number_of_strips()?
+        };
+
+        let elem_bytes = if self.header.is_big_tiff() { 8_u32 } else { 4_u32 };
+        if n_striles_u32 >= 0x8000_0000_u32 / elem_bytes {
+            return Err(TiffError::InvalidArgument {
+                module: Cow::Borrowed("TIFFSetupStrips"),
+                fmt: "Too large Strip/Tile Offsets/ByteCounts arrays",
+            });
+        }
+        // Bounded below 0x2000_0000 so it always fits `usize`.
+        let n_striles = n_striles_u32 as usize;
+
+        load_lazy_strile_if_needed(
+            &mut self.current_dir.strip_offsets,
+            &mut self.current_dir.strip_offsets_tracked,
+            &self.current_dir.strile_offsets_loc,
+            &mut *self.io,
+            self.header.endian,
+            &mut self.tracker,
+        )?;
+        load_lazy_strile_if_needed(
+            &mut self.current_dir.strip_byte_counts,
+            &mut self.current_dir.strip_byte_counts_tracked,
+            &self.current_dir.strile_bytecounts_loc,
+            &mut *self.io,
+            self.header.endian,
+            &mut self.tracker,
+        )?;
+
+        let mut initialized = false;
+        if self.current_dir.strip_offsets.is_none() {
+            let _ = ensure_strile_capacity(
+                &mut self.current_dir.strip_offsets,
+                &mut self.current_dir.strip_offsets_tracked,
+                &mut self.current_dir.strile_offsets_loc,
+                n_striles,
+                &mut self.tracker,
+            )?;
+            initialized = true;
+        }
+        if self.current_dir.strip_byte_counts.is_none() {
+            let _ = ensure_strile_capacity(
+                &mut self.current_dir.strip_byte_counts,
+                &mut self.current_dir.strip_byte_counts_tracked,
+                &mut self.current_dir.strile_bytecounts_loc,
+                n_striles,
+                &mut self.tracker,
+            )?;
+            initialized = true;
+        }
+        if initialized {
+            self.current_dir.dirty = true;
+            self.current_dir.strile_dirty = true;
+        }
+        Ok(())
     }
 
     #[cfg(test)]

@@ -513,6 +513,16 @@ impl TiffPipeline {
         self.doc.checkpoint_directory()
     }
 
+    /// Releases cached decode/encode buffers, codec state, tracked directory memory, and
+    /// current directory fields without resetting base registry defaults (`TIFFFreeDirectory`).
+    pub fn free_directory(&mut self) {
+        if let Some(sb) = self.scanline_buf.take() {
+            self.doc.tracker_mut().record_free(sb.tracked_bytes);
+        }
+        self.reset_pipeline_cache();
+        self.doc.free_directory();
+    }
+
     /// Flushes buffered data and rewrites the active IFD (`TIFFRewriteDirectory`).
     pub fn rewrite_directory(&mut self) -> TiffResult<()> {
         self.flush_dirty_write_scanline()?;
@@ -737,6 +747,66 @@ impl TiffPipeline {
             0,
         );
         self.read_encoded_chunk(tile, sample, &snap, &chunk, caps, out)
+    }
+
+    /// Decodes caller-supplied raw compressed bytes in `inbuf` for `strile` into `outbuf`
+    /// without consulting strile offset/byte-count arrays (`TIFFReadFromUserBuffer`).
+    ///
+    /// If the active codec does not handle `FillOrder` natively and `FillOrder = LSB2MSB`, bits in
+    /// `inbuf` are reversed before decoding and restored afterward on both success and error.
+    /// `outbuf` is zero-filled whenever an error occurs.
+    pub fn read_from_user_buffer(
+        &mut self,
+        strile: u32,
+        inbuf: &mut [u8],
+        outbuf: &mut [u8],
+    ) -> TiffResult<usize> {
+        let res = (|| -> TiffResult<usize> {
+            let is_tiled = self.doc.is_tiled();
+            let (geom, _) = self.prepare_strile_io(is_tiled, strile, false)?;
+            let (chunk_width, rows, sample) = if is_tiled {
+                Self::tile_chunk_params(&geom, strile)?
+            } else {
+                let (rows, sample) = Self::strip_rows_and_sample(&geom, strile);
+                (geom.width, rows, sample)
+            };
+            let (snap, layout, caps) =
+                self.prepare_chunk_io(&geom, chunk_width, rows, is_tiled, false)?;
+            let label = if is_tiled { "Tile decode" } else { "Strip decode" };
+            let target_len =
+                Self::resolve_decode_target_len(&snap, &layout, caps, label, outbuf.len())?;
+            self.guard.check_output(inbuf.len(), target_len as u64)?;
+            let chunk = ChunkInfo::from_snapshot(
+                u64::from(strile),
+                &snap,
+                chunk_width,
+                rows,
+                layout.row_bytes,
+                target_len,
+                0,
+            );
+            let reverse_fill = !caps.handles_fill_order && snap.fill_order == FILLORDER_LSB2MSB;
+            if reverse_fill {
+                reverse_bits(inbuf);
+            }
+            let decode_res = self.decode_compressed_slice(
+                strile,
+                sample,
+                &snap,
+                &chunk,
+                caps,
+                inbuf,
+                outbuf,
+            );
+            if reverse_fill {
+                reverse_bits(inbuf);
+            }
+            decode_res
+        })();
+        if res.is_err() {
+            outbuf.fill(0);
+        }
+        res
     }
 
     /// Encodes `data` for `tile`, writes it to the stream, and updates `TileOffsets`/`TileByteCounts`.
@@ -1529,6 +1599,69 @@ impl TiffPipeline {
         Ok((offset, compressed_len))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn decode_compressed_slice(
+        &mut self,
+        strile: u32,
+        sample: u16,
+        snap: &CodecDirSnapshot,
+        chunk: &ChunkInfo,
+        caps: CodecCaps,
+        compressed: &[u8],
+        out: &mut [u8],
+    ) -> TiffResult<usize> {
+        let target_len = chunk.expected_decoded_bytes;
+        let max_ratio_override = self.max_ratio_override;
+        let decode_res = (|| -> TiffResult<usize> {
+            let decoded = self.with_adapter_mut(snap.compression, &mut |adapter, io_ctx| {
+                if let Some(max_ratio) = max_ratio_override {
+                    adapter.inner_mut().set_max_ratio(max_ratio);
+                }
+                invoke_codec_decode(
+                    adapter.inner_mut(),
+                    compressed,
+                    &mut out[..target_len],
+                    sample,
+                    snap,
+                    chunk,
+                    io_ctx.tracker(),
+                )
+            })?;
+
+            if decoded > target_len {
+                return Err(TiffError::Codec {
+                    scheme: snap.compression,
+                    message: format!(
+                        "Decoded byte count {decoded} exceeds target buffer length {target_len} for strile {strile}"
+                    ),
+                });
+            }
+            if target_len > 0 && decoded < target_len {
+                out[decoded..target_len].fill(0);
+                return Err(TiffError::Codec {
+                    scheme: snap.compression,
+                    message: format!(
+                        "Short decoded strile {strile}: got {decoded} of {target_len} bytes"
+                    ),
+                });
+            }
+
+            if caps.applies_generic_predictor && snap.predictor != PREDICTOR_NONE {
+                let pred_chunk = predictor_chunk(chunk, caps.native_endian_user_buf);
+                let pred = PredictorContext::from_chunk(snap.predictor, &pred_chunk)?;
+                pred.decode_chunk(&mut out[..decoded], self.doc.tracker_mut())?;
+            } else if self.doc.is_byte_swapped() && !caps.native_endian_user_buf {
+                swab_samples_in_place(&mut out[..decoded], chunk.bits_per_sample);
+            }
+            Ok(decoded)
+        })();
+
+        if decode_res.is_err() {
+            out[..target_len].fill(0);
+        }
+        decode_res
+    }
+
     fn read_encoded_chunk_inner(
         &mut self,
         target: (u32, u16),
@@ -1565,49 +1698,15 @@ impl TiffPipeline {
             if !caps.handles_fill_order && snap.fill_order == FILLORDER_LSB2MSB {
                 reverse_bits(&mut compressed[..compressed_len]);
             }
-
-            let max_ratio_override = self.max_ratio_override;
-            let decoded = self.with_adapter_mut(snap.compression, &mut |adapter, io_ctx| {
-                if let Some(max_ratio) = max_ratio_override {
-                    adapter.inner_mut().set_max_ratio(max_ratio);
-                }
-                invoke_codec_decode(
-                    adapter.inner_mut(),
-                    &compressed[..compressed_len],
-                    &mut out[..target_len],
-                    sample,
-                    snap,
-                    chunk,
-                    io_ctx.tracker(),
-                )
-            })?;
-
-            if decoded > target_len {
-                return Err(TiffError::Codec {
-                    scheme: snap.compression,
-                    message: format!(
-                        "Decoded byte count {decoded} exceeds target buffer length {target_len} for strile {strile}"
-                    ),
-                });
-            }
-            if target_len > 0 && decoded < target_len {
-                out[decoded..target_len].fill(0);
-                return Err(TiffError::Codec {
-                    scheme: snap.compression,
-                    message: format!(
-                        "Short decoded strile {strile}: got {decoded} of {target_len} bytes"
-                    ),
-                });
-            }
-
-            if caps.applies_generic_predictor && snap.predictor != PREDICTOR_NONE {
-                let pred_chunk = predictor_chunk(chunk, caps.native_endian_user_buf);
-                let pred = PredictorContext::from_chunk(snap.predictor, &pred_chunk)?;
-                pred.decode_chunk(&mut out[..decoded], self.doc.tracker_mut())?;
-            } else if self.doc.is_byte_swapped() && !caps.native_endian_user_buf {
-                swab_samples_in_place(&mut out[..decoded], chunk.bits_per_sample);
-            }
-            Ok(decoded)
+            self.decode_compressed_slice(
+                strile,
+                sample,
+                snap,
+                chunk,
+                caps,
+                &compressed[..compressed_len],
+                out,
+            )
         })();
 
         self.doc.tracker_mut().record_free(compressed_len);

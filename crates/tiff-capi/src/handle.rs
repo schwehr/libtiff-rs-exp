@@ -1,0 +1,1292 @@
+/*
+ * Copyright (c) 1988-1997 Sam Leffler
+ * Copyright (c) 1991-1997 Silicon Graphics, Inc.
+ *
+ * Permission to use, copy, modify, distribute, and sell this software and
+ * its documentation for any purpose is hereby granted without fee, provided
+ * that (i) the above copyright notices and this permission notice appear in
+ * all copies of the software and related documentation, and (ii) the names of
+ * Sam Leffler and Silicon Graphics may not be used in any advertising or
+ * publicity relating to the software without the specific, prior written
+ * permission of Sam Leffler and Silicon Graphics.
+ *
+ * THE SOFTWARE IS PROVIDED "AS-IS" AND WITHOUT WARRANTY OF ANY KIND,
+ * EXPRESS, IMPLIED OR OTHERWISE, INCLUDING WITHOUT LIMITATION, ANY
+ * WARRANTY OF MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
+ *
+ * IN NO EVENT SHALL SAM LEFFLER OR SILICON GRAPHICS BE LIABLE FOR ANY
+ * SPECIAL, INCIDENTAL, INDIRECT OR CONSEQUENTIAL DAMAGES OF ANY KIND,
+ * OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+ * WHETHER OR NOT ADVISED OF THE POSSIBILITY OF DAMAGE, AND ON ANY THEORY OF
+ * LIABILITY, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE
+ * OF THIS SOFTWARE.
+ */
+
+//! Shared C ABI layout definitions, opaque [`TiffHandle`] (`TIFF`), arena/cache helpers,
+//! client I/O and diagnostic adapters, and `catch_unwind` FFI guards for `tiff-capi`.
+
+use std::cell::{Cell, RefCell, UnsafeCell};
+use std::collections::BTreeMap;
+use std::ffi::{c_char, c_int, c_long, c_uchar, c_ushort, c_void, CStr, CString};
+use std::io;
+use std::mem::{align_of, offset_of, size_of};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use tiff_core::alloc::OpenOptions;
+use tiff_core::color::{CieLabToRgb, TiffDisplay};
+use tiff_core::error::{DiagArg, Diagnostic, TiffError, TiffResult};
+use tiff_core::tags::TiffDataType;
+use tiff_io::field::{FieldDescriptor, FieldInfo, FieldRegistry};
+use tiff_io::stream::{ClientIoOps, DiagnosticHandler, SeekOrigin};
+use tiff_codecs::TiffPipeline;
+
+#[cfg(test)]
+#[path = "handle_tests.rs"]
+mod handle_tests;
+
+/// Opaque client stream handle (`thandle_t`).
+pub type ThandleT = *mut c_void;
+/// Signed byte-count type matching C `tmsize_t` (`ptrdiff_t` / `ssize_t`).
+pub type TmsizeT = isize;
+/// Unsigned 64-bit stream offset type matching C `toff_t` (`uint64_t`).
+pub type ToffT = u64;
+
+/// C `TIFFReadWriteProc` callback signature.
+pub type TIFFReadWriteProc = Option<unsafe extern "C" fn(ThandleT, *mut c_void, TmsizeT) -> TmsizeT>;
+/// C `TIFFSeekProc` callback signature.
+pub type TIFFSeekProc = Option<unsafe extern "C" fn(ThandleT, ToffT, c_int) -> ToffT>;
+/// C `TIFFCloseProc` callback signature.
+pub type TIFFCloseProc = Option<unsafe extern "C" fn(ThandleT) -> c_int>;
+/// C `TIFFSizeProc` callback signature.
+pub type TIFFSizeProc = Option<unsafe extern "C" fn(ThandleT) -> ToffT>;
+/// C `TIFFMapFileProc` callback signature.
+pub type TIFFMapFileProc =
+    Option<unsafe extern "C" fn(ThandleT, *mut *mut c_void, *mut ToffT) -> c_int>;
+/// C `TIFFUnmapFileProc` callback signature.
+pub type TIFFUnmapFileProc = Option<unsafe extern "C" fn(ThandleT, *mut c_void, ToffT)>;
+/// C `TIFFExtendProc` callback signature.
+pub type TIFFExtendProc = Option<unsafe extern "C" fn(*mut TiffHandle)>;
+
+/// C `TIFFErrorHandler` callback signature (opaque `va_list` pointer forwarded from C).
+pub type TIFFErrorHandler =
+    Option<unsafe extern "C" fn(*const c_char, *const c_char, *mut c_void)>;
+/// C `TIFFErrorHandlerExt` callback signature.
+pub type TIFFErrorHandlerExt =
+    Option<unsafe extern "C" fn(ThandleT, *const c_char, *const c_char, *mut c_void)>;
+/// C `TIFFErrorHandlerExtR` callback signature.
+pub type TIFFErrorHandlerExtR = Option<
+    unsafe extern "C" fn(*mut TiffHandle, *mut c_void, *const c_char, *const c_char, *mut c_void) -> c_int,
+>;
+
+/// C `TIFFVSetMethod` callback signature.
+pub type TIFFVSetMethod =
+    Option<unsafe extern "C" fn(*mut TiffHandle, u32, *mut c_void) -> c_int>;
+/// C `TIFFVGetMethod` callback signature.
+pub type TIFFVGetMethod =
+    Option<unsafe extern "C" fn(*mut TiffHandle, u32, *mut c_void) -> c_int>;
+/// C `TIFFPrintMethod` callback signature (`FILE *` represented opaquely).
+pub type TIFFPrintMethod = Option<unsafe extern "C" fn(*mut TiffHandle, *mut c_void, c_long)>;
+/// C `TIFFInitMethod` codec initialization callback signature.
+pub type TIFFInitMethod = Option<unsafe extern "C" fn(*mut TiffHandle, c_int) -> c_int>;
+
+/// C `tileContigRoutine` RGBA put callback signature.
+pub type TileContigRoutine = Option<
+    unsafe extern "C" fn(
+        *mut CTiffRgbaImage,
+        *mut u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        i32,
+        i32,
+        *mut u8,
+    ),
+>;
+/// C `tileSeparateRoutine` RGBA put callback signature.
+pub type TileSeparateRoutine = Option<
+    unsafe extern "C" fn(
+        *mut CTiffRgbaImage,
+        *mut u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        i32,
+        i32,
+        *mut u8,
+        *mut u8,
+        *mut u8,
+        *mut u8,
+    ),
+>;
+/// C `TIFFRGBAImage::get` callback signature.
+pub type RgbaGetRoutine =
+    Option<unsafe extern "C" fn(*mut CTiffRgbaImage, *mut u32, u32, u32) -> c_int>;
+
+/// Display characteristics struct (`TIFFDisplay`).
+pub type CTiffDisplay = TiffDisplay;
+/// CIE L*a*b* to RGB conversion tables (`TIFFCIELabToRGB`).
+pub type CTiffCieLabToRgb = CieLabToRgb;
+
+/// YCbCr-to-RGB conversion lookup-table pointers (`TIFFYCbCrToRGB`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CTiffYCbCrToRgb {
+    /// Clamped range table pointer shifted by `+256`.
+    pub clamptab: *mut u8,
+    /// Cr -> R lookup table pointer (`256` entries).
+    pub cr_r_tab: *mut c_int,
+    /// Cb -> B lookup table pointer (`256` entries).
+    pub cb_b_tab: *mut c_int,
+    /// Cr -> G fixed-point lookup table pointer (`256` entries).
+    pub cr_g_tab: *mut i32,
+    /// Cb -> G fixed-point lookup table pointer (`256` entries).
+    pub cb_g_tab: *mut i32,
+    /// Y luminance lookup table pointer (`256` entries).
+    pub y_tab: *mut i32,
+}
+
+/// Union `TIFFRGBAImage::put`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union CTiffRgbaPutUnion {
+    /// Generic opaque put pointer.
+    pub any: Option<unsafe extern "C" fn(*mut CTiffRgbaImage)>,
+    /// Packed/contiguous strip/tile put routine.
+    pub contig: TileContigRoutine,
+    /// Separate-plane strip/tile put routine.
+    pub separate: TileSeparateRoutine,
+}
+
+/// Public C ABI RGBA image reader state (`TIFFRGBAImage`).
+#[repr(C)]
+pub struct CTiffRgbaImage {
+    /// Underlying TIFF handle.
+    pub tif: *mut TiffHandle,
+    /// Non-zero to abort immediately on decode errors.
+    pub stoponerr: c_int,
+    /// Non-zero when planar config is contiguous.
+    pub is_contig: c_int,
+    /// Alpha type constant (`EXTRASAMPLE_*`).
+    pub alpha: c_int,
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image length in pixels.
+    pub height: u32,
+    /// Bits per sample.
+    pub bitspersample: u16,
+    /// Samples per pixel.
+    pub samplesperpixel: u16,
+    /// Source orientation tag value.
+    pub orientation: u16,
+    /// Requested target orientation tag value.
+    pub req_orientation: u16,
+    /// Photometric interpretation tag value.
+    pub photometric: u16,
+    /// Red palette colormap pointer.
+    pub redcmap: *mut u16,
+    /// Green palette colormap pointer.
+    pub greencmap: *mut u16,
+    /// Blue palette colormap pointer.
+    pub bluecmap: *mut u16,
+    /// Image read-and-convert entry routine.
+    pub get: RgbaGetRoutine,
+    /// Strip/tile pixel packing callback union.
+    pub put: CTiffRgbaPutUnion,
+    /// Optional sample remapping LUT.
+    pub map: *mut u8,
+    /// Optional bilevel 1-to-8 lookup table.
+    pub bwmap: *mut *mut u32,
+    /// Optional palette lookup table.
+    pub palmap: *mut *mut u32,
+    /// Optional YCbCr conversion table block.
+    pub ycbcr: *mut CTiffYCbCrToRgb,
+    /// Optional CIE Lab conversion table block.
+    pub cielab: *mut CTiffCieLabToRgb,
+    /// Optional unassociated-to-associated alpha LUT.
+    pub ua_to_aa: *mut u8,
+    /// Optional 16-to-8 sample scaling LUT.
+    pub bitdepth16_to_8: *mut u8,
+    /// Row offset adjustment (`-width`, `0`, etc.).
+    pub row_offset: c_int,
+    /// Column offset adjustment.
+    pub col_offset: c_int,
+}
+
+/// Registered compression codec entry (`TIFFCodec`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CTiffCodec {
+    /// Human-readable codec name.
+    pub name: *const c_char,
+    /// TIFF compression tag scheme (`COMPRESSION_*`).
+    pub scheme: u16,
+    /// Codec init callback pointer.
+    pub init: TIFFInitMethod,
+}
+
+/// Tag method dispatch table (`TIFFTagMethods`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CTiffTagMethods {
+    /// Tag setter callback.
+    pub vsetfield: TIFFVSetMethod,
+    /// Tag getter callback.
+    pub vgetfield: TIFFVGetMethod,
+    /// Directory printer callback.
+    pub printdir: TIFFPrintMethod,
+}
+
+#[allow(improper_ctypes)]
+extern "C" {
+    fn libtiff_rs_default_vsetfield(tif: *mut TiffHandle, tag: u32, ap: *mut c_void) -> c_int;
+    fn libtiff_rs_default_vgetfield(tif: *mut TiffHandle, tag: u32, ap: *mut c_void) -> c_int;
+    fn libtiff_rs_default_printdir(tif: *mut TiffHandle, fd: *mut c_void, flags: c_long);
+    fn libtiff_rs_dispatch_diag(
+        is_error: c_int,
+        tif: *mut TiffHandle,
+        clientdata: ThandleT,
+        ext_handler: TIFFErrorHandlerExtR,
+        ext_user_data: *mut c_void,
+        module: *const c_char,
+        fmt: *const c_char,
+        argc: u32,
+        kinds: *const u32,
+        ivals: *const u64,
+        dvals: *const f64,
+        svals: *const *const c_char,
+    );
+}
+
+impl Default for CTiffTagMethods {
+    fn default() -> Self {
+        Self {
+            vsetfield: Some(libtiff_rs_default_vsetfield),
+            vgetfield: Some(libtiff_rs_default_vgetfield),
+            printdir: Some(libtiff_rs_default_printdir),
+        }
+    }
+}
+
+/// Legacy caller-extensible field descriptor (`TIFFFieldInfo`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CTiffFieldInfo {
+    /// Numeric tag identifier.
+    pub field_tag: u32,
+    /// Expected element count on read (`TIFF_VARIABLE`, `TIFF_SPP`, etc.).
+    pub field_readcount: i16,
+    /// Expected element count on write.
+    pub field_writecount: i16,
+    /// Canonical `TIFFDataType`.
+    pub field_type: c_int,
+    /// Field presence bit (`FIELD_*`).
+    pub field_bit: c_ushort,
+    /// Whether modifiable while writing.
+    pub field_oktochange: c_uchar,
+    /// Whether `TIFFSetField`/`TIFFGetField` passes explicit count.
+    pub field_passcount: c_uchar,
+    /// NUL-terminated ASCII field name.
+    pub field_name: *const c_char,
+}
+
+impl CTiffFieldInfo {
+    /// Converts a C `TIFFFieldInfo` entry into an internal [`FieldInfo`].
+    ///
+    /// # Safety
+    ///
+    /// `self.field_name`, if non-null, must point to a valid NUL-terminated C string.
+    pub unsafe fn to_field_info(&self) -> TiffResult<FieldInfo> {
+        let raw_type = u16::try_from(self.field_type).map_err(|_| {
+            TiffError::invalid_argument(
+                "TIFFMergeFieldInfo",
+                "Invalid TIFFDataType in TIFFFieldInfo in %s",
+            )
+        })?;
+        let Some(field_type) = TiffDataType::from_u16(raw_type) else {
+            return Err(TiffError::invalid_argument(
+                "TIFFMergeFieldInfo",
+                "Unknown TIFFDataType in TIFFFieldInfo in %s",
+            ));
+        };
+        let name = if self.field_name.is_null() {
+            format!("Tag {}", self.field_tag)
+        } else {
+            // SAFETY: Caller guarantees `field_name` is non-null and NUL-terminated.
+            let cstr = unsafe { CStr::from_ptr(self.field_name) };
+            cstr.to_string_lossy().into_owned()
+        };
+        Ok(FieldInfo {
+            tag: self.field_tag,
+            read_count: self.field_readcount,
+            write_count: self.field_writecount,
+            field_type,
+            field_bit: self.field_bit,
+            ok_to_change: self.field_oktochange != 0,
+            pass_count: self.field_passcount != 0,
+            name,
+        })
+    }
+}
+
+/// Full field metadata descriptor (`TIFFField`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CTiffField {
+    /// Numeric tag identifier.
+    pub field_tag: u32,
+    /// Expected element count on read.
+    pub field_readcount: i16,
+    /// Expected element count on write.
+    pub field_writecount: i16,
+    /// Canonical `TIFFDataType`.
+    pub field_type: c_int,
+    /// Non-zero when synthesized anonymously.
+    pub field_anonymous: u32,
+    /// Varargs set/get type convention (`TIFFSetGetFieldType`).
+    pub set_get_field_type: c_int,
+    /// Field presence bit (`FIELD_*`).
+    pub field_bit: c_ushort,
+    /// Whether modifiable while writing.
+    pub field_oktochange: c_uchar,
+    /// Whether varargs passes explicit count.
+    pub field_passcount: c_uchar,
+    /// NUL-terminated ASCII field name.
+    pub field_name: *const c_char,
+    /// Child sub-IFD field table, or null.
+    pub field_subfields: *mut CTiffFieldArray,
+}
+
+/// Array of [`CTiffField`] descriptors (`TIFFFieldArray`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CTiffFieldArray {
+    /// Array category (`TIFFFieldArrayType`: `0=Image`, `1=Exif`, `2=Gps`, `3=Other`).
+    pub array_type: c_int,
+    /// Allocated capacity (`0` for static arrays).
+    pub allocated_size: u32,
+    /// Number of valid field descriptors in `fields`.
+    pub count: u32,
+    /// Pointer to `count` contiguous `TIFFField` entries.
+    pub fields: *mut CTiffField,
+}
+
+/// Open-time configuration struct (`TIFFOpenOptions`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CTiffOpenOptions {
+    /// Optional per-handle error callback.
+    pub errorhandler: TIFFErrorHandlerExtR,
+    /// Opaque user context forwarded to `errorhandler`.
+    pub errorhandler_user_data: *mut c_void,
+    /// Optional per-handle warning callback.
+    pub warnhandler: TIFFErrorHandlerExtR,
+    /// Opaque user context forwarded to `warnhandler`.
+    pub warnhandler_user_data: *mut c_void,
+    /// Maximum bytes for a single allocation (`0` = unlimited).
+    pub max_single_mem_alloc: TmsizeT,
+    /// Maximum cumulated bytes across the handle (`0` = unlimited).
+    pub max_cumulated_mem_alloc: TmsizeT,
+    /// Non-zero to emit warnings on unknown tags.
+    pub warn_about_unknown_tags: c_int,
+}
+
+impl Default for CTiffOpenOptions {
+    fn default() -> Self {
+        Self {
+            errorhandler: None,
+            errorhandler_user_data: null_mut(),
+            warnhandler: None,
+            warnhandler_user_data: null_mut(),
+            max_single_mem_alloc: 0,
+            max_cumulated_mem_alloc: 0,
+            warn_about_unknown_tags: 0,
+        }
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<CTiffDisplay>() == 84);
+    assert!(align_of::<CTiffDisplay>() == 4);
+    assert!(size_of::<CTiffCieLabToRgb>() == 18124);
+    assert!(align_of::<CTiffCieLabToRgb>() == 4);
+    assert!(size_of::<CTiffYCbCrToRgb>() == 48);
+    assert!(align_of::<CTiffYCbCrToRgb>() == 8);
+    assert!(size_of::<CTiffRgbaPutUnion>() == 8);
+    assert!(size_of::<CTiffRgbaImage>() == 144);
+    assert!(align_of::<CTiffRgbaImage>() == 8);
+    assert!(offset_of!(CTiffRgbaImage, redcmap) == 40);
+    assert!(offset_of!(CTiffRgbaImage, put) == 72);
+    assert!(offset_of!(CTiffRgbaImage, row_offset) == 136);
+    assert!(size_of::<CTiffCodec>() == 24);
+    assert!(size_of::<CTiffTagMethods>() == 24);
+    assert!(size_of::<CTiffFieldInfo>() == 24);
+    assert!(size_of::<CTiffField>() == 40);
+    assert!(offset_of!(CTiffField, field_name) == 24);
+    assert!(size_of::<CTiffFieldArray>() == 24);
+    assert!(size_of::<CTiffOpenOptions>() == 56);
+    assert!(align_of::<CTiffOpenOptions>() == 8);
+};
+
+/// Client I/O callback pointers stored on [`TiffHandle`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClientProcs {
+    /// Read callback (`TIFFGetReadProc`).
+    pub read_proc: TIFFReadWriteProc,
+    /// Write callback (`TIFFGetWriteProc`).
+    pub write_proc: TIFFReadWriteProc,
+    /// Seek callback (`TIFFGetSeekProc`).
+    pub seek_proc: TIFFSeekProc,
+    /// Close callback (`TIFFGetCloseProc`).
+    pub close_proc: TIFFCloseProc,
+    /// Size callback (`TIFFGetSizeProc`).
+    pub size_proc: TIFFSizeProc,
+    /// Map-file callback (`TIFFGetMapFileProc`).
+    pub map_proc: TIFFMapFileProc,
+    /// Unmap-file callback (`TIFFGetUnmapFileProc`).
+    pub unmap_proc: TIFFUnmapFileProc,
+}
+
+/// Snapshot of open-time limits and per-handle diagnostic callbacks stored on [`TiffHandle`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HandleOpenOpts {
+    /// Maximum single allocation limit in bytes (`0` = unlimited).
+    pub max_single_mem_alloc: usize,
+    /// Maximum cumulated allocation limit in bytes (`0` = unlimited).
+    pub max_cumulated_mem_alloc: usize,
+    /// Whether unknown-tag warnings are enabled.
+    pub warn_about_unknown_tags: bool,
+    /// Per-handle `ExtR` error handler.
+    pub errorhandler: TIFFErrorHandlerExtR,
+    /// User data pointer for `errorhandler` stored as `usize`.
+    pub errorhandler_user_data: usize,
+    /// Per-handle `ExtR` warning handler.
+    pub warnhandler: TIFFErrorHandlerExtR,
+    /// User data pointer for `warnhandler` stored as `usize`.
+    pub warnhandler_user_data: usize,
+}
+
+impl HandleOpenOpts {
+    /// Converts a nullable C `CTiffOpenOptions` reference to [`HandleOpenOpts`] + [`OpenOptions`].
+    pub fn from_c_opts(opts: Option<&CTiffOpenOptions>) -> (Self, OpenOptions) {
+        let Some(c) = opts else {
+            return (Self::default(), OpenOptions::default());
+        };
+        let mut rust_opts = OpenOptions::new().with_warn_about_unknown_tags(c.warn_about_unknown_tags != 0);
+        rust_opts.set_max_single_mem_alloc_ssize(c.max_single_mem_alloc);
+        rust_opts.set_max_cumulated_mem_alloc_ssize(c.max_cumulated_mem_alloc);
+        let handle_opts = Self {
+            max_single_mem_alloc: rust_opts.max_single_mem_alloc,
+            max_cumulated_mem_alloc: rust_opts.max_cumulated_mem_alloc,
+            warn_about_unknown_tags: rust_opts.warn_about_unknown_tags,
+            errorhandler: c.errorhandler,
+            errorhandler_user_data: c.errorhandler_user_data as usize,
+            warnhandler: c.warnhandler,
+            warnhandler_user_data: c.warnhandler_user_data as usize,
+        };
+        (handle_opts, rust_opts)
+    }
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct ArenaWord([u8; 16]);
+
+const DEFAULT_ARENA_WORDS: usize = 256; // 4 KiB per chunk
+
+/// Append-only aligned chunk arena keeping borrowed `TIFFGetField` pointers simultaneously
+/// valid until directory changes, frees, or closes.
+pub struct DirScratchArena {
+    chunks: Vec<(*mut ArenaWord, usize, usize)>,
+}
+
+impl Default for DirScratchArena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DirScratchArena {
+    /// Creates an empty [`DirScratchArena`] with no heap allocation until first use.
+    pub const fn new() -> Self {
+        Self { chunks: Vec::new() }
+    }
+
+    /// Allocates `size.max(1)` bytes aligned to `align.clamp(1, 16)` inside owned chunks.
+    pub fn alloc_raw(&mut self, size: usize, align: usize) -> *mut u8 {
+        let a = align.clamp(1, 16);
+        let sz = size.max(1);
+
+        if let Some((ptr, cap_words, used)) = self.chunks.last_mut() {
+            let cap_bytes = *cap_words * size_of::<ArenaWord>();
+            let aligned = (*used + (a - 1)) & !(a - 1);
+            if let Some(end) = aligned.checked_add(sz) {
+                if end <= cap_bytes {
+                    *used = end;
+                    // SAFETY: `aligned + sz <= cap_bytes`, strictly within the boxed slice.
+                    return unsafe { (*ptr as *mut u8).add(aligned) };
+                }
+            }
+        }
+
+        let words_needed = sz.div_ceil(size_of::<ArenaWord>()).max(DEFAULT_ARENA_WORDS);
+        let boxed: Box<[ArenaWord]> = vec![ArenaWord([0_u8; 16]); words_needed].into_boxed_slice();
+        let raw_slice = Box::into_raw(boxed);
+        let raw_elem = raw_slice as *mut ArenaWord;
+        self.chunks.push((raw_elem, words_needed, sz));
+        raw_elem as *mut u8
+    }
+
+    /// Copies a `Copy` slice into stable arena memory and returns its starting pointer.
+    pub fn alloc_copy_slice<T: Copy>(&mut self, items: &[T]) -> *mut T {
+        let bytes = size_of_val(items);
+        let raw = self.alloc_raw(bytes, align_of::<T>()) as *mut T;
+        if !items.is_empty() {
+            // SAFETY: `raw` is aligned to `align_of::<T>().min(16)` with room for `items.len()` elements.
+            unsafe {
+                std::ptr::copy_nonoverlapping(items.as_ptr(), raw, items.len());
+            }
+        }
+        raw
+    }
+
+    /// Copies `s` with a trailing NUL byte into arena memory and returns a `const char *`.
+    pub fn alloc_c_str(&mut self, s: &str) -> *const c_char {
+        let bytes = s.as_bytes();
+        let raw = self.alloc_raw(bytes.len() + 1, 1);
+        // SAFETY: `raw` has at least `bytes.len() + 1` bytes allocated.
+        unsafe {
+            if !bytes.is_empty() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), raw, bytes.len());
+            }
+            *raw.add(bytes.len()) = 0;
+        }
+        raw as *const c_char
+    }
+
+    /// Returns the number of allocated backing chunks (primarily for diagnostics/testing).
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Frees all allocated chunks, invalidating all pointers previously handed out.
+    pub fn clear(&mut self) {
+        for (ptr, cap_words, _) in self.chunks.drain(..) {
+            // SAFETY: Each pointer/len pair came from `Box::<[ArenaWord]>::into_raw` and has not been freed.
+            unsafe {
+                let slice_ptr = std::ptr::slice_from_raw_parts_mut(ptr, cap_words);
+                drop(Box::from_raw(slice_ptr));
+            }
+        }
+    }
+}
+
+impl Drop for DirScratchArena {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+struct CachedFieldStorage {
+    c_field: CTiffField,
+    _name: CString,
+    _subfields_arr: Option<Box<CTiffFieldArray>>,
+    _subfields_storage: Vec<*mut CachedFieldStorage>,
+}
+
+impl Drop for CachedFieldStorage {
+    fn drop(&mut self) {
+        for sub_ptr in self._subfields_storage.drain(..) {
+            // SAFETY: Each sub-field pointer was allocated with `Box::into_raw`.
+            unsafe {
+                drop(Box::from_raw(sub_ptr));
+            }
+        }
+    }
+}
+
+fn build_c_str_sanitized(s: &str) -> CString {
+    let clean: Vec<u8> = s.bytes().filter(|&b| b != 0).collect();
+    // SAFETY: Interior NUL bytes were stripped above.
+    unsafe { CString::from_vec_unchecked(clean) }
+}
+
+fn alloc_cached_field(desc: &FieldDescriptor) -> *mut CachedFieldStorage {
+    let cname = build_c_str_sanitized(desc.name.as_ref());
+    let name_ptr = cname.as_ptr();
+
+    let mut sub_ptrs = Vec::new();
+    let mut sub_c_fields = Vec::new();
+    let mut sub_array_box: Option<Box<CTiffFieldArray>> = None;
+    let mut sub_array_ptr: *mut CTiffFieldArray = null_mut();
+
+    if let Some(sub_descs) = &desc.sub_fields {
+        for sub in sub_descs {
+            let sp = alloc_cached_field(sub);
+            // SAFETY: `sp` was just created via `Box::into_raw` and is uniquely owned here.
+            sub_c_fields.push(unsafe { (*sp).c_field });
+            sub_ptrs.push(sp);
+        }
+        let mut fields_slice = sub_c_fields.into_boxed_slice();
+        let fields_ptr = fields_slice.as_mut_ptr();
+        let count = fields_slice.len() as u32;
+        std::mem::forget(fields_slice);
+        // Stored via raw allocation? Track via Drop cleanly using a wrapper? No, keep vector cleanly!
+        let arr = Box::new(CTiffFieldArray {
+            array_type: 3, // tfiatOther
+            allocated_size: 0,
+            count,
+            fields: fields_ptr,
+        });
+        let arr_raw = Box::into_raw(arr);
+        sub_array_ptr = arr_raw;
+        // SAFETY: Reconstructed immediately into `Option<Box<CTiffFieldArray>>`; pointer stays stable on heap.
+        sub_array_box = Some(unsafe { Box::from_raw(arr_raw) });
+    }
+
+    let c_field = CTiffField {
+        field_tag: desc.tag,
+        field_readcount: desc.read_count_raw() as i16,
+        field_writecount: desc.write_count_raw() as i16,
+        field_type: c_int::from(desc.field_type as u16),
+        field_anonymous: u32::from(desc.is_anonymous),
+        set_get_field_type: desc.set_get_type as c_int,
+        field_bit: desc.field_bit,
+        field_oktochange: u8::from(desc.ok_to_change),
+        field_passcount: u8::from(desc.pass_count),
+        field_name: name_ptr,
+        field_subfields: sub_array_ptr,
+    };
+
+    Box::into_raw(Box::new(CachedFieldStorage {
+        c_field,
+        _name: cname,
+        _subfields_arr: sub_array_box,
+        _subfields_storage: sub_ptrs,
+    }))
+}
+
+/// Stable heap cache mapping numeric tag codes to `*const CTiffField` (`TIFFField *`).
+///
+/// Invalidated entries are retired rather than freed until handle destruction so previously
+/// returned `const TIFFField *` pointers remain valid across `TIFFMergeFieldInfo` or
+/// directory switches.
+pub struct FieldCache {
+    active: BTreeMap<u32, *mut CachedFieldStorage>,
+    retired: Vec<*mut CachedFieldStorage>,
+}
+
+impl Default for FieldCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FieldCache {
+    /// Creates an empty [`FieldCache`].
+    pub const fn new() -> Self {
+        Self {
+            active: BTreeMap::new(),
+            retired: Vec::new(),
+        }
+    }
+
+    /// Returns a stable `*const CTiffField` pointer for `desc`.
+    pub fn get_or_insert(&mut self, desc: &FieldDescriptor) -> *const CTiffField {
+        if let Some(&ptr) = self.active.get(&desc.tag) {
+            // SAFETY: `ptr` lives in `self.active` until retired and dropped with `FieldCache`.
+            return unsafe { &(*ptr).c_field as *const CTiffField };
+        }
+        let ptr = alloc_cached_field(desc);
+        self.active.insert(desc.tag, ptr);
+        // SAFETY: `ptr` was just allocated via `Box::into_raw`.
+        unsafe { &(*ptr).c_field as *const CTiffField }
+    }
+
+    /// Retires active entries so subsequent lookups reflect an updated [`FieldRegistry`].
+    pub fn invalidate(&mut self) {
+        let old = std::mem::take(&mut self.active);
+        for (_, ptr) in old {
+            self.retired.push(ptr);
+        }
+    }
+
+    /// Frees all cached and retired `CTiffField` allocations.
+    pub fn clear_all(&mut self) {
+        let old = std::mem::take(&mut self.active);
+        for (_, ptr) in old {
+            free_cached_storage(ptr);
+        }
+        for ptr in self.retired.drain(..) {
+            free_cached_storage(ptr);
+        }
+    }
+}
+
+fn free_cached_storage(ptr: *mut CachedFieldStorage) {
+    // SAFETY: `ptr` came from `Box::into_raw` in `alloc_cached_field`.
+    let mut boxed = unsafe { Box::from_raw(ptr) };
+    if let Some(arr) = boxed._subfields_arr.take() {
+        if !arr.fields.is_null() && arr.count > 0 {
+            // SAFETY: `arr.fields` was leaked from `Box<[CTiffField]>::into_boxed_slice` of length `arr.count`.
+            unsafe {
+                let slice_ptr =
+                    std::ptr::slice_from_raw_parts_mut(arr.fields, arr.count as usize);
+                drop(Box::from_raw(slice_ptr));
+            }
+        }
+    }
+    drop(boxed);
+}
+
+impl Drop for FieldCache {
+    fn drop(&mut self) {
+        self.clear_all();
+    }
+}
+
+thread_local! {
+    static ACTIVE_EXTENDER_STACK: RefCell<Vec<(usize, *mut FieldRegistry)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// RAII guard popping an entry from the thread-local active tag-extender stack on drop.
+pub struct ActiveExtenderGuard {
+    expected_len: usize,
+}
+
+impl Drop for ActiveExtenderGuard {
+    fn drop(&mut self) {
+        ACTIVE_EXTENDER_STACK.with(|stack| {
+            let mut s = stack.borrow_mut();
+            if s.len() == self.expected_len {
+                let _ = s.pop();
+            }
+        });
+    }
+}
+
+/// Pushes `(tif, reg)` onto the thread-local active tag-extender stack so `TIFFExtendProc`
+/// calling `TIFFMergeFieldInfo(tif, ...)` mutates the active [`FieldRegistry`] directly without
+/// re-borrowing `handle.pipe`.
+///
+/// # Safety
+///
+/// `reg` must remain valid and uniquely accessible until the returned [`ActiveExtenderGuard`]
+/// is dropped.
+pub unsafe fn push_active_extender(
+    tif: *mut TiffHandle,
+    reg: *mut FieldRegistry,
+) -> ActiveExtenderGuard {
+    let len = ACTIVE_EXTENDER_STACK.with(|stack| {
+        let mut s = stack.borrow_mut();
+        s.push((tif as usize, reg));
+        s.len()
+    });
+    ActiveExtenderGuard { expected_len: len }
+}
+
+/// Returns the active [`FieldRegistry`] pointer if `tif` is currently executing a tag extender.
+pub fn active_extender_registry(tif: *const TiffHandle) -> Option<*mut FieldRegistry> {
+    let key = tif as usize;
+    ACTIVE_EXTENDER_STACK.with(|stack| {
+        let s = stack.borrow();
+        s.iter()
+            .rev()
+            .find(|(handle_ptr, _)| *handle_ptr == key)
+            .map(|(_, reg)| *reg)
+    })
+}
+
+/// [`ClientIoOps`] implementation delegating positional/callback I/O to C `TIFF*Proc` pointers
+/// and sharing live `clientdata` via [`Arc<AtomicUsize>`].
+pub struct CClientIoOps {
+    clientdata: Arc<AtomicUsize>,
+    read_proc: TIFFReadWriteProc,
+    write_proc: TIFFReadWriteProc,
+    seek_proc: TIFFSeekProc,
+    close_proc: TIFFCloseProc,
+    size_proc: TIFFSizeProc,
+}
+
+impl CClientIoOps {
+    /// Constructs a [`CClientIoOps`] adapter around C client I/O callbacks.
+    pub fn new(clientdata: Arc<AtomicUsize>, procs: ClientProcs) -> Self {
+        Self {
+            clientdata,
+            read_proc: procs.read_proc,
+            write_proc: procs.write_proc,
+            seek_proc: procs.seek_proc,
+            close_proc: procs.close_proc,
+            size_proc: procs.size_proc,
+        }
+    }
+
+    fn current_clientdata(&self) -> ThandleT {
+        self.clientdata.load(Ordering::Acquire) as ThandleT
+    }
+}
+
+impl ClientIoOps for CClientIoOps {
+    fn read(&mut self, buf: &mut [u8]) -> TiffResult<usize> {
+        let Some(read_fn) = self.read_proc else {
+            return Err(TiffError::Io {
+                kind: io::ErrorKind::Unsupported,
+                message: "NULL TIFFReadWriteProc (read)".into(),
+            });
+        };
+        let Ok(len) = TmsizeT::try_from(buf.len()) else {
+            return Err(TiffError::integer_overflow("CClientIoOps::read"));
+        };
+        let cd = self.current_clientdata();
+        // SAFETY: Caller-supplied C read proc receives valid `buf.as_mut_ptr()` for `len` bytes.
+        let got = unsafe { read_fn(cd, buf.as_mut_ptr() as *mut c_void, len) };
+        if got < 0 || got > len {
+            return Err(TiffError::Io {
+                kind: io::ErrorKind::Other,
+                message: format!("TIFFReadProc failed (returned {got})"),
+            });
+        }
+        Ok(got as usize)
+    }
+
+    fn write(&mut self, buf: &[u8]) -> TiffResult<usize> {
+        let Some(write_fn) = self.write_proc else {
+            return Err(TiffError::Io {
+                kind: io::ErrorKind::Unsupported,
+                message: "NULL TIFFReadWriteProc (write)".into(),
+            });
+        };
+        let Ok(len) = TmsizeT::try_from(buf.len()) else {
+            return Err(TiffError::integer_overflow("CClientIoOps::write"));
+        };
+        let cd = self.current_clientdata();
+        // SAFETY: Caller-supplied C write proc receives valid `buf.as_ptr()` for `len` bytes.
+        let written = unsafe { write_fn(cd, buf.as_ptr() as *mut c_void, len) };
+        if written < 0 || written > len {
+            return Err(TiffError::Io {
+                kind: io::ErrorKind::Other,
+                message: format!("TIFFWriteProc failed (returned {written})"),
+            });
+        }
+        Ok(written as usize)
+    }
+
+    fn seek(&mut self, offset: u64, origin: SeekOrigin) -> TiffResult<u64> {
+        let Some(seek_fn) = self.seek_proc else {
+            return Err(TiffError::Io {
+                kind: io::ErrorKind::Unsupported,
+                message: "NULL TIFFSeekProc".into(),
+            });
+        };
+        let cd = self.current_clientdata();
+        // SAFETY: `origin as c_int` is POSIX `SEEK_SET`/`SEEK_CUR`/`SEEK_END`.
+        let res = unsafe { seek_fn(cd, offset, origin as c_int) };
+        if res == u64::MAX {
+            return Err(TiffError::Io {
+                kind: io::ErrorKind::Other,
+                message: "TIFFSeekProc returned error (-1)".into(),
+            });
+        }
+        Ok(res)
+    }
+
+    fn close(&mut self) -> TiffResult<()> {
+        let Some(close_fn) = self.close_proc else {
+            return Ok(());
+        };
+        let cd = self.current_clientdata();
+        // SAFETY: Caller-supplied C close proc receives current `clientdata`.
+        let rc = unsafe { close_fn(cd) };
+        if rc < 0 {
+            return Err(TiffError::Io {
+                kind: io::ErrorKind::Other,
+                message: format!("TIFFCloseProc failed (returned {rc})"),
+            });
+        }
+        Ok(())
+    }
+
+    fn size(&mut self) -> TiffResult<u64> {
+        let Some(size_fn) = self.size_proc else {
+            return Ok(0);
+        };
+        let cd = self.current_clientdata();
+        // SAFETY: Caller-supplied C size proc receives current `clientdata`.
+        let sz = unsafe { size_fn(cd) };
+        if sz == u64::MAX {
+            return Err(TiffError::Io {
+                kind: io::ErrorKind::Other,
+                message: "TIFFSizeProc returned error (-1)".into(),
+            });
+        }
+        Ok(sz)
+    }
+}
+
+/// Diagnostic bridge forwarding [`Diagnostic`] `fmt` and typed [`DiagArg`] values to
+/// `libtiff_rs_dispatch_diag` (`ExtR` handler -> global handlers with `va_copy`).
+pub struct CapiDiagnosticHandler {
+    tif_ptr: Arc<AtomicUsize>,
+    clientdata: Arc<AtomicUsize>,
+    ext_error_handler: TIFFErrorHandlerExtR,
+    ext_error_user_data: usize,
+    ext_warn_handler: TIFFErrorHandlerExtR,
+    ext_warn_user_data: usize,
+}
+
+impl CapiDiagnosticHandler {
+    /// Creates a [`CapiDiagnosticHandler`] tied to handle open options and shared pointers.
+    pub fn new(
+        tif_ptr: Arc<AtomicUsize>,
+        clientdata: Arc<AtomicUsize>,
+        opts: HandleOpenOpts,
+    ) -> Self {
+        Self {
+            tif_ptr,
+            clientdata,
+            ext_error_handler: opts.errorhandler,
+            ext_error_user_data: opts.errorhandler_user_data,
+            ext_warn_handler: opts.warnhandler,
+            ext_warn_user_data: opts.warnhandler_user_data,
+        }
+    }
+
+    /// Emits a diagnostic directly through the C `ExtR` + global error/warning pipeline.
+    pub fn dispatch_diag(&self, diag: &Diagnostic) {
+        let module_c = build_c_str_sanitized(&diag.module);
+        let fmt_c = build_c_str_sanitized(diag.fmt);
+        let tif = self.tif_ptr.load(Ordering::Acquire) as *mut TiffHandle;
+        let cd = self.clientdata.load(Ordering::Acquire) as ThandleT;
+        let (is_error, ext_handler, ext_user_data) = if !diag.is_warning {
+            (
+                1 as c_int,
+                self.ext_error_handler,
+                self.ext_error_user_data as *mut c_void,
+            )
+        } else {
+            (
+                0 as c_int,
+                self.ext_warn_handler,
+                self.ext_warn_user_data as *mut c_void,
+            )
+        };
+
+        let mut str_storage: Vec<CString> = Vec::new();
+        let mut kinds: Vec<u32> = Vec::with_capacity(diag.args.len());
+        let mut ivals: Vec<u64> = Vec::with_capacity(diag.args.len());
+        let mut dvals: Vec<f64> = Vec::with_capacity(diag.args.len());
+        let mut svals: Vec<*const c_char> = Vec::with_capacity(diag.args.len());
+        let mut has_f64 = false;
+
+        for arg in &diag.args {
+            match arg {
+                DiagArg::I32(v) => {
+                    kinds.push(0);
+                    ivals.push((*v as i64) as u64);
+                    dvals.push(0.0);
+                    svals.push(null());
+                }
+                DiagArg::U32(v) => {
+                    kinds.push(1);
+                    ivals.push(u64::from(*v));
+                    dvals.push(0.0);
+                    svals.push(null());
+                }
+                DiagArg::I64(v) => {
+                    kinds.push(2);
+                    ivals.push(*v as u64);
+                    dvals.push(0.0);
+                    svals.push(null());
+                }
+                DiagArg::U64(v) => {
+                    kinds.push(3);
+                    ivals.push(*v);
+                    dvals.push(0.0);
+                    svals.push(null());
+                }
+                DiagArg::F64(v) => {
+                    has_f64 = true;
+                    kinds.push(4);
+                    ivals.push(0);
+                    dvals.push(*v);
+                    svals.push(null());
+                }
+                DiagArg::Str(s) => {
+                    kinds.push(5);
+                    ivals.push(0);
+                    dvals.push(0.0);
+                    str_storage.push(build_c_str_sanitized(s));
+                    // Pointer patched in second pass once `str_storage` will no longer reallocate.
+                    svals.push(null());
+                }
+            }
+        }
+        let mut str_idx = 0;
+        for (i, &k) in kinds.iter().enumerate() {
+            if k == 5 {
+                svals[i] = str_storage[str_idx].as_ptr();
+                str_idx += 1;
+            }
+        }
+
+        // Preserve exact upstream `fmt` up to 6 non-float args or 3 mixed args; fallback only beyond.
+        let use_formatted_fallback = kinds.len() > 6 || (has_f64 && kinds.len() > 3);
+        if use_formatted_fallback {
+            let formatted = build_c_str_sanitized(&diag.format_message());
+            let pct_s = c"%s";
+            let k_str = [5_u32];
+            let i_zero = [0_u64];
+            let d_zero = [0.0_f64];
+            let s_ptr = [formatted.as_ptr()];
+            // SAFETY: Valid NUL-terminated strings and single-element arrays passed to C dispatcher.
+            unsafe {
+                libtiff_rs_dispatch_diag(
+                    is_error,
+                    tif,
+                    cd,
+                    ext_handler,
+                    ext_user_data,
+                    module_c.as_ptr(),
+                    pct_s.as_ptr(),
+                    1,
+                    k_str.as_ptr(),
+                    i_zero.as_ptr(),
+                    d_zero.as_ptr(),
+                    s_ptr.as_ptr(),
+                );
+            }
+        } else {
+            // SAFETY: All strings and slice pointers stay valid for the duration of this C call.
+            unsafe {
+                libtiff_rs_dispatch_diag(
+                    is_error,
+                    tif,
+                    cd,
+                    ext_handler,
+                    ext_user_data,
+                    module_c.as_ptr(),
+                    fmt_c.as_ptr(),
+                    kinds.len() as u32,
+                    kinds.as_ptr(),
+                    ivals.as_ptr(),
+                    dvals.as_ptr(),
+                    svals.as_ptr(),
+                );
+            }
+        }
+    }
+}
+
+impl DiagnosticHandler for CapiDiagnosticHandler {
+    fn emit(&self, diag: &Diagnostic) {
+        self.dispatch_diag(diag);
+    }
+}
+
+/// Top-level opaque C `TIFF` handle with non-aliasing interior-mutable slots so `&mut TiffHandle`
+/// or `&mut TiffPipeline` borrows are never held across C callbacks.
+#[repr(C)]
+pub struct TiffHandle {
+    /// Active NUL-terminated file name returned by `TIFFFileName`.
+    pub filename: RefCell<CString>,
+    /// Historical file names kept alive so pointers returned by `TIFFSetFileName` remain valid.
+    pub retired_filenames: RefCell<Vec<CString>>,
+    /// Raw POSIX open-mode integer returned by `TIFFGetMode` / `TIFFSetMode`.
+    pub raw_mode_int: Cell<c_int>,
+    /// Associated POSIX file descriptor returned by `TIFFFileno` / `TIFFSetFileno`.
+    pub fileno: Cell<c_int>,
+    /// Shared opaque `thandle_t` (`clientdata`) atomic slot synced with `CClientIoOps` and diagnostics.
+    pub clientdata: Arc<AtomicUsize>,
+    /// Shared pointer back to this heap-allocated `TiffHandle` (0 before binding / after close).
+    pub tif_ptr_slot: Arc<AtomicUsize>,
+    /// Client I/O callback table.
+    pub procs: Cell<ClientProcs>,
+    /// Open-time resource limits and per-handle diagnostic callbacks.
+    pub open_opts: Cell<HandleOpenOpts>,
+    /// Named client info key/value pairs (`TIFFGetClientInfo` / `TIFFSetClientInfo`).
+    pub client_info: RefCell<Vec<(CString, *mut c_void)>>,
+    /// Embedded `TIFFTagMethods` exposed via `TIFFAccessTagMethods`.
+    pub tag_methods: UnsafeCell<CTiffTagMethods>,
+    /// Current scanline cursor (`tif_row`).
+    pub cur_row: Cell<u32>,
+    /// Current strip cursor (`tif_curstrip`).
+    pub cur_strip: Cell<u32>,
+    /// Current tile cursor (`tif_curtile`).
+    pub cur_tile: Cell<u32>,
+    /// Underlying codec/I/O pipeline (`None` only transiently if taken on close/cleanup).
+    pub pipe: RefCell<Option<TiffPipeline>>,
+    /// Per-directory arena keeping borrowed tag values valid across `TIFFGetField` calls.
+    pub dir_arena: RefCell<DirScratchArena>,
+    /// Per-handle `CTiffField` descriptor cache.
+    pub field_cache: RefCell<FieldCache>,
+}
+
+impl TiffHandle {
+    /// Allocates a [`TiffHandle`] from initial metadata and optional [`TiffPipeline`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        filename: &str,
+        raw_mode_int: c_int,
+        fileno: c_int,
+        clientdata: Arc<AtomicUsize>,
+        tif_ptr_slot: Arc<AtomicUsize>,
+        procs: ClientProcs,
+        open_opts: HandleOpenOpts,
+        pipe: Option<TiffPipeline>,
+    ) -> Self {
+        Self {
+            filename: RefCell::new(build_c_str_sanitized(filename)),
+            retired_filenames: RefCell::new(Vec::new()),
+            raw_mode_int: Cell::new(raw_mode_int),
+            fileno: Cell::new(fileno),
+            clientdata,
+            tif_ptr_slot,
+            procs: Cell::new(procs),
+            open_opts: Cell::new(open_opts),
+            client_info: RefCell::new(Vec::new()),
+            tag_methods: UnsafeCell::new(CTiffTagMethods::default()),
+            cur_row: Cell::new(u32::MAX),
+            cur_strip: Cell::new(u32::MAX),
+            cur_tile: Cell::new(u32::MAX),
+            pipe: RefCell::new(pipe),
+            dir_arena: RefCell::new(DirScratchArena::new()),
+            field_cache: RefCell::new(FieldCache::new()),
+        }
+    }
+
+    /// Binds `tif_ptr_slot` once the handle has been moved to its stable heap address.
+    pub fn bind_self_ptr(&self, this_ptr: *mut Self) {
+        self.tif_ptr_slot.store(this_ptr as usize, Ordering::Release);
+    }
+
+    /// Returns the NUL-terminated pointer for the current filename (`TIFFFileName`).
+    pub fn filename_ptr(&self) -> *const c_char {
+        self.filename.borrow().as_ptr()
+    }
+
+    /// Replaces the handle filename (`TIFFSetFileName`), retiring the previous string safely and
+    /// returning its pointer.
+    pub fn set_filename(&self, new_name: &CStr) -> *const c_char {
+        let mut cur = self.filename.borrow_mut();
+        let prev = std::mem::replace(&mut *cur, new_name.to_owned());
+        let prev_ptr = prev.as_ptr();
+        self.retired_filenames.borrow_mut().push(prev);
+        prev_ptr
+    }
+
+    /// Looks up a named client-info entry (`TIFFGetClientInfo`).
+    pub fn get_client_info(&self, name: &CStr) -> *mut c_void {
+        self.client_info
+            .borrow()
+            .iter()
+            .find(|(k, _)| k.as_c_str() == name)
+            .map_or(null_mut(), |(_, v)| *v)
+    }
+
+    /// Inserts or replaces a named client-info entry (`TIFFSetClientInfo`).
+    pub fn set_client_info(&self, data: *mut c_void, name: &CStr) {
+        let mut list = self.client_info.borrow_mut();
+        if let Some((_, slot)) = list.iter_mut().find(|(k, _)| k.as_c_str() == name) {
+            *slot = data;
+        } else {
+            list.push((name.to_owned(), data));
+        }
+    }
+
+    /// Clears directory scratch arena and active field cache on directory switches/cleanup.
+    pub fn reset_dir_caches(&self) {
+        self.dir_arena.borrow_mut().clear();
+        self.field_cache.borrow_mut().invalidate();
+        self.cur_row.set(u32::MAX);
+        self.cur_strip.set(u32::MAX);
+        self.cur_tile.set(u32::MAX);
+    }
+
+    /// Emits a structured [`Diagnostic`] through `ExtR` and global handlers.
+    pub fn emit_diag(&self, diag: &Diagnostic) {
+        let handler = CapiDiagnosticHandler::new(
+            Arc::clone(&self.tif_ptr_slot),
+            Arc::clone(&self.clientdata),
+            self.open_opts.get(),
+        );
+        handler.dispatch_diag(diag);
+    }
+
+    /// Emits a [`TiffError`] through `TIFFErrorExtR` semantics using handle open options.
+    pub fn emit_error(&self, default_module: &str, err: &TiffError) {
+        let mut diag = err.to_diagnostic();
+        if diag.module.is_empty() && !default_module.is_empty() {
+            diag.module = default_module.to_owned().into();
+        }
+        self.emit_diag(&diag);
+    }
+}
+
+impl Drop for TiffHandle {
+    fn drop(&mut self) {
+        self.tif_ptr_slot.store(0, Ordering::Release);
+    }
+}
+
+/// Emits `diag` through `tif`'s `ExtR` + global handlers when `tif` is non-null, or through
+/// global handlers only when `tif` is null.
+///
+/// # Safety
+///
+/// If non-null, `tif` must point to a valid [`TiffHandle`].
+pub unsafe fn emit_diagnostic_for_handle(tif: *mut TiffHandle, diag: &Diagnostic) {
+    if !tif.is_null() {
+        // SAFETY: Caller guarantees `tif` is non-null and points to a valid `TiffHandle`.
+        unsafe { (&*tif).emit_diag(diag) };
+    } else {
+        let handler = CapiDiagnosticHandler::new(
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            HandleOpenOpts::default(),
+        );
+        handler.dispatch_diag(diag);
+    }
+}
+
+/// Runs `f` inside `catch_unwind`, returning `default` if a Rust panic is caught before exiting
+/// an `extern "C"` boundary.
+#[inline]
+pub fn ffi_guard_val<T, F: FnOnce() -> T>(default: T, f: F) -> T {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(default)
+}
+
+/// `catch_unwind` FFI guard returning `0` on caught panic.
+#[inline]
+pub fn ffi_guard_int<F: FnOnce() -> c_int>(f: F) -> c_int {
+    ffi_guard_val(0, f)
+}
+
+/// `catch_unwind` FFI guard returning `-1` on caught panic.
+#[inline]
+pub fn ffi_guard_neg1<F: FnOnce() -> c_int>(f: F) -> c_int {
+    ffi_guard_val(-1, f)
+}
+
+/// `catch_unwind` FFI guard returning a null mutable pointer on caught panic.
+#[inline]
+pub fn ffi_guard_ptr<T, F: FnOnce() -> *mut T>(f: F) -> *mut T {
+    ffi_guard_val(null_mut(), f)
+}
+
+/// `catch_unwind` FFI guard returning a null const pointer on caught panic.
+#[inline]
+pub fn ffi_guard_const_ptr<T, F: FnOnce() -> *const T>(f: F) -> *const T {
+    ffi_guard_val(null(), f)
+}
+
+/// `catch_unwind` FFI guard swallowing panics for `void` C ABI functions.
+#[inline]
+pub fn ffi_guard_void<F: FnOnce()>(f: F) {
+    let _ = catch_unwind(AssertUnwindSafe(f));
+}

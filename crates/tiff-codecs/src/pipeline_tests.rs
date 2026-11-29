@@ -4186,3 +4186,113 @@ fn test_pipeline_tracker_shares_cumulative_doc_budget() {
     assert_eq!(pipe.tracker().current_cumulated(), baseline);
 }
 
+#[test]
+fn test_pipeline_free_directory_releases_scanline_and_doc_state() {
+    let mut pipe = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(&mut pipe, 8, 4, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 4);
+    pipe.write_scanline(0, 0, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    assert!(pipe.tracker().current_cumulated() > 0);
+    assert!(pipe.doc().encode_dirty());
+
+    pipe.free_directory();
+
+    assert_eq!(pipe.tracker().current_cumulated(), 0);
+    assert!(!pipe.doc().encode_dirty());
+    assert!(pipe.get_field(TIFFTAG_IMAGEWIDTH).is_none());
+}
+
+#[test]
+fn test_read_from_user_buffer_strips_tiles_lsb2msb_and_failures() {
+    // 1. Compressed LZW + horizontal predictor strip with FillOrder = LSB2MSB.
+    let mut w = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(&mut w, 8, 4, 8, 3, PHOTOMETRIC_RGB, COMPRESSION_LZW, 4);
+    w.set_field(TIFFTAG_PREDICTOR, TagValue::Short(vec![PREDICTOR_HORIZONTAL]))
+        .unwrap();
+    w.set_field(TIFFTAG_FILLORDER, TagValue::Short(vec![FILLORDER_LSB2MSB]))
+        .unwrap();
+    let expected: Vec<u8> = (0_u8..96).collect();
+    w.write_encoded_strip(0, &expected).unwrap();
+    w.write_directory().unwrap();
+    let lzw_bytes = w.into_io_bytes();
+
+    let mut r = TiffPipeline::open(mem_io_rw(lzw_bytes), "r").unwrap();
+    let mut raw = vec![0_u8; 256];
+    let raw_len = r.read_raw_strip(0, &mut raw).unwrap();
+    raw.truncate(raw_len);
+    let raw_before = raw.clone();
+
+    let mut out = vec![0_u8; 96];
+    let decoded = r.read_from_user_buffer(0, &mut raw, &mut out).unwrap();
+    assert_eq!(decoded, 96);
+    assert_eq!(out, expected);
+    // Bits inside `inbuf` must be restored cleanly after LSB2MSB decode.
+    assert_eq!(raw, raw_before);
+
+    // 2. Corrupt LSB2MSB input still restores `inbuf` and zero-fills `outbuf`.
+    let mut bad_raw = vec![0xA5_u8; 8];
+    let bad_before = bad_raw.clone();
+    out.fill(0x5A);
+    assert!(r.read_from_user_buffer(0, &mut bad_raw, &mut out).is_err());
+    assert_eq!(out, vec![0_u8; 96]);
+    assert_eq!(bad_raw, bad_before);
+
+    // 3. Tiled DEFLATE image decoded from user buffer.
+    let mut tw = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    tw.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![16])).unwrap();
+    tw.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![16])).unwrap();
+    tw.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8])).unwrap();
+    tw.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![1])).unwrap();
+    tw.set_field(TIFFTAG_PHOTOMETRIC, TagValue::Short(vec![PHOTOMETRIC_MINISBLACK]))
+        .unwrap();
+    tw.set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![COMPRESSION_DEFLATE]))
+        .unwrap();
+    tw.set_field(TIFFTAG_TILEWIDTH, TagValue::Long(vec![16])).unwrap();
+    tw.set_field(TIFFTAG_TILELENGTH, TagValue::Long(vec![16])).unwrap();
+    let tile_expected: Vec<u8> = (0..256).map(|i| (i & 0xff) as u8).collect();
+    tw.write_encoded_tile(0, &tile_expected).unwrap();
+    tw.write_directory().unwrap();
+    let tile_file = tw.into_io_bytes();
+
+    let mut tr = TiffPipeline::open(mem_io_rw(tile_file), "r").unwrap();
+    let mut tile_raw = vec![0_u8; 512];
+    let tile_raw_len = tr.read_raw_tile(0, &mut tile_raw).unwrap();
+    tile_raw.truncate(tile_raw_len);
+    let mut tile_out = vec![0_u8; 256];
+    assert_eq!(tr.read_from_user_buffer(0, &mut tile_raw, &mut tile_out).unwrap(), 256);
+    assert_eq!(tile_out, tile_expected);
+
+    // 4. Error conditions: out-of-range strile, too-small outbuf, bomb guard, short DumpMode input.
+    let mut small_out = vec![0xCC_u8; 16];
+    assert!(tr.read_from_user_buffer(0, &mut tile_raw, &mut small_out).is_err());
+    assert_eq!(small_out, vec![0_u8; 16]);
+    tile_out.fill(0xCC);
+    assert!(tr.read_from_user_buffer(99, &mut tile_raw, &mut tile_out).is_err());
+    assert_eq!(tile_out, vec![0_u8; 256]);
+    tr.set_bomb_guard(CompressionBombGuard::new(1, 64));
+    tile_out.fill(0xCC);
+    assert!(tr.read_from_user_buffer(0, &mut tile_raw, &mut tile_out).is_err());
+    assert_eq!(tile_out, vec![0_u8; 256]);
+
+    // 5. Big-endian byte-swapped 16-bit uncompressed strip + short-decode error check.
+    let mut bw = TiffPipeline::create(mem_io_rw(Vec::new()), "wb").unwrap();
+    configure_basic_stripped(&mut bw, 2, 2, 16, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 2);
+    let be_samples = vec![0x11_u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    bw.write_encoded_strip(0, &be_samples).unwrap();
+    bw.write_directory().unwrap();
+    let be_file = bw.into_io_bytes();
+
+    let mut br = TiffPipeline::open(mem_io_rw(be_file), "r").unwrap();
+    let mut be_raw = vec![0_u8; 16];
+    let be_raw_len = br.read_raw_strip(0, &mut be_raw).unwrap();
+    be_raw.truncate(be_raw_len);
+    let mut be_out = vec![0_u8; 8];
+    assert_eq!(br.read_from_user_buffer(0, &mut be_raw, &mut be_out).unwrap(), 8);
+    assert_eq!(be_out, be_samples);
+
+    let mut short_raw = vec![1_u8, 2];
+    be_out.fill(0xDD);
+    assert!(br.read_from_user_buffer(0, &mut short_raw, &mut be_out).is_err());
+    assert_eq!(be_out, vec![0_u8; 8]);
+}
+
+

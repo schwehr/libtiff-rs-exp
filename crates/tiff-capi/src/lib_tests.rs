@@ -40,4 +40,20 @@ fn test_tiff_get_version() {
 fn test_c_shims_ready() {
     assert!(variadic_shim_ready());
     assert!(tiff_codecs::jpeg_bridge_ready());
+    // SAFETY: Test placeholder returns null with valid C string names and null callbacks.
+    let handle = unsafe {
+        TIFFClientOpen(
+            c"mem".as_ptr(),
+            c"r".as_ptr(),
+            std::ptr::null_mut(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    assert!(handle.is_null());
 }
