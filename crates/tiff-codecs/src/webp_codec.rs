@@ -26,7 +26,6 @@
 
 use std::ffi::{c_float, c_int, c_void};
 use std::mem::MaybeUninit;
-use std::ptr;
 
 use tiff_core::alloc::AllocTracker;
 use tiff_core::error::{TiffError, TiffResult};
@@ -47,7 +46,9 @@ const WEBP_MODULE: &str = "WEBP";
 const WEBP_MAX_DIMENSION: u32 = 16_383;
 const WEBP_DEFAULT_LEVEL: i32 = 75;
 const WEBP_ENCODER_ABI_VERSION: c_int = 0x0210;
+const WEBP_DECODER_ABI_VERSION: c_int = 0x0209;
 const WEBP_PRESET_DEFAULT: c_int = 0;
+const VP8_STATUS_OK: c_int = 0;
 
 #[repr(C)]
 struct WebPConfig {
@@ -120,11 +121,13 @@ struct WebPPicture {
 }
 
 #[repr(C)]
-struct WebPMemoryWriter {
-    mem: *mut u8,
-    size: usize,
-    max_size: usize,
-    pad: [u32; 1],
+struct WebPBitstreamFeatures {
+    width: c_int,
+    height: c_int,
+    has_alpha: c_int,
+    has_animation: c_int,
+    format: c_int,
+    pad: [u32; 5],
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -146,42 +149,17 @@ const _: () = {
     assert!(offset_of!(WebPPicture, error_code) == 136);
     assert!(offset_of!(WebPPicture, memory_) == 224);
 
-    assert!(size_of::<WebPMemoryWriter>() == 32);
+    assert!(size_of::<WebPBitstreamFeatures>() == 40);
+    assert!(offset_of!(WebPBitstreamFeatures, width) == 0);
+    assert!(offset_of!(WebPBitstreamFeatures, height) == 4);
+    assert!(offset_of!(WebPBitstreamFeatures, has_alpha) == 8);
+    assert!(offset_of!(WebPBitstreamFeatures, has_animation) == 12);
+    assert!(offset_of!(WebPBitstreamFeatures, format) == 16);
 };
 
 extern "C" {
     fn WebPGetEncoderVersion() -> c_int;
     fn WebPGetDecoderVersion() -> c_int;
-    fn WebPEncodeRGB(
-        rgb: *const u8,
-        width: c_int,
-        height: c_int,
-        stride: c_int,
-        quality_factor: c_float,
-        output: *mut *mut u8,
-    ) -> usize;
-    fn WebPEncodeRGBA(
-        rgba: *const u8,
-        width: c_int,
-        height: c_int,
-        stride: c_int,
-        quality_factor: c_float,
-        output: *mut *mut u8,
-    ) -> usize;
-    fn WebPEncodeLosslessRGB(
-        rgb: *const u8,
-        width: c_int,
-        height: c_int,
-        stride: c_int,
-        output: *mut *mut u8,
-    ) -> usize;
-    fn WebPEncodeLosslessRGBA(
-        rgba: *const u8,
-        width: c_int,
-        height: c_int,
-        stride: c_int,
-        output: *mut *mut u8,
-    ) -> usize;
     fn WebPConfigInitInternal(
         config: *mut WebPConfig,
         preset: c_int,
@@ -190,17 +168,15 @@ extern "C" {
     ) -> c_int;
     fn WebPValidateConfig(config: *const WebPConfig) -> c_int;
     fn WebPPictureInitInternal(picture: *mut WebPPicture, version: c_int) -> c_int;
+    fn WebPPictureImportRGB(picture: *mut WebPPicture, rgb: *const u8, rgb_stride: c_int) -> c_int;
     fn WebPPictureImportRGBA(picture: *mut WebPPicture, rgba: *const u8, rgba_stride: c_int) -> c_int;
     fn WebPPictureFree(picture: *mut WebPPicture);
-    fn WebPMemoryWriterInit(writer: *mut WebPMemoryWriter);
-    fn WebPMemoryWriterClear(writer: *mut WebPMemoryWriter);
-    fn WebPMemoryWrite(data: *const u8, data_size: usize, picture: *const WebPPicture) -> c_int;
     fn WebPEncode(config: *const WebPConfig, picture: *mut WebPPicture) -> c_int;
-    fn WebPGetInfo(
+    fn WebPGetFeaturesInternal(
         data: *const u8,
         data_size: usize,
-        width: *mut c_int,
-        height: *mut c_int,
+        features: *mut WebPBitstreamFeatures,
+        version: c_int,
     ) -> c_int;
     fn WebPDecodeRGBInto(
         data: *const u8,
@@ -216,20 +192,6 @@ extern "C" {
         output_buffer_size: usize,
         output_stride: c_int,
     ) -> *mut u8;
-    fn WebPFree(ptr: *mut c_void);
-}
-
-struct WebpFreeGuard(*mut u8);
-
-impl Drop for WebpFreeGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was allocated by `libwebp` (`WebPEncode*`) and is freed once.
-            unsafe {
-                WebPFree(self.0.cast::<c_void>());
-            }
-        }
-    }
 }
 
 struct WebpPictureGuard(WebPPicture);
@@ -243,15 +205,52 @@ impl Drop for WebpPictureGuard {
     }
 }
 
-struct WebpMemoryWriterGuard(WebPMemoryWriter);
+struct WebpVecWriter<'a> {
+    out: &'a mut Vec<u8>,
+    tracker: &'a mut AllocTracker,
+    reserved_bytes: usize,
+    err: Option<TiffError>,
+}
 
-impl Drop for WebpMemoryWriterGuard {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` was initialized by `WebPMemoryWriterInit` and is cleared once.
-        unsafe {
-            WebPMemoryWriterClear(&mut self.0);
+unsafe extern "C" fn webp_vec_writer(
+    data: *const u8,
+    data_size: usize,
+    picture: *const WebPPicture,
+) -> c_int {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if picture.is_null() {
+            return 0;
         }
-    }
+        // SAFETY: `picture` was verified non-null and stays live for the duration of `WebPEncode`.
+        let custom_ptr = unsafe { (*picture).custom_ptr };
+        if custom_ptr.is_null() {
+            return 0;
+        }
+        // SAFETY: `custom_ptr` points to a live `WebpVecWriter` outliving `WebpPictureGuard`.
+        let ctx = unsafe { &mut *custom_ptr.cast::<WebpVecWriter<'_>>() };
+        if ctx.err.is_some() {
+            return 0;
+        }
+        if data_size == 0 {
+            return 1;
+        }
+        if data.is_null() {
+            ctx.err = Some(webp_err("libwebp writer received null data pointer"));
+            return 0;
+        }
+        match ctx.tracker.try_reserve_vec(ctx.out, data_size, WEBP_MODULE) {
+            Ok(delta) => ctx.reserved_bytes += delta,
+            Err(e) => {
+                ctx.err = Some(e);
+                return 0;
+            }
+        }
+        // SAFETY: `data` is non-null and valid for `data_size` readable bytes from `libwebp`.
+        let slice = unsafe { std::slice::from_raw_parts(data, data_size) };
+        ctx.out.extend_from_slice(slice);
+        1
+    }))
+    .unwrap_or(0)
 }
 
 fn webp_err(message: impl Into<String>) -> TiffError {
@@ -500,72 +499,6 @@ impl WebpConfig {
     }
 }
 
-fn encode_lossless_exact_rgba(
-    input: &[u8],
-    out: &mut Vec<u8>,
-    w: c_int,
-    h: c_int,
-    stride: c_int,
-    level: i32,
-    tracker: &mut AllocTracker,
-) -> TiffResult<()> {
-    let mut cfg_uninit = MaybeUninit::<WebPConfig>::zeroed();
-    // SAFETY: `cfg_uninit` is writable memory for `WebPConfig`; `WEBP_ENCODER_ABI_VERSION` matches
-    // the linked `libwebp` header ABI.
-    let cfg_ok = unsafe {
-        WebPConfigInitInternal(
-            cfg_uninit.as_mut_ptr(),
-            WEBP_PRESET_DEFAULT,
-            level as c_float,
-            WEBP_ENCODER_ABI_VERSION,
-        )
-    };
-    check_webp_ok(cfg_ok, "WebPConfigInitInternal")?;
-    // SAFETY: `WebPConfigInitInternal` succeeded and fully initialized `cfg_uninit`.
-    let mut webp_cfg = unsafe { cfg_uninit.assume_init() };
-    webp_cfg.lossless = 1;
-    webp_cfg.quality = level as c_float;
-    webp_cfg.exact = 1;
-
-    // SAFETY: `webp_cfg` is fully initialized.
-    check_webp_ok(unsafe { WebPValidateConfig(&webp_cfg) }, "WebPValidateConfig")?;
-
-    let mut pic_uninit = MaybeUninit::<WebPPicture>::zeroed();
-    // SAFETY: `pic_uninit` is writable memory for `WebPPicture`.
-    let pic_ok = unsafe { WebPPictureInitInternal(pic_uninit.as_mut_ptr(), WEBP_ENCODER_ABI_VERSION) };
-    check_webp_ok(pic_ok, "WebPPictureInitInternal")?;
-    // SAFETY: `WebPPictureInitInternal` succeeded; `WebpPictureGuard` guarantees `WebPPictureFree`.
-    let mut pic_guard = WebpPictureGuard(unsafe { pic_uninit.assume_init() });
-    pic_guard.0.use_argb = 1;
-    pic_guard.0.width = w;
-    pic_guard.0.height = h;
-
-    let mut writer_uninit = MaybeUninit::<WebPMemoryWriter>::zeroed();
-    // SAFETY: `writer_uninit` is writable memory for `WebPMemoryWriter`.
-    unsafe {
-        WebPMemoryWriterInit(writer_uninit.as_mut_ptr());
-    }
-    // SAFETY: `WebPMemoryWriterInit` initialized `writer_uninit`; `WebpMemoryWriterGuard` frees it.
-    let mut writer_guard = WebpMemoryWriterGuard(unsafe { writer_uninit.assume_init() });
-    pic_guard.0.writer = Some(WebPMemoryWrite);
-    pic_guard.0.custom_ptr = (&mut writer_guard.0 as *mut WebPMemoryWriter).cast::<c_void>();
-
-    // SAFETY: `pic_guard.0` has valid `width`/`height`; `input` holds at least `rows * stride` bytes.
-    let import_ok = unsafe { WebPPictureImportRGBA(&mut pic_guard.0, input.as_ptr(), stride) };
-    check_webp_ok(import_ok, "WebPPictureImportRGBA")?;
-
-    // SAFETY: `webp_cfg` and `pic_guard.0` are initialized; `writer_guard.0` remains alive for the
-    // duration of `WebPEncode`.
-    let enc_ok = unsafe { WebPEncode(&webp_cfg, &mut pic_guard.0) };
-    check_webp_ok(enc_ok, "WebPEncode lossless exact")?;
-
-    // SAFETY: `WebPEncode` succeeded, so `writer_guard.0.mem` points to `writer_guard.0.size` bytes.
-    let encoded = unsafe { std::slice::from_raw_parts(writer_guard.0.mem, writer_guard.0.size) };
-    tracker.try_reserve_vec(out, encoded.len(), WEBP_MODULE)?;
-    out.extend_from_slice(encoded);
-    Ok(())
-}
-
 /// Encodes 8-bit `RGB` (`samples_per_pixel = 3`) or `RGBA` (`samples_per_pixel = 4`) pixel data
 /// using `libwebp`, appending the WebP bitstream onto `out` while tracking capacity in `tracker`.
 pub fn encode_webp(
@@ -586,42 +519,85 @@ pub fn encode_webp(
         )));
     }
 
-    if cfg.lossless && samples_per_pixel == 4 && cfg.lossless_exact {
-        return encode_lossless_exact_rgba(
-            &input[..expected_bytes],
-            out,
-            w,
-            h,
-            stride,
-            cfg.level,
-            tracker,
-        );
-    }
-
-    let mut raw_ptr: *mut u8 = ptr::null_mut();
-    let quality = cfg.level as c_float;
-    // SAFETY: `input` contains at least `expected_bytes = rows * stride` readable bytes,
-    // `w`/`h`/`stride` are positive `c_int`s, and `raw_ptr` receives the `libwebp`-allocated buffer.
-    let encoded_len = unsafe {
-        match (cfg.lossless, samples_per_pixel) {
-            (false, 3) => WebPEncodeRGB(input.as_ptr(), w, h, stride, quality, &mut raw_ptr),
-            (false, _) => WebPEncodeRGBA(input.as_ptr(), w, h, stride, quality, &mut raw_ptr),
-            (true, 3) => WebPEncodeLosslessRGB(input.as_ptr(), w, h, stride, &mut raw_ptr),
-            (true, _) => WebPEncodeLosslessRGBA(input.as_ptr(), w, h, stride, &mut raw_ptr),
-        }
+    let mut cfg_uninit = MaybeUninit::<WebPConfig>::zeroed();
+    // SAFETY: `cfg_uninit` is writable memory for `WebPConfig`; `WEBP_ENCODER_ABI_VERSION` matches
+    // the linked `libwebp` header ABI.
+    let cfg_ok = unsafe {
+        WebPConfigInitInternal(
+            cfg_uninit.as_mut_ptr(),
+            WEBP_PRESET_DEFAULT,
+            cfg.level as c_float,
+            WEBP_ENCODER_ABI_VERSION,
+        )
     };
-    let guard = WebpFreeGuard(raw_ptr);
-    check_webp_ok(c_int::from(encoded_len > 0 && !guard.0.is_null()), "libwebp encode")?;
+    check_webp_ok(cfg_ok, "WebPConfigInitInternal")?;
+    // SAFETY: `WebPConfigInitInternal` succeeded and fully initialized `cfg_uninit`.
+    let mut webp_cfg = unsafe { cfg_uninit.assume_init() };
+    webp_cfg.lossless = c_int::from(cfg.lossless);
+    webp_cfg.quality = cfg.level as c_float;
+    webp_cfg.exact = c_int::from(cfg.lossless && cfg.lossless_exact);
 
-    // SAFETY: `libwebp` returned non-zero `encoded_len` and non-null `guard.0`, valid until `guard` drops.
-    let encoded = unsafe { std::slice::from_raw_parts(guard.0, encoded_len) };
-    tracker.try_reserve_vec(out, encoded.len(), WEBP_MODULE)?;
-    out.extend_from_slice(encoded);
-    Ok(())
+    // SAFETY: `webp_cfg` is fully initialized.
+    check_webp_ok(unsafe { WebPValidateConfig(&webp_cfg) }, "WebPValidateConfig")?;
+
+    let out_start = out.len();
+    let mut writer_ctx = WebpVecWriter {
+        out,
+        tracker,
+        reserved_bytes: 0,
+        err: None,
+    };
+
+    let (enc_ok, import_ok) = {
+        let mut pic_uninit = MaybeUninit::<WebPPicture>::zeroed();
+        // SAFETY: `pic_uninit` is writable memory for `WebPPicture`.
+        let pic_ok =
+            unsafe { WebPPictureInitInternal(pic_uninit.as_mut_ptr(), WEBP_ENCODER_ABI_VERSION) };
+        check_webp_ok(pic_ok, "WebPPictureInitInternal")?;
+        // SAFETY: `WebPPictureInitInternal` succeeded; `WebpPictureGuard` guarantees `WebPPictureFree`.
+        let mut pic_guard = WebpPictureGuard(unsafe { pic_uninit.assume_init() });
+        pic_guard.0.use_argb = c_int::from(cfg.lossless);
+        pic_guard.0.width = w;
+        pic_guard.0.height = h;
+        pic_guard.0.writer = Some(webp_vec_writer);
+        pic_guard.0.custom_ptr = (&mut writer_ctx as *mut WebpVecWriter<'_>).cast::<c_void>();
+
+        // SAFETY: `pic_guard.0` has valid `width`/`height`; `input` holds at least `rows * stride`
+        // readable bytes.
+        let import_ok = unsafe {
+            if samples_per_pixel == 3 {
+                WebPPictureImportRGB(&mut pic_guard.0, input.as_ptr(), stride)
+            } else {
+                WebPPictureImportRGBA(&mut pic_guard.0, input.as_ptr(), stride)
+            }
+        };
+        let enc_ok = if import_ok != 0 {
+            // SAFETY: `webp_cfg` and `pic_guard.0` are initialized; `writer_ctx` outlives `pic_guard`.
+            unsafe { WebPEncode(&webp_cfg, &mut pic_guard.0) }
+        } else {
+            0
+        };
+        (enc_ok, import_ok)
+    };
+    check_webp_ok(import_ok, "WebPPictureImportRGB(A)")?;
+
+    let res = match writer_ctx.err.take() {
+        Some(err) => Err(err),
+        None => check_webp_ok(enc_ok, "WebPEncode"),
+    };
+    if res.is_err() {
+        let reserved = writer_ctx.reserved_bytes;
+        tracker.record_free(reserved);
+        out.truncate(out_start);
+        if out_start == 0 {
+            out.shrink_to_fit();
+        }
+    }
+    res
 }
 
-/// Decodes a WebP bitstream `input` directly into `out`, validating header dimensions via
-/// `WebPGetInfo` and enforcing [`CompressionBombGuard`] + [`AllocTracker`] caps before decoding.
+/// Decodes a WebP bitstream `input` directly into `out`, validating header features via
+/// `WebPGetFeaturesInternal` and enforcing [`CompressionBombGuard`] + [`AllocTracker`] caps.
 pub fn decode_webp(
     input: &[u8],
     out: &mut [u8],
@@ -642,18 +618,32 @@ pub fn decode_webp(
         return Err(webp_err("Empty WEBP payload"));
     }
 
-    let mut info_w: c_int = 0;
-    let mut info_h: c_int = 0;
-    // SAFETY: `input` is a valid non-empty byte slice and `info_w`/`info_h` are valid out-pointers.
-    let info_ok = unsafe { WebPGetInfo(input.as_ptr(), input.len(), &mut info_w, &mut info_h) };
+    let mut features_uninit = MaybeUninit::<WebPBitstreamFeatures>::zeroed();
+    // SAFETY: `input` is a valid non-empty byte slice and `features_uninit` is writable.
+    let feat_rc = unsafe {
+        WebPGetFeaturesInternal(
+            input.as_ptr(),
+            input.len(),
+            features_uninit.as_mut_ptr(),
+            WEBP_DECODER_ABI_VERSION,
+        )
+    };
+    // SAFETY: `WebPGetFeaturesInternal` zero-initializes or populates `features_uninit`.
+    let features = unsafe { features_uninit.assume_init() };
     check_webp_ok(
-        c_int::from(info_ok != 0 && info_w > 0 && info_h > 0),
-        "WebPGetInfo",
+        c_int::from(feat_rc == VP8_STATUS_OK && features.width > 0 && features.height > 0),
+        "WebPGetFeaturesInternal",
     )?;
-    if info_w as u32 != width || info_h as u32 != rows {
+    if features.width as u32 != width || features.height as u32 != rows {
         return Err(webp_err(format!(
-            "WEBP dimension mismatch: stream is {info_w}x{info_h}, expected {width}x{rows}"
+            "WEBP dimension mismatch: stream is {}x{}, expected {width}x{rows}",
+            features.width, features.height
         )));
+    }
+    if samples_per_pixel == 3 && features.has_alpha != 0 {
+        return Err(webp_err(
+            "WEBP stream contains alpha channel, cannot decode into 3-sample target",
+        ));
     }
 
     let guard = effective_bomb_guard(cfg, tracker);
@@ -661,7 +651,7 @@ pub fn decode_webp(
     tracker.check_limit(expected_bytes, WEBP_MODULE)?;
 
     // SAFETY: `input` has `input.len()` readable bytes, `out` has `expected_bytes` writable bytes
-    // matching `(info_w, info_h)` and `stride = width * samples_per_pixel`.
+    // matching `(features.width, features.height)` and `stride = width * samples_per_pixel`.
     let dec_ptr = unsafe {
         if samples_per_pixel == 3 {
             WebPDecodeRGBInto(
@@ -708,6 +698,17 @@ impl WebpCodec {
     /// Returns a shared reference to the underlying [`WebpConfig`].
     pub const fn config(&self) -> &WebpConfig {
         &self.config
+    }
+
+    /// Returns the maximum expected expansion ratio matching upstream `tif_webp.c`
+    /// (`104_194` for 4-spp RGBA, `78_146` for 3-spp RGB).
+    #[allow(dead_code)] // Wave 4E wires trait hook into `tiff-io`/`pipeline`.
+    pub(crate) fn max_compression_ratio(&self, dir: &CodecDirSnapshot) -> u64 {
+        if dir.samples_per_pixel == 4 {
+            104_194
+        } else {
+            78_146
+        }
     }
 }
 

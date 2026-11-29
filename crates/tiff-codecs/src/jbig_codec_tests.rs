@@ -118,6 +118,12 @@ mod stub_tests {
 
         assert_unsupported(codec.setup_decode(&dir, &mut io));
         assert_unsupported(codec.setup_encode(&dir));
+        let mut multistrip_dir = dir.clone();
+        multistrip_dir.rows_per_strip = 4;
+        assert_unsupported(codec.setup_encode(&multistrip_dir));
+        let mut tiled_dir = dir.clone();
+        tiled_dir.is_tiled = true;
+        assert_unsupported(codec.setup_encode(&tiled_dir));
         assert_unsupported(codec.pre_decode(0, &dir));
         assert_unsupported(codec.pre_encode(0, &dir));
         assert_unsupported(codec.encode_chunk(&input, &mut out_vec, &chunk, &mut tracker));
@@ -279,6 +285,16 @@ mod native_tests {
         bad_planar.planar_config = 9;
         assert!(codec.pre_decode(0, &bad_planar).is_err());
 
+        let mut multistrip_dir = dir.clone();
+        multistrip_dir.rows_per_strip = 4;
+        let ms_err = codec.setup_encode(&multistrip_dir).unwrap_err().to_string();
+        assert!(ms_err.contains("Multistrip images not supported"), "{ms_err}");
+
+        let mut tiled_dir = dir.clone();
+        tiled_dir.is_tiled = true;
+        let tile_err = codec.setup_encode(&tiled_dir).unwrap_err().to_string();
+        assert!(tile_err.contains("Tiles not supported in JBIG"), "{tile_err}");
+
         let chunk = make_bilevel_chunk(16, 8, FILLORDER_MSB2LSB, PLANARCONFIG_CONTIG);
         let pixels = make_bilevel_pattern(16, 8);
         let mut tracker = AllocTracker::default();
@@ -295,7 +311,7 @@ mod native_tests {
         );
         assert_eq!(decoded, pixels);
 
-        // Invalid chunk validations.
+        // Invalid chunk validations on both encode and decode paths.
         let mut bad_expected = chunk.clone();
         bad_expected.expected_decoded_bytes = 2;
         assert!(codec
@@ -305,18 +321,22 @@ mod native_tests {
         let mut zero_width = chunk.clone();
         zero_width.width = 0;
         assert!(encode_jbig(&pixels, &mut Vec::new(), &zero_width, &mut tracker).is_err());
+        assert!(decode_jbig(&encoded, &mut decoded, &zero_width, codec.config(), &mut tracker).is_err());
 
         let mut zero_rows = chunk.clone();
         zero_rows.rows = 0;
         assert!(encode_jbig(&pixels, &mut Vec::new(), &zero_rows, &mut tracker).is_err());
+        assert!(decode_jbig(&encoded, &mut decoded, &zero_rows, codec.config(), &mut tracker).is_err());
 
         let mut bad_bps_c = chunk.clone();
         bad_bps_c.bits_per_sample = 8;
         assert!(encode_jbig(&pixels, &mut Vec::new(), &bad_bps_c, &mut tracker).is_err());
+        assert!(decode_jbig(&encoded, &mut decoded, &bad_bps_c, codec.config(), &mut tracker).is_err());
 
         let mut bad_planar_c = chunk.clone();
         bad_planar_c.planar_config = 9;
         assert!(encode_jbig(&pixels, &mut Vec::new(), &bad_planar_c, &mut tracker).is_err());
+        assert!(decode_jbig(&encoded, &mut decoded, &bad_planar_c, codec.config(), &mut tracker).is_err());
 
         let mut bad_fill = chunk.clone();
         bad_fill.fill_order = 9;
@@ -394,7 +414,7 @@ mod native_tests {
             Err(TiffError::CompressionBomb { .. })
         ));
 
-        // Cumulated allocation limit checked before BIH decode and inside input copy.
+        // Cumulated allocation limit checked before BIH decode, and single/input copy limit checked inside alloc_bytes(input.len()).
         let mut tiny_cum = tracker_with_limits(0, 16);
         assert!(matches!(
             decode_jbig(
@@ -406,6 +426,25 @@ mod native_tests {
             ),
             Err(TiffError::AllocationLimitExceeded { .. })
         ));
+
+        let small_pixels = make_bilevel_pattern(8, 1);
+        let small_chunk = make_bilevel_chunk(8, 1, FILLORDER_LSB2MSB, PLANARCONFIG_CONTIG);
+        let mut small_bie = Vec::new();
+        encode_jbig(&small_pixels, &mut small_bie, &small_chunk, &mut tracker).unwrap();
+        assert!(small_bie.len() > 16);
+        let mut small_input_limit = tracker_with_limits(16, 16);
+        let mut small_out = [0_u8; 1];
+        assert!(matches!(
+            decode_jbig(
+                &small_bie,
+                &mut small_out,
+                &small_chunk,
+                &JbigConfig::new(),
+                &mut small_input_limit
+            ),
+            Err(TiffError::AllocationLimitExceeded { .. })
+        ));
+        assert_eq!(small_input_limit.current_cumulated(), 0);
 
         // AllocTracker limit during encode: src_buf failure AND callback reserve failure.
         let mut encode_tiny = tracker_with_limits(16, 16);
@@ -452,16 +491,19 @@ mod native_tests {
         )
         .is_err());
 
-        // Malformed BIH fields: planes=2, dl>d, l0=0, xd!=w, yd=0.
+        // Malformed BIH fields: planes=2, dl>d, d>JBIG_MAX_LAYERS, l0=0, xd!=w, yd=0, yd>chunk.rows.
         for mutate in [
             (|b: &mut [u8]| b[2] = 2) as fn(&mut [u8]),
             |b| b[0] = b[1].wrapping_add(1),
+            |b| b[1] = 21,
             |b| b[12..16].copy_from_slice(&0_u32.to_be_bytes()),
             |b| b[4..8].copy_from_slice(&64_u32.to_be_bytes()),
             |b| b[8..12].copy_from_slice(&0_u32.to_be_bytes()),
+            |b| b[8..12].copy_from_slice(&33_u32.to_be_bytes()),
         ] {
             let mut bad = bie.clone();
             mutate(&mut bad);
+            let before = tracker.current_cumulated();
             assert!(decode_jbig(
                 &bad,
                 &mut out,
@@ -470,6 +512,7 @@ mod native_tests {
                 &mut tracker
             )
             .is_err());
+            assert_eq!(tracker.current_cumulated(), before);
         }
 
         // Truncated PSCD stream (only 20-byte BIH -> JBG_EAGAIN).
@@ -483,19 +526,99 @@ mod native_tests {
         .is_err());
 
         // Decoded stream whose actual height (16) is smaller than expected chunk.rows (32)
-        // passes BIH pre-check (`yd <= chunk.rows`) and is caught by post-decode check.
+        // succeeds with `JBG_EOK` and zero-fills the remainder (`tif_jbig.c` short-image parity).
         let half_pixels = make_bilevel_pattern(w, 16);
         let half_chunk = make_bilevel_chunk(w, 16, FILLORDER_LSB2MSB, PLANARCONFIG_CONTIG);
         let mut half_bie = Vec::new();
         encode_jbig(&half_pixels, &mut half_bie, &half_chunk, &mut tracker).unwrap();
-        assert!(decode_jbig(
-            &half_bie,
-            &mut out,
-            &chunk_lsb,
-            &JbigConfig::new(),
-            &mut tracker
-        )
-        .is_err());
+        out.fill(0xAA);
+        assert_eq!(
+            decode_jbig(
+                &half_bie,
+                &mut out,
+                &chunk_lsb,
+                &JbigConfig::new(),
+                &mut tracker
+            )
+            .unwrap(),
+            pixels.len()
+        );
+        assert_eq!(&out[..half_pixels.len()], half_pixels.as_slice());
+        assert!(out[half_pixels.len()..].iter().all(|&b| b == 0));
+
+        // T.85 VLENGTH + NEWLEN stream: BIH announces yd1=64 (> chunk.rows=16), and `jbg_newlen`
+        // updates BIH height in-place to 16 before validation and decoding (for both fill orders).
+        extern "C" {
+            fn jbg_enc_options(
+                s: *mut imp::JbgEncState,
+                order: std::ffi::c_int,
+                options: std::ffi::c_int,
+                l0: std::ffi::c_ulong,
+                mx: std::ffi::c_int,
+                my: std::ffi::c_int,
+            );
+        }
+        let mut vlen_bie = Vec::new();
+        let mut src_plane = half_pixels.clone();
+        let mut plane_ptr = src_plane.as_mut_ptr();
+        let mut vlen_ctx = imp::JbgEncOutCtx {
+            out: &mut vlen_bie,
+            tracker: &mut tracker,
+            reserved_bytes: 0,
+            err: None,
+        };
+        let mut enc = imp::JbgEncGuard::new_uninit();
+        // SAFETY: Valid `JbgEncState`, 32x16 plane, `JBG_VLENGTH=0x20`, and pinned output context.
+        unsafe {
+            imp::jbg_enc_init(
+                &mut *enc.state,
+                32,
+                16,
+                1,
+                &mut plane_ptr,
+                imp::jbig_data_out_cb,
+                (&mut vlen_ctx as *mut imp::JbgEncOutCtx<'_>).cast::<c_void>(),
+            );
+            enc.initialized = true;
+            enc.state.yd1 = 64;
+            jbg_enc_options(&mut *enc.state, 0x03, 0x160, 8, 16, 0);
+            imp::jbg_enc_out(&mut *enc.state);
+        }
+        drop(enc);
+        let vlen_reserved = vlen_ctx.reserved_bytes;
+        tracker.record_free(vlen_reserved);
+        assert_eq!(u32::from_be_bytes(vlen_bie[8..12].try_into().unwrap()), 64);
+
+        let mut vlen_out = vec![0_u8; half_pixels.len()];
+        assert_eq!(
+            decode_jbig(
+                &vlen_bie,
+                &mut vlen_out,
+                &half_chunk,
+                &JbigConfig::new(),
+                &mut tracker
+            )
+            .unwrap(),
+            half_pixels.len()
+        );
+        assert_eq!(vlen_out, half_pixels);
+
+        let mut vlen_msb = vlen_bie.clone();
+        reverse_bits(&mut vlen_msb);
+        let half_chunk_msb = make_bilevel_chunk(w, 16, FILLORDER_MSB2LSB, PLANARCONFIG_CONTIG);
+        let mut vlen_msb_out = vec![0_u8; half_pixels.len()];
+        assert_eq!(
+            decode_jbig(
+                &vlen_msb,
+                &mut vlen_msb_out,
+                &half_chunk_msb,
+                &JbigConfig::new(),
+                &mut tracker
+            )
+            .unwrap(),
+            half_pixels.len()
+        );
+        assert_eq!(vlen_msb_out, half_pixels);
     }
 
     #[test]

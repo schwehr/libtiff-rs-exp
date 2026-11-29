@@ -25,13 +25,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tiff_core::alloc::OpenOptions;
 use tiff_core::tags::{
-    COMPRESSION_WEBP, PHOTOMETRIC_RGB, PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE,
-    SAMPLEFORMAT_INT, SAMPLEFORMAT_UINT, TIFFTAG_IMAGELENGTH, TIFFTAG_IMAGEWIDTH,
-    TIFFTAG_WEBP_LEVEL, TIFFTAG_WEBP_LOSSLESS, TIFFTAG_WEBP_LOSSLESS_EXACT,
+    COMPRESSION_WEBP, EXTRASAMPLE_UNASSALPHA, PHOTOMETRIC_RGB, PLANARCONFIG_CONTIG,
+    PLANARCONFIG_SEPARATE, SAMPLEFORMAT_INT, SAMPLEFORMAT_UINT, TIFFTAG_EXTRASAMPLES,
+    TIFFTAG_IMAGELENGTH, TIFFTAG_IMAGEWIDTH, TIFFTAG_WEBP_LEVEL, TIFFTAG_WEBP_LOSSLESS,
+    TIFFTAG_WEBP_LOSSLESS_EXACT,
 };
 use tiff_io::codec_hooks::NoopCodecIoContext;
 use tiff_io::stream::{FileIo, MemoryIo};
@@ -172,9 +174,51 @@ fn test_webp_config_and_vset_vget() {
     let bad_cfg = WebpConfig::new().with_level(150);
     assert!(bad_cfg.validate().is_err());
 
-    // Null guard drop branch.
-    let null_guard = WebpFreeGuard(ptr::null_mut());
-    drop(null_guard);
+    // Direct custom writer callback defensive guards (null picture, null custom_ptr, zero size,
+    // null data, and prior error).
+    let mut cb_out = Vec::new();
+    let mut cb_tracker = AllocTracker::default();
+    let mut pic_uninit = MaybeUninit::<WebPPicture>::zeroed();
+    // SAFETY: `pic_uninit` is valid writable storage for `WebPPictureInitInternal`.
+    let pic_ok = unsafe { WebPPictureInitInternal(pic_uninit.as_mut_ptr(), WEBP_ENCODER_ABI_VERSION) };
+    assert_ne!(pic_ok, 0);
+    // SAFETY: `WebPPictureInitInternal` initialized `pic_uninit`.
+    let mut pic = WebpPictureGuard(unsafe { pic_uninit.assume_init() });
+    // SAFETY: Calling `webp_vec_writer` with null pointers exercises defensive error paths.
+    unsafe {
+        assert_eq!(webp_vec_writer(ptr::null(), 4, ptr::null()), 0);
+        assert_eq!(webp_vec_writer(ptr::null(), 4, &pic.0), 0);
+    }
+    let mut writer_ctx = WebpVecWriter {
+        out: &mut cb_out,
+        tracker: &mut cb_tracker,
+        reserved_bytes: 0,
+        err: None,
+    };
+    pic.0.custom_ptr = (&mut writer_ctx as *mut WebpVecWriter<'_>).cast::<c_void>();
+    let dummy = 42_u8;
+    // SAFETY: `pic.0.custom_ptr` points to live `writer_ctx`; exercises zero size, null data, and prior err.
+    unsafe {
+        assert_eq!(webp_vec_writer(&dummy, 0, &pic.0), 1);
+        assert_eq!(webp_vec_writer(ptr::null(), 4, &pic.0), 0);
+        assert!(writer_ctx.err.is_some());
+        assert_eq!(webp_vec_writer(&dummy, 1, &pic.0), 0);
+    }
+    assert!(cb_out.is_empty());
+}
+
+fn assert_rmse_bounded(expected: &[u8], actual: &[u8], max_rmse: f64) {
+    assert_eq!(expected.len(), actual.len());
+    let sum_sq: f64 = expected
+        .iter()
+        .zip(actual.iter())
+        .map(|(&a, &b)| {
+            let d = f64::from(a) - f64::from(b);
+            d * d
+        })
+        .sum();
+    let rmse = (sum_sq / (expected.len() as f64)).sqrt();
+    assert!(rmse <= max_rmse, "RMSE {rmse:.2} exceeded {max_rmse}");
 }
 
 #[test]
@@ -183,7 +227,7 @@ fn test_webp_roundtrips_lossy_and_lossless_rgb_rgba() {
     for spp in [3_u16, 4_u16] {
         let pixels = make_rgb_pattern(16, 16, spp);
 
-        // Lossy encode & decode.
+        // Lossy encode & decode with bounded RMSE.
         let mut enc_lossy = Vec::new();
         let cfg_lossy = WebpConfig::new().with_level(85).with_lossless(false);
         encode_webp(&pixels, &mut enc_lossy, 16, 16, spp, &cfg_lossy, &mut tracker).unwrap();
@@ -200,6 +244,25 @@ fn test_webp_roundtrips_lossy_and_lossless_rgb_rgba() {
         )
         .unwrap();
         assert_eq!(n, pixels.len());
+        assert_rmse_bounded(&pixels, &out_lossy, 45.0);
+
+        // Smooth RGB/RGBA gradient achieves tight lossy RMSE under WebP quality 85.
+        let mut smooth = Vec::with_capacity(32 * 32 * usize::from(spp));
+        for y in 0..32_u32 {
+            for x in 0..32_u32 {
+                smooth.push((x * 8) as u8);
+                smooth.push((y * 8) as u8);
+                smooth.push(((x + y) * 4) as u8);
+                if spp == 4 {
+                    smooth.push(255);
+                }
+            }
+        }
+        let mut enc_smooth = Vec::new();
+        encode_webp(&smooth, &mut enc_smooth, 32, 32, spp, &cfg_lossy, &mut tracker).unwrap();
+        let mut dec_smooth = vec![0_u8; smooth.len()];
+        decode_webp(&enc_smooth, &mut dec_smooth, 32, 32, spp, &cfg_lossy, &mut tracker).unwrap();
+        assert_rmse_bounded(&smooth, &dec_smooth, 10.0);
 
         // Lossless exact (default exact=true) roundtrips pixel-for-pixel including zero-alpha RGB.
         let mut enc_ll = Vec::new();
@@ -209,6 +272,36 @@ fn test_webp_roundtrips_lossy_and_lossless_rgb_rgba() {
         let n_ll = decode_webp(&enc_ll, &mut out_ll, 16, 16, spp, &cfg_ll, &mut tracker).unwrap();
         assert_eq!(n_ll, pixels.len());
         assert_eq!(out_ll, pixels);
+    }
+
+    // Verify `TIFFTAG_WEBP_LEVEL` takes effect in lossless mode (RGB & RGBA).
+    for spp in [3_u16, 4_u16] {
+        let mut pat = Vec::with_capacity(64 * 64 * usize::from(spp));
+        for y in 0..64_u32 {
+            for x in 0..64_u32 {
+                let v = ((x.wrapping_mul(x) ^ y.wrapping_mul(17)) & 0xff) as u8;
+                pat.push(v);
+                pat.push(v.wrapping_add(((x * 7 + y * 13) & 0xff) as u8));
+                pat.push(v.wrapping_mul(3));
+                if spp == 4 {
+                    pat.push(if (x + y) % 4 == 0 { 0 } else { 255 });
+                }
+            }
+        }
+        let mut enc_fast = Vec::new();
+        let mut enc_best = Vec::new();
+        let cfg_fast = WebpConfig::new().with_lossless(true).with_level(0);
+        let cfg_best = WebpConfig::new().with_lossless(true).with_level(100);
+        encode_webp(&pat, &mut enc_fast, 64, 64, spp, &cfg_fast, &mut tracker).unwrap();
+        encode_webp(&pat, &mut enc_best, 64, 64, spp, &cfg_best, &mut tracker).unwrap();
+        assert_ne!(enc_fast, enc_best);
+        assert!(enc_best.len() < enc_fast.len());
+        let mut dec_fast = vec![0_u8; pat.len()];
+        let mut dec_best = vec![0_u8; pat.len()];
+        decode_webp(&enc_fast, &mut dec_fast, 64, 64, spp, &cfg_fast, &mut tracker).unwrap();
+        decode_webp(&enc_best, &mut dec_best, 64, 64, spp, &cfg_best, &mut tracker).unwrap();
+        assert_eq!(dec_fast, pat);
+        assert_eq!(dec_best, pat);
     }
 
     // Lossless RGBA with exact=false exercises WebPEncodeLosslessRGBA branch cleanly.
@@ -265,6 +358,10 @@ fn test_webp_codec_trait_hooks_and_validation_errors() {
         sample_format: SAMPLEFORMAT_UINT,
         ..Default::default()
     };
+    assert_eq!(codec.max_compression_ratio(&dir), 78_146);
+    dir.samples_per_pixel = 4;
+    assert_eq!(codec.max_compression_ratio(&dir), 104_194);
+    dir.samples_per_pixel = 3;
     codec.setup_decode(&dir, &mut io).unwrap();
     codec.setup_encode(&dir).unwrap();
     codec.pre_decode(0, &dir).unwrap();
@@ -407,11 +504,19 @@ fn test_webp_security_guards_mismatches_and_corrupt_streams() {
     )
     .is_err());
 
-    // Width/height mismatch caught by WebPGetInfo before decoding.
+    // Width/height mismatch caught by WebPGetFeaturesInternal before decoding.
     let mut mismatch_out = vec![0_u8; 16 * 32 * 3];
     let err_dim = decode_webp(&compressed, &mut mismatch_out, 16, 32, 3, &cfg, &mut tracker)
         .unwrap_err();
     assert!(format!("{err_dim}").contains("dimension mismatch"));
+
+    // Reject decoding an alpha WebP stream into a 3-sample target.
+    let rgba_alpha = make_rgb_pattern(16, 16, 4);
+    let mut enc_alpha = Vec::new();
+    encode_webp(&rgba_alpha, &mut enc_alpha, 16, 16, 4, &cfg, &mut tracker).unwrap();
+    let mut rgb_out = vec![0_u8; 16 * 16 * 3];
+    let err_alpha = decode_webp(&enc_alpha, &mut rgb_out, 16, 16, 3, &cfg, &mut tracker).unwrap_err();
+    assert!(format!("{err_alpha}").contains("alpha channel"));
 
     // CompressionBombGuard via max_ratio.
     let bomb_ratio_cfg = WebpConfig::new().with_max_ratio(2);
@@ -452,6 +557,12 @@ fn test_webp_security_guards_mismatches_and_corrupt_streams() {
         encode_webp(&pixels, &mut Vec::new(), 32, 32, 3, &cfg, &mut enc_tracker),
         Err(TiffError::AllocationLimitExceeded { .. })
     ));
+    let mut non_empty_out = vec![1_u8, 2, 3];
+    assert!(matches!(
+        encode_webp(&pixels, &mut non_empty_out, 32, 32, 3, &cfg, &mut enc_tracker),
+        Err(TiffError::AllocationLimitExceeded { .. })
+    ));
+    assert_eq!(non_empty_out, vec![1, 2, 3]);
     let rgba_small = make_rgb_pattern(8, 8, 4);
     assert!(matches!(
         encode_webp(&rgba_small, &mut Vec::new(), 8, 8, 4, &cfg, &mut enc_tracker),
@@ -485,6 +596,11 @@ fn test_webp_pipeline_and_tiffcp_differential() {
         pipe.set_field(
             tiff_core::tags::TIFFTAG_SAMPLESPERPIXEL,
             TagValue::Short(vec![4]),
+        )
+        .unwrap();
+        pipe.set_field(
+            TIFFTAG_EXTRASAMPLES,
+            TagValue::Short(vec![EXTRASAMPLE_UNASSALPHA]),
         )
         .unwrap();
         pipe.set_field(
