@@ -1262,7 +1262,10 @@ fn parse_ifd_pass1(
             ));
             continue;
         }
-        if !is_valid_entry_count(tag, desc.read_count, count, spp) {
+        if field_type != TiffDataType::Ascii
+            && desc.field_type != TiffDataType::Ascii
+            && !is_valid_entry_count(tag, desc.read_count, count, spp)
+        {
             let name = desc.name.as_ref().to_owned();
             ctx.diag.emit(&Diagnostic::warning(
                 "TIFFReadDirectory",

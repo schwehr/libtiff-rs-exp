@@ -824,3 +824,79 @@ fn test_strip_chopping_classic_and_bigtiff() {
         .unwrap();
     assert_eq!(many_ok.offsets.len(), 1_000_002);
 }
+
+#[test]
+fn test_mini_wave_6d1_stripped_tile_queries_and_ycbcr_subsampling() {
+    // F8: Stripped image (tile_width=0, tile_length=0, is_tiled()==false) allows tile queries
+    // using tw = width and tl = effective_rows_per_strip().
+    let stripped = ImageGeometry {
+        width: 35,
+        length: 20,
+        bits_per_sample: 8,
+        samples_per_pixel: 3,
+        rows_per_strip: 8,
+        photometric: tiff_core::tags::PHOTOMETRIC_RGB,
+        ..Default::default()
+    };
+    assert!(!stripped.is_tiled());
+    assert_eq!(stripped.tile_row_size64().unwrap(), 105);
+    assert_eq!(stripped.vtile_size64(0).unwrap(), 0);
+    assert_eq!(stripped.vtile_size64(3).unwrap(), 315);
+    assert_eq!(stripped.tile_size64().unwrap(), 840);
+    assert_eq!(stripped.number_of_tiles().unwrap(), 3);
+    assert_eq!(stripped.compute_tile(0, 10, 0, 0).unwrap(), 1);
+
+    // RowsPerStrip == u32::MAX clamps tl to length.
+    let single_strip = ImageGeometry {
+        rows_per_strip: u32::MAX,
+        ..stripped.clone()
+    };
+    assert_eq!(single_strip.tile_size64().unwrap(), 2100);
+    assert_eq!(single_strip.number_of_tiles().unwrap(), 1);
+
+    // Reject width == 0, length == 0, rows_per_strip == 0, or half-configured tile extents.
+    let mut bad_zero_rps = stripped.clone();
+    bad_zero_rps.rows_per_strip = 0;
+    assert!(bad_zero_rps.tile_row_size64().is_err());
+    assert!(bad_zero_rps.tile_size64().is_err());
+    assert!(bad_zero_rps.number_of_tiles().is_err());
+
+    let mut bad_half_tile = stripped.clone();
+    bad_half_tile.tile_width = 16;
+    assert!(bad_half_tile.is_tiled());
+    assert!(bad_half_tile.tile_row_size64().is_err());
+    assert!(bad_half_tile.number_of_tiles().is_err());
+
+    // F9: 16x16 YCbCr tiles match upstream LibTIFF TIFFTileSize64 (2x1->512, 2x2/4x1->384, 4x2->320).
+    for (sub, expected) in [([2, 1], 512_u64), ([2, 2], 384), ([4, 1], 384), ([4, 2], 320)] {
+        let g = ImageGeometry {
+            width: 32,
+            length: 32,
+            bits_per_sample: 8,
+            samples_per_pixel: 3,
+            tile_width: 16,
+            tile_length: 16,
+            photometric: PHOTOMETRIC_YCBCR,
+            ycbcr_subsampling: sub,
+            ..Default::default()
+        };
+        assert_eq!(g.tile_size64().unwrap(), expected, "tile sub {:?}", sub);
+        assert_eq!(g.tile_size64_upsampled(true).unwrap(), 768);
+    }
+
+    // F32: 19x16 YCbCr 4x vertical subsampling strips (4x4->180, 1x4->228).
+    for (sub, expected) in [([4, 4], 180_u64), ([1, 4], 228)] {
+        let g = ImageGeometry {
+            width: 19,
+            length: 16,
+            bits_per_sample: 8,
+            samples_per_pixel: 3,
+            rows_per_strip: 8,
+            photometric: PHOTOMETRIC_YCBCR,
+            ycbcr_subsampling: sub,
+            ..Default::default()
+        };
+        assert_eq!(g.strip_size64().unwrap(), expected, "strip sub {:?}", sub);
+        assert_eq!(g.tile_size64().unwrap(), expected, "stripped tile {:?}", sub);
+    }
+}

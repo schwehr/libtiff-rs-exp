@@ -376,20 +376,35 @@ impl ImageGeometry {
         Ok(rows.min(u64::from(u32::MAX)) as u32)
     }
 
+    fn resolved_tile_dims(&self) -> (u32, u32, u32) {
+        if self.tile_width == 0 && self.tile_length == 0 {
+            let tl = if self.rows_per_strip == 0 {
+                0
+            } else {
+                self.effective_rows_per_strip()
+            };
+            (self.width, tl, self.tile_depth)
+        } else {
+            (self.tile_width, self.tile_length, self.tile_depth)
+        }
+    }
+
     fn require_tile_dims(&self, module: &str) -> TiffResult<(u32, u32, u32)> {
-        if self.tile_width == 0 || self.tile_length == 0 || self.tile_depth == 0 {
+        let (tw, tl, td) = self.resolved_tile_dims();
+        if tw == 0 || tl == 0 || td == 0 {
             return Err(TiffError::invalid_argument(
                 module.to_owned(),
                 "Non-zero tile dimensions required in %s",
             ));
         }
-        Ok((self.tile_width, self.tile_length, self.tile_depth))
+        Ok((tw, tl, td))
     }
 
     /// Computes byte size of one uncompressed tile row (`TIFFTileRowSize64`).
     pub fn tile_row_size64(&self) -> TiffResult<u64> {
         const MOD: &str = "TIFFTileRowSize64";
-        if self.tile_width == 0 || self.tile_length == 0 {
+        let (tw, tl, _) = self.resolved_tile_dims();
+        if tw == 0 || tl == 0 {
             return Err(TiffError::invalid_argument(
                 MOD,
                 "TileWidth and TileLength must be non-zero in %s",
@@ -406,7 +421,7 @@ impl ImageGeometry {
         } else {
             1
         };
-        let bytes = compute_row_size_64(self.tile_width, spp, self.bits_per_sample);
+        let bytes = compute_row_size_64(tw, spp, self.bits_per_sample);
         if bytes == 0 {
             return Err(TiffError::invalid_argument(
                 MOD,
@@ -453,20 +468,21 @@ impl ImageGeometry {
         } else {
             self.image_depth
         };
-        let tw = if self.tile_width == u32::MAX {
+        let (raw_tw, raw_tl, raw_td) = self.resolved_tile_dims();
+        let tw = if raw_tw == u32::MAX {
             self.width
         } else {
-            self.tile_width
+            raw_tw
         };
-        let tl = if self.tile_length == u32::MAX {
+        let tl = if raw_tl == u32::MAX {
             self.length
         } else {
-            self.tile_length
+            raw_tl
         };
-        let td = if self.tile_depth == u32::MAX {
+        let td = if raw_td == u32::MAX {
             dz
         } else {
-            self.tile_depth
+            raw_td
         };
         if tw == 0 || tl == 0 || td == 0 {
             return Err(TiffError::invalid_argument(

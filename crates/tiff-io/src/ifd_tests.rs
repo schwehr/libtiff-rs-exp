@@ -2130,3 +2130,67 @@ fn test_ifd_remaining_coverage_gaps() {
     ));
     assert_eq!(tracker.current_cumulated(), 0);
 }
+
+#[test]
+fn test_mini_wave_6d1_ascii_short_count_and_classic_long8() {
+    use tiff_core::tags::TIFFTAG_DATETIME;
+
+    let classic = TiffHeader::classic(Endian::Little, 8);
+    let mut mem = MemoryIo::new("f12_f15");
+    classic.write_to(&mut mem).unwrap();
+
+    // F12: Short DateTime ASCII tag (len 11 < Fixed(20)) is preserved without "Incorrect count".
+    let mut reg = FieldRegistry::core_tiff();
+    let mut tracker = AllocTracker::default();
+    let diag = VecDiagnosticHandler::new();
+    let mut tags = BTreeMap::new();
+    tags.insert(TIFFTAG_IMAGEWIDTH as u16, TagValue::Long(vec![8]));
+    tags.insert(TIFFTAG_IMAGELENGTH as u16, TagValue::Long(vec![4]));
+    tags.insert(TIFFTAG_DATETIME as u16, TagValue::Ascii("2026:11:29".into()));
+    // Non-SubIFD Long8 & SLong8 custom tags fit ClassicTIFF -> Long / Slong on disk.
+    tags.insert(65200_u16, TagValue::Long8(vec![123, 456]));
+    tags.insert(65201_u16, TagValue::SLong8(vec![-99]));
+    let written = write_ifd(&mut mem, &classic, 8, &tags, 0, false, &mut tracker).unwrap();
+    assert!(written.end_offset > 8);
+
+    assert_eq!(
+        written.entry_slots.get(&65200).unwrap().data_type,
+        TiffDataType::Long
+    );
+    assert_eq!(
+        written.entry_slots.get(&65201).unwrap().data_type,
+        TiffDataType::Slong
+    );
+
+    let mut parsed = read_ifd(
+        &mut mem,
+        &classic,
+        8,
+        &OpenOptions::default(),
+        &OpenMode::parse("r").unwrap(),
+        &mut reg,
+        &mut tracker,
+        &diag,
+    )
+    .unwrap();
+    assert_eq!(
+        parsed.values.get(&(TIFFTAG_DATETIME as u16)),
+        Some(&TagValue::Ascii(b"2026:11:29\0".to_vec()))
+    );
+    assert!(diag
+        .warnings()
+        .iter()
+        .all(|w| !w.fmt.contains("Incorrect count")));
+    parsed.release_tracked(&mut tracker);
+    assert_eq!(tracker.current_cumulated(), 0);
+
+    // F15: ClassicTIFF Long8 / SLong8 out-of-range fails normalization.
+    let mut bad_l8 = BTreeMap::new();
+    bad_l8.insert(65200_u16, TagValue::Long8(vec![u64::from(u32::MAX) + 1]));
+    assert!(write_ifd(&mut mem, &classic, 8, &bad_l8, 0, false, &mut tracker).is_err());
+
+    let mut bad_s8 = BTreeMap::new();
+    bad_s8.insert(65201_u16, TagValue::SLong8(vec![i64::from(i32::MIN) - 1]));
+    assert!(write_ifd(&mut mem, &classic, 8, &bad_s8, 0, false, &mut tracker).is_err());
+    assert_eq!(tracker.current_cumulated(), 0);
+}

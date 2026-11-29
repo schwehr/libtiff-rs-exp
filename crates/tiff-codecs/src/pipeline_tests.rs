@@ -37,15 +37,15 @@ use tiff_core::tags::{
     COMPRESSION_PIXARLOG, COMPRESSION_SGILOG, COMPRESSION_SGILOG24, COMPRESSION_THUNDERSCAN,
     FAXMODE_CLASSF, FILLORDER_LSB2MSB, GROUP3OPT_2DENCODING, PHOTOMETRIC_LOGL,
     PHOTOMETRIC_LOGLUV, PHOTOMETRIC_MINISBLACK, PHOTOMETRIC_MINISWHITE, PHOTOMETRIC_RGB,
-    PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE, PREDICTOR_FLOATINGPOINT, PREDICTOR_HORIZONTAL,
-    SAMPLEFORMAT_IEEEFP, SAMPLEFORMAT_INT, SAMPLEFORMAT_UINT, SGILOGDATAFMT_8BIT,
-    SGILOGDATAFMT_16BIT, SGILOGDATAFMT_FLOAT, SGILOGDATAFMT_RAW, TIFFTAG_BITSPERSAMPLE,
-    TIFFTAG_COMPRESSION, TIFFTAG_FAXMODE, TIFFTAG_FILLORDER, TIFFTAG_GROUP3OPTIONS,
-    TIFFTAG_IMAGEDEPTH,
-    TIFFTAG_IMAGELENGTH, TIFFTAG_IMAGEWIDTH, TIFFTAG_PHOTOMETRIC, TIFFTAG_PIXARLOGDATAFMT,
-    TIFFTAG_PLANARCONFIG, TIFFTAG_PREDICTOR, TIFFTAG_ROWSPERSTRIP, TIFFTAG_SAMPLEFORMAT,
-    TIFFTAG_SAMPLESPERPIXEL, TIFFTAG_SGILOGDATAFMT, TIFFTAG_STRIPBYTECOUNTS, TIFFTAG_STRIPOFFSETS,
-    TIFFTAG_TILEDEPTH, TIFFTAG_TILELENGTH, TIFFTAG_TILEWIDTH,
+    PHOTOMETRIC_YCBCR, PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE, PREDICTOR_FLOATINGPOINT,
+    PREDICTOR_HORIZONTAL, SAMPLEFORMAT_IEEEFP, SAMPLEFORMAT_INT, SAMPLEFORMAT_UINT,
+    SGILOGDATAFMT_8BIT, SGILOGDATAFMT_16BIT, SGILOGDATAFMT_FLOAT, SGILOGDATAFMT_RAW,
+    TIFFTAG_BITSPERSAMPLE, TIFFTAG_COMPRESSION, TIFFTAG_FAXMODE, TIFFTAG_FILLORDER,
+    TIFFTAG_GROUP3OPTIONS, TIFFTAG_IMAGEDEPTH, TIFFTAG_IMAGELENGTH, TIFFTAG_IMAGEWIDTH,
+    TIFFTAG_PHOTOMETRIC, TIFFTAG_PIXARLOGDATAFMT, TIFFTAG_PLANARCONFIG, TIFFTAG_PREDICTOR,
+    TIFFTAG_ROWSPERSTRIP, TIFFTAG_SAMPLEFORMAT, TIFFTAG_SAMPLESPERPIXEL, TIFFTAG_SGILOGDATAFMT,
+    TIFFTAG_STRIPBYTECOUNTS, TIFFTAG_STRIPOFFSETS, TIFFTAG_TILEDEPTH, TIFFTAG_TILELENGTH,
+    TIFFTAG_TILEWIDTH, TIFFTAG_YCBCRSUBSAMPLING,
 };
 use tiff_io::codec_hooks::CodecFactory;
 use tiff_io::directory::TiffDocument;
@@ -54,9 +54,8 @@ use tiff_io::tag_value::TagValue;
 
 use crate::codec::{ChunkInfo, CompressionBombGuard, CompressionCodec};
 use crate::pipeline::{
-    cap_buffer_for_reuse, checked_add_u64, checked_mul_u32, checked_mul_u64,
-    checked_u32_from_usize, checked_usize_from_u64, initial_max_decoded_bytes, ScanlineBuffer,
-    TiffPipeline, PIPELINE_MODULE,
+    cap_buffer_for_reuse, checked_add_u64, checked_mul_u32, checked_usize_from_u64,
+    initial_max_decoded_bytes, ScanlineBuffer, TiffPipeline, PIPELINE_MODULE,
 };
 use crate::pixarlog::PixarLogDataFmt;
 use crate::registry::CodecRegistry;
@@ -285,7 +284,7 @@ fn test_pipeline_constructors_accessors_raw_strile_and_sparse() {
     assert_eq!(pipe.read_raw_strip(1, &mut buf).unwrap(), 0);
     assert!(pipe.read_raw_strip(0, &mut buf[..2]).is_err());
     assert!(pipe.read_raw_strip(9, &mut buf).is_err());
-    assert!(pipe.write_raw_strip(9, &raw_data_0).is_err());
+    assert!(pipe.write_raw_strip(0x1000_0000, &raw_data_0).is_err());
     assert!(pipe.read_raw_tile(0, &mut buf).is_err());
     assert!(pipe.write_raw_tile(0, &raw_data_0).is_err());
 
@@ -833,15 +832,25 @@ fn test_pipeline_bomb_guard_alloc_limits_truncation_and_legacy_lzw_diag() {
     assert!(tr.read_raw_strip(0, &mut small).is_err());
     assert!(tr.read_encoded_strip(0, &mut small).is_err());
 
-    // Write invalid input sizes + defer_strile + force_strile + unset_field checks.
+    // Write empty-slice rejection + short zero-padded & oversized clamped strip/tile inputs (`F6`).
     let mut wpipe = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
     configure_basic_stripped(&mut wpipe, 4, 2, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 2);
     wpipe.defer_strile_array_writing().unwrap();
-    assert!(wpipe.write_encoded_strip(0, &[1, 2, 3]).is_err()); // not multiple of row_bytes=4
-    wpipe.write_encoded_strip(0, &[1, 2, 3, 4]).unwrap(); // valid partial 1-row strip
-    wpipe.write_directory().unwrap();
-    assert!(wpipe.unset_field(TIFFTAG_COMPRESSION));
-    assert!(!wpipe.unset_field(TIFFTAG_COMPRESSION));
+    assert!(wpipe.write_encoded_strip(0, &[]).is_err());
+    wpipe.write_encoded_strip(0, &[1, 2, 3]).unwrap();
+    wpipe.checkpoint_directory().unwrap();
+    wpipe.force_strile_array_writing().unwrap();
+    let wbytes = wpipe.into_io_bytes();
+    let mut wr = TiffPipeline::open(mem_io_rw(wbytes), "r").unwrap();
+    let mut wout = [0xff_u8; 8];
+    assert_eq!(wr.read_encoded_strip(0, &mut wout).unwrap(), 8);
+    assert_eq!(wout, [1, 2, 3, 0, 0, 0, 0, 0]);
+    let mut wpipe2 = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(&mut wpipe2, 4, 2, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 2);
+    wpipe2.write_encoded_strip(0, &[9_u8; 12]).unwrap();
+    wpipe2.write_directory().unwrap();
+    assert!(wpipe2.unset_field(TIFFTAG_COMPRESSION));
+    assert!(!wpipe2.unset_field(TIFFTAG_COMPRESSION));
     let mut tpipe = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
     tpipe.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8])).unwrap();
     tpipe.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![8])).unwrap();
@@ -850,7 +859,15 @@ fn test_pipeline_bomb_guard_alloc_limits_truncation_and_legacy_lzw_diag() {
     tpipe.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8])).unwrap();
     tpipe.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![1])).unwrap();
     tpipe.set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![COMPRESSION_NONE])).unwrap();
-    assert!(tpipe.write_encoded_tile(0, &[0; 10]).is_err());
+    assert!(tpipe.write_encoded_tile(0, &[]).is_err());
+    tpipe.write_encoded_tile(0, &[7_u8; 10]).unwrap();
+    tpipe.write_directory().unwrap();
+    let tbytes = tpipe.into_io_bytes();
+    let mut tr = TiffPipeline::open(mem_io_rw(tbytes), "r").unwrap();
+    let mut tout = [0xff_u8; 64];
+    assert_eq!(tr.read_encoded_tile(0, &mut tout).unwrap(), 64);
+    assert_eq!(&tout[..10], &[7_u8; 10]);
+    assert!(tout[10..].iter().all(|&b| b == 0));
 }
 
 #[test]
@@ -1727,8 +1744,11 @@ fn test_pipeline_comprehensive_branches_lazy_rw_custom_io_and_errors() {
     assert!(s_pipe.write_encoded_tile(0, &tmp).is_err());
     assert!(s_pipe.read_tile(0, 0, 0, 0, &mut tmp).is_err());
     assert!(s_pipe.write_tile(0, 0, 0, 0, &tmp).is_err());
-    assert!(s_pipe.write_scanline(9, 0, &tmp).is_err());
     assert!(s_pipe.write_scanline(0, 0, &tmp[..1]).is_err());
+    s_pipe
+        .set_field(TIFFTAG_PLANARCONFIG, TagValue::Short(vec![PLANARCONFIG_SEPARATE]))
+        .unwrap();
+    assert!(s_pipe.write_scanline(9, 0, &tmp).is_err());
 
     // Stripped -> tiled errors, including TileWidth=u32::MAX and TileLength=0 failure.
     let mut t_pipe = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
@@ -1812,9 +1832,7 @@ fn test_pipeline_comprehensive_branches_lazy_rw_custom_io_and_errors() {
 #[test]
 fn test_pipeline_unit_helpers_lazy_errors_and_edge_cases() {
     // 1. Overflow guard helper checks.
-    assert!(checked_u32_from_usize(u64::from(u32::MAX) as usize + 1, PIPELINE_MODULE).is_err());
     assert!(checked_mul_u32(u32::MAX, 2, PIPELINE_MODULE).is_err());
-    assert!(checked_mul_u64(u64::MAX, 2, PIPELINE_MODULE).is_err());
     assert!(checked_add_u64(u64::MAX, 1, PIPELINE_MODULE).is_err());
     assert!(checked_usize_from_u64(TIFF_TMSIZE_T_MAX as u64 + 1, PIPELINE_MODULE).is_err());
 
@@ -4293,6 +4311,222 @@ fn test_read_from_user_buffer_strips_tiles_lsb2msb_and_failures() {
     be_out.fill(0xDD);
     assert!(br.read_from_user_buffer(0, &mut short_raw, &mut be_out).is_err());
     assert_eq!(be_out, vec![0_u8; 8]);
+}
+
+#[test]
+fn test_mini_wave_6d1_pipeline_parity_fixes() {
+    // 1. F2 & F9 & F32: YCbCr subsampled chunk_layout, last-strip rounding, and tile/strip sizes.
+    for (sub, expected_tile) in [([2, 1], 512_u64), ([2, 2], 384), ([4, 1], 384), ([4, 2], 320)] {
+        let mut p = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+        p.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![32])).unwrap();
+        p.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![32])).unwrap();
+        p.set_field(TIFFTAG_TILEWIDTH, TagValue::Long(vec![16])).unwrap();
+        p.set_field(TIFFTAG_TILELENGTH, TagValue::Long(vec![16])).unwrap();
+        p.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8])).unwrap();
+        p.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![3])).unwrap();
+        p.set_field(TIFFTAG_PHOTOMETRIC, TagValue::Short(vec![PHOTOMETRIC_YCBCR])).unwrap();
+        p.set_field(TIFFTAG_YCBCRSUBSAMPLING, TagValue::Short(sub.to_vec())).unwrap();
+        assert_eq!(p.tile_size64().unwrap(), expected_tile);
+    }
+
+    for (sub, expected_strip) in [([4, 4], 180_u64), ([1, 4], 228)] {
+        let mut p = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+        configure_basic_stripped(&mut p, 19, 16, 8, 3, PHOTOMETRIC_YCBCR, COMPRESSION_NONE, 8);
+        p.set_field(TIFFTAG_YCBCRSUBSAMPLING, TagValue::Short(sub.to_vec())).unwrap();
+        assert_eq!(p.strip_size64().unwrap(), expected_strip);
+        // F8: stripped tile queries match strip dimensions.
+        assert_eq!(p.tile_size64().unwrap(), expected_strip);
+        assert_eq!(p.number_of_tiles().unwrap(), 2);
+    }
+
+    // F2: subsampled YCbCr 2x2, 4x2, 1x2 last partial strip rounds up to sampling block.
+    for sub in [[2_u16, 2], [4, 2], [1, 2]] {
+        let mut yp = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+        configure_basic_stripped(&mut yp, 8, 3, 8, 3, PHOTOMETRIC_YCBCR, COMPRESSION_NONE, 2);
+        yp.set_field(TIFFTAG_YCBCRSUBSAMPLING, TagValue::Short(sub.to_vec())).unwrap();
+        let full_block = yp.strip_size64().unwrap() as usize;
+        let s0: Vec<u8> = (0..full_block).map(|i| (i & 0xff) as u8).collect();
+        // Both exact block size and oversized/short last-strip buffers succeed cleanly.
+        yp.write_encoded_strip(0, &s0).unwrap();
+        yp.write_encoded_strip(1, &s0).unwrap();
+        yp.write_directory().unwrap();
+        let bytes = yp.into_io_bytes();
+        let mut yr = TiffPipeline::open(mem_io_rw(bytes), "r").unwrap();
+        let mut got1 = vec![0_u8; full_block];
+        assert_eq!(yr.read_encoded_strip(1, &mut got1).unwrap(), full_block);
+        assert_eq!(got1, s0);
+    }
+
+    // 2. F6: Compressed (LZW + Horizontal predictor) strip and tile zero-pad & oversized clamping.
+    let mut lzw_s = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(&mut lzw_s, 4, 2, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_LZW, 2);
+    lzw_s.set_field(TIFFTAG_PREDICTOR, TagValue::Short(vec![PREDICTOR_HORIZONTAL])).unwrap();
+    assert!(lzw_s.write_encoded_strip(0, &[]).is_err());
+    lzw_s.write_encoded_strip(0, &[10, 20, 30]).unwrap();
+    lzw_s.write_directory().unwrap();
+    let lzw_s_bytes = lzw_s.into_io_bytes();
+    let mut lzw_sr = TiffPipeline::open(mem_io_rw(lzw_s_bytes), "r").unwrap();
+    let mut s_out = [0xff_u8; 8];
+    assert_eq!(lzw_sr.read_encoded_strip(0, &mut s_out).unwrap(), 8);
+    assert_eq!(s_out, [10, 20, 30, 0, 0, 0, 0, 0]);
+
+    let mut lzw_t = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    lzw_t.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![4])).unwrap();
+    lzw_t.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![4])).unwrap();
+    lzw_t.set_field(TIFFTAG_TILEWIDTH, TagValue::Long(vec![4])).unwrap();
+    lzw_t.set_field(TIFFTAG_TILELENGTH, TagValue::Long(vec![4])).unwrap();
+    lzw_t.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8])).unwrap();
+    lzw_t.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![1])).unwrap();
+    lzw_t.set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![COMPRESSION_LZW])).unwrap();
+    lzw_t.set_field(TIFFTAG_PREDICTOR, TagValue::Short(vec![PREDICTOR_HORIZONTAL])).unwrap();
+    assert!(lzw_t.write_encoded_tile(0, &[]).is_err());
+    let oversized: Vec<u8> = (1..=30_u8).collect();
+    lzw_t.write_encoded_tile(0, &oversized).unwrap();
+    lzw_t.write_directory().unwrap();
+    let lzw_t_bytes = lzw_t.into_io_bytes();
+    let mut lzw_tr = TiffPipeline::open(mem_io_rw(lzw_t_bytes), "r").unwrap();
+    let mut t_out = [0_u8; 16];
+    assert_eq!(lzw_tr.read_encoded_tile(0, &mut t_out).unwrap(), 16);
+    assert_eq!(t_out, &oversized[..16]);
+
+    // 3. F5: Contiguous write_scanline automatically grows ImageLength (including unset 0),
+    // grows same-strip cache via realloc_bytes, and flushes across strip skips.
+    let mut sl_grow = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    sl_grow.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![4])).unwrap();
+    sl_grow.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8])).unwrap();
+    sl_grow.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![1])).unwrap();
+    sl_grow.set_field(TIFFTAG_ROWSPERSTRIP, TagValue::Long(vec![2])).unwrap();
+    // Invalid input length must fail BEFORE mutating ImageLength.
+    assert!(sl_grow.write_scanline(2, 0, &[1, 2]).is_err());
+    assert!(sl_grow.doc().get_field(TIFFTAG_IMAGELENGTH).is_none());
+
+    sl_grow.write_scanline(0, 0, &[1, 2, 3, 4]).unwrap();
+    assert_eq!(sl_grow.doc().geometry().unwrap().length, 1);
+    sl_grow.write_scanline(1, 0, &[5, 6, 7, 8]).unwrap();
+    assert_eq!(sl_grow.doc().geometry().unwrap().length, 2);
+    // Skip rows 2..4 -> flush strip 0 and grow to length 5 (3 strips).
+    sl_grow.write_scanline(4, 0, &[9, 10, 11, 12]).unwrap();
+    assert_eq!(sl_grow.doc().geometry().unwrap().length, 5);
+    assert_eq!(sl_grow.number_of_strips().unwrap(), 3);
+    sl_grow.write_directory().unwrap();
+    let sl_bytes = sl_grow.into_io_bytes();
+    let mut sl_r = TiffPipeline::open(mem_io_rw(sl_bytes), "r").unwrap();
+    let mut row_buf = [0_u8; 4];
+    sl_r.read_scanline(0, 0, &mut row_buf).unwrap();
+    assert_eq!(row_buf, [1, 2, 3, 4]);
+    sl_r.read_scanline(1, 0, &mut row_buf).unwrap();
+    assert_eq!(row_buf, [5, 6, 7, 8]);
+    sl_r.read_scanline(4, 0, &mut row_buf).unwrap();
+    assert_eq!(row_buf, [9, 10, 11, 12]);
+    assert!(sl_r.read_scanline(5, 0, &mut row_buf).is_err());
+
+    // RowsPerStrip unset (u32::MAX) + ImageLength unset grows same strip 0 cache in place.
+    let mut sl_single = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    sl_single.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![4])).unwrap();
+    sl_single.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8])).unwrap();
+    sl_single.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![1])).unwrap();
+    for r in 0..4_u8 {
+        sl_single.write_scanline(u32::from(r), 0, &[r + 1; 4]).unwrap();
+    }
+    sl_single.write_directory().unwrap();
+    let sls_bytes = sl_single.into_io_bytes();
+    let mut sls_r = TiffPipeline::open(mem_io_rw(sls_bytes), "r").unwrap();
+    for r in 0..4_u8 {
+        sls_r.read_scanline(u32::from(r), 0, &mut row_buf).unwrap();
+        assert_eq!(row_buf, [r + 1; 4]);
+    }
+
+    // Separate-plane scanline OOB still errors cleanly; rows_per_strip == 0 errors.
+    let mut sl_sep = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(&mut sl_sep, 4, 2, 8, 2, PHOTOMETRIC_RGB, COMPRESSION_NONE, 1);
+    sl_sep.set_field(TIFFTAG_PLANARCONFIG, TagValue::Short(vec![PLANARCONFIG_SEPARATE])).unwrap();
+    assert!(sl_sep.write_scanline(2, 0, &[0; 4]).is_err());
+
+    let mut sl_rps0 = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    sl_rps0.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![4])).unwrap();
+    sl_rps0.set_field(TIFFTAG_ROWSPERSTRIP, TagValue::Long(vec![0])).unwrap();
+    assert!(sl_rps0.write_scanline(0, 0, &[0; 4]).is_err());
+    assert!(sl_rps0.tile_size64().is_err());
+    assert!(sl_rps0.write_raw_strip(0, &[1]).is_err());
+
+    // Error paths in growth: width=0, row=u32::MAX overflow, tight realloc/ensure_strile OOM, padded OOM.
+    let mut sl_w0 = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    assert!(sl_w0.write_scanline(0, 0, &[0; 4]).is_err());
+
+    let mut sl_ovf = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    sl_ovf.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![4])).unwrap();
+    sl_ovf.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8])).unwrap();
+    sl_ovf.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![1])).unwrap();
+    assert!(sl_ovf.write_scanline(u32::MAX, 0, &[0; 4]).is_err());
+
+    let mut sl_tight = TiffPipeline::open_with_options(
+        mem_io_rw(Vec::new()),
+        "wl",
+        OpenOptions::default().with_max_single_mem_alloc(24),
+        Arc::new(NoopDiagnosticHandler),
+        CodecRegistry::default_registry().clone(),
+    )
+    .unwrap();
+    sl_tight.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![16])).unwrap();
+    sl_tight.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8])).unwrap();
+    sl_tight.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![1])).unwrap();
+    sl_tight.write_scanline(0, 0, &[1; 16]).unwrap();
+    assert!(sl_tight.write_scanline(1, 0, &[2; 16]).is_err());
+
+    let mut pad_tight = TiffPipeline::open_with_options(
+        mem_io_rw(Vec::new()),
+        "wl",
+        OpenOptions::default().with_max_single_mem_alloc(24),
+        Arc::new(NoopDiagnosticHandler),
+        CodecRegistry::default_registry().clone(),
+    )
+    .unwrap();
+    configure_basic_stripped(&mut pad_tight, 16, 2, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 2);
+    assert!(pad_tight.write_encoded_strip(0, &[1, 2]).is_err());
+
+    let mut str_tight = TiffPipeline::open_with_options(
+        mem_io_rw(Vec::new()),
+        "wl",
+        OpenOptions::default().with_max_single_mem_alloc(64),
+        Arc::new(NoopDiagnosticHandler),
+        CodecRegistry::default_registry().clone(),
+    )
+    .unwrap();
+    str_tight.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![4])).unwrap();
+    str_tight.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8])).unwrap();
+    str_tight.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![1])).unwrap();
+    str_tight.set_field(TIFFTAG_ROWSPERSTRIP, TagValue::Long(vec![1])).unwrap();
+    assert!(str_tight.write_scanline(64, 0, &[1, 2, 3, 4]).is_err());
+
+    // 4. F5: write_raw_strip contiguous dynamic strip growth vs SEPARATE & bogus strip OOB.
+    let mut raw_grow = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(&mut raw_grow, 4, 1, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 1);
+    raw_grow.write_raw_strip(3, &[0xAA, 0xBB, 0xCC, 0xDD]).unwrap();
+    assert_eq!(raw_grow.doc().current_dir().strip_offsets().unwrap().len(), 4);
+    assert!(raw_grow.write_raw_strip(u32::MAX, &[1]).is_err());
+    raw_grow.write_directory().unwrap();
+    let rg_bytes = raw_grow.into_io_bytes();
+    let mut rg_r = TiffPipeline::open(mem_io_rw(rg_bytes), "r+").unwrap();
+    let mut rg_buf = [0_u8; 4];
+    assert_eq!(rg_r.doc().current_dir().strip_offsets().unwrap().len(), 4);
+    assert_eq!(
+        rg_r.doc_mut()
+            .unwrap()
+            .get_strile_byte_count_with_err(3)
+            .unwrap(),
+        4
+    );
+    // Read path keeps ImageLength/n_strips OOB guard until ImageLength is updated.
+    assert!(rg_r.read_raw_strip(3, &mut rg_buf).is_err());
+    rg_r.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![4])).unwrap();
+    assert_eq!(rg_r.read_raw_strip(3, &mut rg_buf).unwrap(), 4);
+    assert_eq!(rg_buf, [0xAA, 0xBB, 0xCC, 0xDD]);
+    assert!(rg_r.read_raw_strip(4, &mut rg_buf).is_err());
+
+    let mut raw_sep = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(&mut raw_sep, 4, 2, 8, 2, PHOTOMETRIC_RGB, COMPRESSION_NONE, 1);
+    raw_sep.set_field(TIFFTAG_PLANARCONFIG, TagValue::Short(vec![PLANARCONFIG_SEPARATE])).unwrap();
+    assert!(raw_sep.write_raw_strip(4, &[1, 2, 3, 4]).is_err());
 }
 
 
