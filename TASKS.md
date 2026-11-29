@@ -58,12 +58,12 @@
 - [x] Pass Stage 6 4-model code review and close all findings in `BUGS.md`
 
 ## Stage 7: Downstream Verification, Benchmarks, Fuzzing & Release Audit
-- [ ] Pass `tests/downstream/test_imagemagick.sh` (real ImageMagick 7.1.2 drop-in, `LD_DEBUG=libs` verified)
-- [ ] Pass `tests/downstream/test_libgeotiff.sh` (real `libgeotiff.so.5` drop-in, `LD_DEBUG=libs` verified)
-- [ ] Pass `tests/downstream/test_gdal.sh` (real GDAL 3.13.2 GTiff/BigTIFF/COG/GeoKey/warning-suppression/all-codecs drop-in)
-- [ ] Pass `tests/downstream/test_pillow.sh` (real Pillow 13.0.0 drop-in, exact 3-line `TIFFLIB_VERSION_STR` parity & `LD_DEBUG=libs,bindings` verified)
-- [ ] Pass `tests/downstream/test_tiff_tools.sh` (real `tiffinfo` & `tiffcp` drop-in)
-- [ ] Pass `tests/downstream/run_harnesses.sh` (`opencv_harness.cpp`, `leptonica_harness.c`, `vw_harness.cpp`)
-- [ ] Pass `tests/fuzz/` deterministic malformed-input & differential fuzzing suite and `scripts/bench.sh` vs system `libtiff.so.6`
-- [ ] Pass final `./scripts/coverage.sh` (>= 98.0% production lines & regions), `./scripts/verify_abi.sh`, and `./scripts/check_hygiene.sh`
-- [ ] Pass Stage 7 4-model final review and ensure all entries in `BUGS.md` are resolved/accounted for
+- [x] Pass `tests/downstream/test_imagemagick.sh` (real ImageMagick 7.1.2 drop-in, `LD_DEBUG=libs` verified)
+- [x] Pass `tests/downstream/test_libgeotiff.sh` (real `libgeotiff.so.5` drop-in, `LD_DEBUG=libs` verified)
+- [x] Pass `tests/downstream/test_gdal.sh` (real GDAL 3.13.2 GTiff/BigTIFF/COG/GeoKey/warning-suppression/all-codecs drop-in)
+- [x] Pass `tests/downstream/test_pillow.sh` (real Pillow 13.0.0 drop-in, exact 3-line `TIFFLIB_VERSION_STR` parity & `LD_DEBUG=libs,bindings` verified)
+- [x] Pass `tests/downstream/test_tiff_tools.sh` (real `tiffinfo` & `tiffcp` drop-in)
+- [x] Pass `tests/downstream/run_harnesses.sh` (`opencv_harness.cpp`, `leptonica_harness.c`, `vw_harness.cpp`)
+- [x] Pass `tests/fuzz/` deterministic malformed-input & differential fuzzing suite and `scripts/bench.sh` vs system `libtiff.so.6`
+- [x] Pass final `./scripts/coverage.sh` (>= 98.0% production lines & regions), `./scripts/verify_abi.sh`, and `./scripts/check_hygiene.sh`
+- [x] Pass Stage 7 4-model final review and ensure all entries in `BUGS.md` are resolved/accounted for
