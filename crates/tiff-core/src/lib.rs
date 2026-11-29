@@ -26,6 +26,9 @@
 
 //! Core TIFF constants, checked arithmetic, byte-swapping, color math, and allocation limits.
 
+pub mod color;
+pub mod swab;
+
 #[cfg(test)]
 mod lib_tests;
 
