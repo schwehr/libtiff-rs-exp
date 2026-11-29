@@ -26,13 +26,13 @@
 
 use std::fmt;
 use std::fs::{File, OpenOptions as FsOpenOptions};
-use std::io;
+use std::io::{self, Seek, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tiff_core::error::{Diagnostic, TiffError, TiffResult};
+use tiff_core::error::{DiagArg, Diagnostic, TiffError, TiffResult};
 use tiff_core::tags::{FILLORDER_LSB2MSB, FILLORDER_MSB2LSB};
 
 #[cfg(test)]
@@ -156,35 +156,33 @@ pub struct OpenMode {
     pub lazy_strile_load: bool,
 }
 
-fn bad_mode(msg: impl Into<String>) -> TiffError {
-    TiffError::Unsupported(msg.into())
+fn bad_mode(mode: &str) -> TiffError {
+    TiffError::Diagnostic(Diagnostic::error(
+        "TIFFOpen",
+        "\"%s\": Bad mode",
+        vec![DiagArg::Str(mode.to_owned())],
+    ))
 }
 
 impl OpenMode {
     /// Parses a LibTIFF mode string (`r`, `w`, `a`, `+`, `l`, `b`, `4`, `8`, `m`, `M`, `c`, `C`,
-    /// `h`, `O`, `H`, `B`, `L`, `D`) matching `TIFFOpen` / `TIFFClientOpen` semantics.
+    /// `h`, `O`, `H`, `B`, `L`, `D`, plus stdio/harmless letters ignored by upstream `switch`)
+    /// matching LibTIFF 4.7.2 `TIFFOpen` / `TIFFClientOpen` semantics.
     pub fn parse(mode: &str) -> TiffResult<Self> {
         let bytes = mode.as_bytes();
         let Some(&first) = bytes.first() else {
-            return Err(bad_mode("Invalid TIFF open mode: empty mode string"));
+            return Err(bad_mode(mode));
         };
 
-        let mut idx = 1;
         let has_plus = bytes.get(1) == Some(&b'+');
-        if has_plus {
-            idx = 2;
-        }
+        let idx = if has_plus { 2 } else { 1 };
 
         let access = match (first, has_plus) {
             (b'r', false) => OpenAccess::Read,
             (b'r', true) => OpenAccess::ReadWrite,
             (b'w', _) => OpenAccess::WriteTruncate,
             (b'a', _) => OpenAccess::Append,
-            _ => {
-                return Err(bad_mode(format!(
-                    "Invalid TIFF open mode '{mode}': expected leading 'r', 'w', or 'a'"
-                )));
-            }
+            _ => return Err(bad_mode(mode)),
         };
 
         let mut endian_override: Option<ModeEndianOverride> = None;
@@ -200,68 +198,50 @@ impl OpenMode {
         for &ch in &bytes[idx..] {
             match ch {
                 b'l' => {
-                    if endian_override == Some(ModeEndianOverride::Big) {
-                        return Err(bad_mode(format!(
-                            "Conflicting endian mode flags 'l' and 'b' in '{mode}'"
-                        )));
+                    #[cfg(target_endian = "big")]
+                    {
+                        endian_override = Some(ModeEndianOverride::Little);
                     }
-                    endian_override = Some(ModeEndianOverride::Little);
+                    #[cfg(not(target_endian = "big"))]
+                    if endian_override.is_none() {
+                        endian_override = Some(ModeEndianOverride::Little);
+                    }
                 }
                 b'b' => {
-                    if endian_override == Some(ModeEndianOverride::Little) {
-                        return Err(bad_mode(format!(
-                            "Conflicting endian mode flags 'l' and 'b' in '{mode}'"
-                        )));
+                    #[cfg(not(target_endian = "big"))]
+                    {
+                        endian_override = Some(ModeEndianOverride::Big);
                     }
-                    endian_override = Some(ModeEndianOverride::Big);
+                    #[cfg(target_endian = "big")]
+                    if endian_override.is_none() {
+                        endian_override = Some(ModeEndianOverride::Big);
+                    }
                 }
                 b'4' => {
-                    if format_override == Some(ModeFormatOverride::BigTiff) {
-                        return Err(bad_mode(format!(
-                            "Conflicting format mode flags '4' and '8' in '{mode}'"
-                        )));
+                    if format_override.is_none() {
+                        format_override = Some(ModeFormatOverride::Classic);
                     }
-                    format_override = Some(ModeFormatOverride::Classic);
                 }
-                b'8' => {
-                    if format_override == Some(ModeFormatOverride::Classic) {
-                        return Err(bad_mode(format!(
-                            "Conflicting format mode flags '4' and '8' in '{mode}'"
-                        )));
-                    }
-                    format_override = Some(ModeFormatOverride::BigTiff);
-                }
+                b'8' => format_override = Some(ModeFormatOverride::BigTiff),
                 b'm' => {
-                    if mmap_override == Some(true) {
-                        return Err(bad_mode(format!(
-                            "Conflicting mmap mode flags 'm' and 'M' in '{mode}'"
-                        )));
+                    if access.is_read_only() {
+                        mmap_override = Some(false);
                     }
-                    mmap_override = Some(false);
                 }
                 b'M' => {
-                    if mmap_override == Some(false) {
-                        return Err(bad_mode(format!(
-                            "Conflicting mmap mode flags 'm' and 'M' in '{mode}'"
-                        )));
+                    if access.is_read_only() {
+                        mmap_override = Some(true);
                     }
-                    mmap_override = Some(true);
                 }
                 b'c' => {
-                    if strip_chop_override == Some(true) {
-                        return Err(bad_mode(format!(
-                            "Conflicting stripchop mode flags 'c' and 'C' in '{mode}'"
-                        )));
+                    if access.is_read_only() {
+                        strip_chop_override = Some(false);
                     }
-                    strip_chop_override = Some(false);
                 }
                 b'C' => {
-                    if strip_chop_override == Some(false) {
-                        return Err(bad_mode(format!(
-                            "Conflicting stripchop mode flags 'c' and 'C' in '{mode}'"
-                        )));
+                    if access.is_read_only() {
+                        strip_chop_override = Some(true);
                     }
-                    strip_chop_override = Some(true);
                 }
                 b'h' => header_only = true,
                 b'D' => defer_strile_load = true,
@@ -272,50 +252,26 @@ impl OpenMode {
                     }
                 }
                 b'H' => {
-                    if fill_order_set == Some(ModeFillOrder::Lsb2Msb) {
-                        return Err(bad_mode(format!(
-                            "Conflicting fill-order mode flags in '{mode}'"
-                        )));
-                    }
                     fill_order_set = Some(ModeFillOrder::Msb2Lsb);
                     deprecated_host_fill_order = true;
                 }
-                b'B' => {
-                    if fill_order_set == Some(ModeFillOrder::Lsb2Msb) {
-                        return Err(bad_mode(format!(
-                            "Conflicting fill-order mode flags in '{mode}'"
-                        )));
-                    }
-                    fill_order_set = Some(ModeFillOrder::Msb2Lsb);
-                }
-                b'L' => {
-                    if fill_order_set == Some(ModeFillOrder::Msb2Lsb) {
-                        return Err(bad_mode(format!(
-                            "Conflicting fill-order mode flags in '{mode}'"
-                        )));
-                    }
-                    fill_order_set = Some(ModeFillOrder::Lsb2Msb);
-                }
-                _ => {
-                    let bad_ch = char::from(ch);
-                    return Err(bad_mode(format!(
-                        "Invalid TIFF open mode flag '{bad_ch}' in '{mode}'"
-                    )));
-                }
+                b'B' => fill_order_set = Some(ModeFillOrder::Msb2Lsb),
+                b'L' => fill_order_set = Some(ModeFillOrder::Lsb2Msb),
+                _ => {}
             }
         }
 
         // Upstream TIFFClientOpen enables TIFF_MAPPED and honors m/M/c/C only when O_RDONLY,
-        // while keeping TIFF_STRIPCHOP set by default on O_RDWR (STRIPCHOP_DEFAULT).
+        // and sets TIFF_STRIPCHOP by default only on O_RDONLY and O_RDWR (r / r+), not w / a.
         let allow_mmap = if access.is_read_only() {
             mmap_override.unwrap_or(true)
         } else {
             false
         };
-        let strip_chop = if access.is_read_only() {
-            strip_chop_override.unwrap_or(true)
-        } else {
-            true
+        let strip_chop = match access {
+            OpenAccess::Read => strip_chop_override.unwrap_or(true),
+            OpenAccess::ReadWrite => true,
+            OpenAccess::WriteTruncate | OpenAccess::Append => false,
         };
 
         Ok(Self {
@@ -330,6 +286,22 @@ impl OpenMode {
             defer_strile_load,
             lazy_strile_load,
         })
+    }
+
+    /// Returns `true` when deprecated `'H'` host-fill-order mode was specified.
+    pub const fn fill_order_h_deprecated(&self) -> bool {
+        self.deprecated_host_fill_order
+    }
+
+    /// Emits upstream warning diagnostics triggered by open-mode flags (e.g., deprecated `'H'`).
+    pub fn emit_mode_warnings(&self, path: &str, diag: &dyn DiagnosticHandler) {
+        if self.deprecated_host_fill_order {
+            diag.emit(&Diagnostic::warning(
+                path.to_owned(),
+                "H(ost) mode is deprecated. Since libtiff 4.5.1, it is an alias of 'B' / FILLORDER_MSB2LSB.",
+                Vec::new(),
+            ));
+        }
     }
 
     /// Formats the normalized canonical LibTIFF mode string representing these effective flags.
@@ -401,6 +373,11 @@ pub trait TiffIo: Send {
 
     /// Flushes any buffered writes to the underlying backing store.
     fn flush(&mut self) -> TiffResult<()>;
+
+    /// Seeks to the logical end of the stream and returns the resulting byte offset.
+    fn seek_end(&mut self) -> TiffResult<u64> {
+        self.size()
+    }
 
     /// Reads the exact number of bytes required to fill `buf` starting at `offset`.
     fn read_exact_at(&mut self, mut offset: u64, mut buf: &mut [u8]) -> TiffResult<()> {
@@ -538,9 +515,13 @@ impl TiffIo for FdIo {
 
     fn flush(&mut self) -> TiffResult<()> {
         if self.access.allows_write() {
-            self.file.sync_data()?;
+            self.file.flush()?;
         }
         Ok(())
+    }
+
+    fn seek_end(&mut self) -> TiffResult<u64> {
+        self.file.seek(io::SeekFrom::End(0)).map_err(Into::into)
     }
 }
 
@@ -625,6 +606,10 @@ impl TiffIo for FileIo {
 
     fn flush(&mut self) -> TiffResult<()> {
         self.inner.flush()
+    }
+
+    fn seek_end(&mut self) -> TiffResult<u64> {
+        self.inner.seek_end()
     }
 }
 
@@ -777,6 +762,10 @@ impl TiffIo for MemoryIo {
     fn flush(&mut self) -> TiffResult<()> {
         Ok(())
     }
+
+    fn seek_end(&mut self) -> TiffResult<u64> {
+        Ok(self.data.len() as u64)
+    }
 }
 
 /// Seek origin matching POSIX `SEEK_SET`, `SEEK_CUR`, and `SEEK_END`.
@@ -870,6 +859,7 @@ pub struct ClientCallbackIo {
     pos: u64,
     pos_known: bool,
     closed: bool,
+    close_armed: bool,
 }
 
 impl fmt::Debug for ClientCallbackIo {
@@ -879,6 +869,7 @@ impl fmt::Debug for ClientCallbackIo {
             .field("pos", &self.pos)
             .field("pos_known", &self.pos_known)
             .field("closed", &self.closed)
+            .field("close_armed", &self.close_armed)
             .finish()
     }
 }
@@ -892,6 +883,7 @@ impl ClientCallbackIo {
             pos: 0,
             pos_known: false,
             closed: false,
+            close_armed: true,
         }
     }
 
@@ -938,12 +930,23 @@ impl ClientCallbackIo {
         self.closed
     }
 
+    /// Returns `true` while [`Drop`] is armed to invoke the underlying close callback.
+    pub const fn is_close_armed(&self) -> bool {
+        self.close_armed
+    }
+
+    /// Disarms the automatic close-callback invocation on [`Drop`] (used by `TIFFCleanup`).
+    pub fn disarm_close(&mut self) {
+        self.close_armed = false;
+    }
+
     /// Closes the underlying client stream (idempotent if already closed).
     pub fn close(&mut self) -> TiffResult<()> {
         if self.closed {
             return Ok(());
         }
         self.closed = true;
+        self.close_armed = false;
         self.pos_known = false;
         self.ops.close()
     }
@@ -959,9 +962,6 @@ impl ClientCallbackIo {
     }
 
     fn seek_to(&mut self, offset: u64) -> TiffResult<()> {
-        if self.pos_known && self.pos == offset {
-            return Ok(());
-        }
         self.pos_known = false;
         let actual = self.ops.seek(offset, SeekOrigin::Start)?;
         if actual != offset {
@@ -973,46 +973,41 @@ impl ClientCallbackIo {
                 ),
             });
         }
-        self.pos = actual;
-        self.pos_known = true;
         Ok(())
     }
+
     fn finish_client_io(
         &mut self,
+        start_offset: u64,
         res: TiffResult<usize>,
         limit: usize,
         op: &str,
     ) -> TiffResult<usize> {
         match res {
             Ok(n) if n <= limit => {
-                let Some(next) = self.pos.checked_add(n as u64) else {
-                    self.pos_known = false;
+                let Some(next) = start_offset.checked_add(n as u64) else {
                     return Err(TiffError::integer_overflow(IO_MODULE));
                 };
                 self.pos = next;
+                self.pos_known = true;
                 Ok(n)
             }
-            Ok(n) => {
-                self.pos_known = false;
-                Err(TiffError::Io {
-                    kind: io::ErrorKind::InvalidData,
-                    message: format!(
-                        "client {op} returned {n} bytes exceeding buffer length {limit}"
-                    ),
-                })
-            }
-            Err(e) => {
-                self.pos_known = false;
-                Err(e)
-            }
+            Ok(n) => Err(TiffError::Io {
+                kind: io::ErrorKind::InvalidData,
+                message: format!(
+                    "client {op} returned {n} bytes exceeding buffer length {limit}"
+                ),
+            }),
+            Err(e) => Err(e),
         }
     }
 }
 
 impl Drop for ClientCallbackIo {
     fn drop(&mut self) {
-        if !self.closed {
+        if !self.closed && self.close_armed {
             self.closed = true;
+            self.close_armed = false;
             self.pos_known = false;
             let _ = self.ops.close();
         }
@@ -1026,8 +1021,9 @@ impl TiffIo for ClientCallbackIo {
             return Ok(0);
         }
         self.seek_to(offset)?;
+        self.pos_known = false;
         let res = self.ops.read(buf);
-        self.finish_client_io(res, buf.len(), "read")
+        self.finish_client_io(offset, res, buf.len(), "read")
     }
 
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> TiffResult<usize> {
@@ -1036,18 +1032,29 @@ impl TiffIo for ClientCallbackIo {
             return Ok(0);
         }
         self.seek_to(offset)?;
+        self.pos_known = false;
         let res = self.ops.write(buf);
-        self.finish_client_io(res, buf.len(), "write")
+        self.finish_client_io(offset, res, buf.len(), "write")
     }
 
     fn size(&mut self) -> TiffResult<u64> {
         self.ensure_open()?;
+        self.pos_known = false;
         self.ops.size()
     }
 
     fn flush(&mut self) -> TiffResult<()> {
         self.ensure_open()?;
         Ok(())
+    }
+
+    fn seek_end(&mut self) -> TiffResult<u64> {
+        self.ensure_open()?;
+        self.pos_known = false;
+        let end = self.ops.seek(0, SeekOrigin::End)?;
+        self.pos = end;
+        self.pos_known = true;
+        Ok(end)
     }
 }
 

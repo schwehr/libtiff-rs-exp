@@ -75,34 +75,58 @@ fn test_endian_numeric_roundtrips_and_errors() {
 
         let u16s = [1_u16, 0x0203, 0xFFFF];
         let enc16 = endian.encode_u16_slice(&u16s).unwrap();
+        let mut out16 = vec![0_u8; enc16.len()];
+        endian.write_u16_slice(&u16s, &mut out16).unwrap();
+        assert_eq!(out16, enc16);
         assert_eq!(endian.read_u16_slice(&enc16).unwrap(), u16s);
 
         let i16s = [-10_i16, 0, 32000];
         let enc_i16 = endian.encode_i16_slice(&i16s).unwrap();
+        let mut out_i16 = vec![0_u8; enc_i16.len()];
+        endian.write_i16_slice(&i16s, &mut out_i16).unwrap();
+        assert_eq!(out_i16, enc_i16);
         assert_eq!(endian.read_i16_slice(&enc_i16).unwrap(), i16s);
 
         let u32s = [1_u32, 0xDEAD_BEEF];
         let enc32 = endian.encode_u32_slice(&u32s).unwrap();
+        let mut out32 = vec![0_u8; enc32.len()];
+        endian.write_u32_slice(&u32s, &mut out32).unwrap();
+        assert_eq!(out32, enc32);
         assert_eq!(endian.read_u32_slice(&enc32).unwrap(), u32s);
 
         let i32s = [-5_i32, 123_456];
         let enc_i32 = endian.encode_i32_slice(&i32s).unwrap();
+        let mut out_i32 = vec![0_u8; enc_i32.len()];
+        endian.write_i32_slice(&i32s, &mut out_i32).unwrap();
+        assert_eq!(out_i32, enc_i32);
         assert_eq!(endian.read_i32_slice(&enc_i32).unwrap(), i32s);
 
         let u64s = [0_u64, 0xCAFE_BABE_1234_5678];
         let enc64 = endian.encode_u64_slice(&u64s).unwrap();
+        let mut out64 = vec![0_u8; enc64.len()];
+        endian.write_u64_slice(&u64s, &mut out64).unwrap();
+        assert_eq!(out64, enc64);
         assert_eq!(endian.read_u64_slice(&enc64).unwrap(), u64s);
 
         let i64s = [i64::MIN, i64::MAX];
         let enc_i64 = endian.encode_i64_slice(&i64s).unwrap();
+        let mut out_i64 = vec![0_u8; enc_i64.len()];
+        endian.write_i64_slice(&i64s, &mut out_i64).unwrap();
+        assert_eq!(out_i64, enc_i64);
         assert_eq!(endian.read_i64_slice(&enc_i64).unwrap(), i64s);
 
         let f32s = [1.25_f32, -0.5_f32];
         let enc_f32 = endian.encode_f32_slice(&f32s).unwrap();
+        let mut out_f32 = vec![0_u8; enc_f32.len()];
+        endian.write_f32_slice(&f32s, &mut out_f32).unwrap();
+        assert_eq!(out_f32, enc_f32);
         assert_eq!(endian.read_f32_slice(&enc_f32).unwrap(), f32s);
 
         let f64s = [std::f64::consts::PI, -0.0_f64];
         let enc_f64 = endian.encode_f64_slice(&f64s).unwrap();
+        let mut out_f64 = vec![0_u8; enc_f64.len()];
+        endian.write_f64_slice(&f64s, &mut out_f64).unwrap();
+        assert_eq!(out_f64, enc_f64);
         assert_eq!(endian.read_f64_slice(&enc_f64).unwrap(), f64s);
     }
 
@@ -121,6 +145,10 @@ fn test_endian_numeric_roundtrips_and_errors() {
     assert!(Endian::Little.read_u64_slice(&[1, 2, 3]).is_err());
     assert!(Endian::Little.write_u16_slice(&[1, 2], &mut [0_u8; 2]).is_err());
     assert!(Endian::Little.write_u64_slice(&[1], &mut [0_u8; 4]).is_err());
+    assert!(matches!(
+        reserve_byte_vec(usize::MAX),
+        Err(TiffError::OutOfMemory { .. })
+    ));
 }
 
 #[test]
@@ -181,16 +209,16 @@ fn test_tiff_header_classic_and_bigtiff_roundtrip() {
 fn test_tiff_header_validation_and_error_cases() {
     // Truncated header (< 8 bytes) and truncated BigTIFF header (8..16 bytes).
     let mut empty = MemoryIo::read_only(vec![b'I', b'I', 42, 0], "short");
-    assert!(matches!(
-        TiffHeader::read_from(&mut empty),
-        Err(TiffError::InvalidHeader(_))
-    ));
+    assert_eq!(
+        TiffHeader::read_from(&mut empty).unwrap_err(),
+        TiffError::InvalidHeader("Cannot read TIFF header".into())
+    );
 
     let mut short_big = MemoryIo::read_only(vec![b'I', b'I', 43, 0, 8, 0, 0, 0], "short_big");
-    assert!(matches!(
-        TiffHeader::read_from(&mut short_big),
-        Err(TiffError::InvalidHeader(_))
-    ));
+    assert_eq!(
+        TiffHeader::read_from(&mut short_big).unwrap_err(),
+        TiffError::InvalidHeader("Cannot read TIFF header".into())
+    );
 
     // Non-EOF IO error propagation from read_from.
     struct ErrIo;
@@ -237,19 +265,19 @@ fn test_tiff_header_validation_and_error_cases() {
         vec![b'I', b'I', 43, 0, 16, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0],
         "off16",
     );
-    assert!(matches!(
-        TiffHeader::read_from(&mut bad_off_sz),
-        Err(TiffError::InvalidHeader(_))
-    ));
+    assert_eq!(
+        TiffHeader::read_from(&mut bad_off_sz).unwrap_err(),
+        TiffError::InvalidHeader("Not a TIFF file, bad BigTIFF offsetsize 16 (0x10)".into())
+    );
 
     let mut bad_res = MemoryIo::read_only(
         vec![b'I', b'I', 43, 0, 8, 0, 1, 0, 16, 0, 0, 0, 0, 0, 0, 0],
         "res1",
     );
-    assert!(matches!(
-        TiffHeader::read_from(&mut bad_res),
-        Err(TiffError::InvalidHeader(_))
-    ));
+    assert_eq!(
+        TiffHeader::read_from(&mut bad_res).unwrap_err(),
+        TiffError::InvalidHeader("Not a TIFF file, bad BigTIFF unused 1 (0x1)".into())
+    );
 
     // Header write_to validation errors.
     let mut mem = MemoryIo::new("w");

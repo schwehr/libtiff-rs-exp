@@ -1118,9 +1118,14 @@ impl TiffDocument {
                 {
                     if let Ok(geom) = dir.geometry() {
                         let file_size = self.io.size().ok();
-                        if let Ok(Some(chopped)) =
-                            geom.chopped_strip_layout(offs, cnts, is_big, true, file_size)
-                        {
+                        if let Ok(Some(chopped)) = geom.chopped_strip_layout(
+                            offs,
+                            cnts,
+                            is_big,
+                            true,
+                            file_size,
+                            &mut self.tracker,
+                        ) {
                             dir.apply_chopped_layout(chopped);
                         }
                     }

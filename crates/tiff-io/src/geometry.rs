@@ -24,7 +24,7 @@
 
 //! Checked 64-bit strip/tile layout geometry and strip chopping matching LibTIFF 4.7.2.
 
-use tiff_core::alloc::try_reserve_vec;
+use tiff_core::alloc::AllocTracker;
 use tiff_core::error::{TiffError, TiffResult};
 use tiff_core::math::{
     add_64, cast_u64_to_u32, compute_row_size_64, howmany8_64, multiply_32, multiply_64,
@@ -45,8 +45,12 @@ pub const STRIPCHOP_DEFAULT_SIZE: u64 = 8192;
 pub const BIGTIFF_CHOP_THRESHOLD: u64 = i32::MAX as u64;
 /// Target byte size per strip (`512 MiB`) when chopping huge BigTIFF strips.
 pub const BIGTIFF_CHOP_TARGET_SIZE: u64 = 0x2000_0000;
-/// Threshold above which strip chopping checks backing stream size before allocating strip arrays.
-const CHOP_FILESIZE_CHECK_STRIPS: u64 = 1_000_000;
+
+const _: () = assert!(
+    (((u32::MAX as u128 * u16::MAX as u128).div_ceil(8)) * u16::MAX as u128) <= u64::MAX as u128
+);
+const _: () = assert!((u32::MAX as u128) * (BIGTIFF_CHOP_THRESHOLD as u128) <= u64::MAX as u128);
+const _: () = assert!(u32::MAX as usize <= isize::MAX as usize);
 
 /// Core TIFF image geometry fields used for scanline, strip, tile, and chop calculations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,7 +134,7 @@ impl ImageGeometry {
         self.tile_width > 0 || self.tile_length > 0
     }
 
-    fn ycbcr_yblock_bytes(&self, span_x: u32) -> TiffResult<(u64, u16)> {
+    fn ycbcr_yblock_bytes(&self, span_x: u32, module: &str) -> TiffResult<(u64, u16)> {
         if self.samples_per_pixel != 3 {
             return Err(TiffError::InvalidTagValue {
                 tag: TIFFTAG_SAMPLESPERPIXEL,
@@ -139,6 +143,16 @@ impl ImageGeometry {
                     self.samples_per_pixel
                 ),
             });
+        }
+        if span_x == 0
+            || self.ycbcr_subsampling[0] == 0
+            || self.ycbcr_subsampling[1] == 0
+            || self.bits_per_sample == 0
+        {
+            return Err(TiffError::invalid_argument(
+                module.to_owned(),
+                "Zero dimension, subsampling, or bit depth for YCbCr storage in %s",
+            ));
         }
         let sub_x = validate_subsampling_factor(self.ycbcr_subsampling[0], "horizontal")?;
         let sub_y = validate_subsampling_factor(self.ycbcr_subsampling[1], "vertical")?;
@@ -169,7 +183,7 @@ impl ImageGeometry {
                 && self.samples_per_pixel == 3
                 && !is_upsampled
             {
-                let (yblock_bytes, sub_y) = self.ycbcr_yblock_bytes(self.width)?;
+                let (yblock_bytes, sub_y) = self.ycbcr_yblock_bytes(self.width, MOD)?;
                 yblock_bytes / u64::from(sub_y)
             } else {
                 compute_row_size_64(self.width, self.samples_per_pixel, self.bits_per_sample)
@@ -190,7 +204,12 @@ impl ImageGeometry {
     /// Computes unpacked raster scanline byte size (`TIFFRasterScanlineSize64`) across all samples.
     pub fn raster_scanline_size64(&self) -> TiffResult<u64> {
         const MOD: &str = "TIFFRasterScanlineSize64";
-        let bytes = compute_row_size_64(self.width, self.samples_per_pixel, self.bits_per_sample);
+        let bytes = if self.planar_config == PLANARCONFIG_SEPARATE {
+            let per_plane = compute_row_size_64(self.width, 1, self.bits_per_sample);
+            per_plane * u64::from(self.samples_per_pixel)
+        } else {
+            compute_row_size_64(self.width, self.samples_per_pixel, self.bits_per_sample)
+        };
         if bytes == 0 {
             return Err(TiffError::invalid_argument(
                 MOD,
@@ -201,7 +220,7 @@ impl ImageGeometry {
     }
 
     fn ycbcr_strile_bytes(&self, span_x: u32, nrows: u32, module: &str) -> TiffResult<u64> {
-        let (yblock_bytes, sub_y) = self.ycbcr_yblock_bytes(span_x)?;
+        let (yblock_bytes, sub_y) = self.ycbcr_yblock_bytes(span_x, module)?;
         let y_blocks = u64::from(nrows).div_ceil(u64::from(sub_y));
         multiply_64(yblock_bytes, y_blocks, module)
     }
@@ -250,13 +269,12 @@ impl ImageGeometry {
 
     /// Computes the expected uncompressed byte size of `strip` (handling a shorter final strip).
     pub fn expected_strip_size64(&self, strip: u32) -> TiffResult<u64> {
-        let nstrips = self.number_of_strips()?;
+        let (nstrips, per_plane) = self.number_of_strips_with_plane()?;
         if strip >= nstrips {
             return Err(TiffError::InvalidIfd(format!(
                 "Strip index {strip} out of range (max {nstrips})"
             )));
         }
-        let per_plane = self.strips_per_plane()?;
         let eff_rps = self.effective_rows_per_strip();
         let row_start = (strip % per_plane).saturating_mul(eff_rps);
         let nrows = self.length.saturating_sub(row_start).min(eff_rps);
@@ -301,32 +319,32 @@ impl ImageGeometry {
                 message: "RowsPerStrip must be non-zero".to_owned(),
             });
         }
-        if self.length == 0 {
-            return Ok(0);
+        if self.rows_per_strip == u32::MAX {
+            return Ok(1);
         }
         Ok(self.length.div_ceil(self.rows_per_strip))
     }
 
-    /// Computes total number of strips (`TIFFNumberOfStrips`).
-    pub fn number_of_strips(&self) -> TiffResult<u32> {
+    fn number_of_strips_with_plane(&self) -> TiffResult<(u32, u32)> {
         const MOD: &str = "TIFFNumberOfStrips";
         let per_plane = self.strips_per_plane()?;
-        if self.planar_config == PLANARCONFIG_SEPARATE {
-            multiply_32(per_plane, u32::from(self.samples_per_pixel), MOD)
+        let total = if self.planar_config == PLANARCONFIG_SEPARATE {
+            multiply_32(per_plane, u32::from(self.samples_per_pixel), MOD)?
         } else {
-            Ok(per_plane)
-        }
+            per_plane
+        };
+        Ok((total, per_plane))
+    }
+
+    /// Computes total number of strips (`TIFFNumberOfStrips`).
+    pub fn number_of_strips(&self) -> TiffResult<u32> {
+        self.number_of_strips_with_plane().map(|(total, _)| total)
     }
 
     /// Computes the strip index containing `row` and `sample` (`TIFFComputeStrip`).
     pub fn compute_strip(&self, row: u32, sample: u16) -> TiffResult<u32> {
         const MOD: &str = "TIFFComputeStrip";
-        if self.rows_per_strip == 0 {
-            return Err(TiffError::InvalidTagValue {
-                tag: TIFFTAG_ROWSPERSTRIP,
-                message: "RowsPerStrip must be non-zero".to_owned(),
-            });
-        }
+        let per_plane = u64::from(self.strips_per_plane()?);
         let base_strip = u64::from(row / self.rows_per_strip);
         if self.planar_config == PLANARCONFIG_SEPARATE {
             if sample >= self.samples_per_pixel {
@@ -338,7 +356,6 @@ impl ImageGeometry {
                     ),
                 });
             }
-            let per_plane = u64::from(self.strips_per_plane()?);
             let idx = base_strip + u64::from(sample) * per_plane;
             cast_u64_to_u32(idx, MOD)
         } else {
@@ -347,8 +364,11 @@ impl ImageGeometry {
     }
 
     /// Suggests a default `RowsPerStrip` targeting ~8 KiB strips (`TIFFDefaultStripSize`).
+    ///
+    /// Signed values `< 1` (`0` or `>= 0x8000_0000`, e.g. `-1`) are treated as unspecified,
+    /// matching LibTIFF `TIFFDefaultStripSize`.
     pub fn default_strip_size(&self, request: u32) -> TiffResult<u32> {
-        if request != 0 {
+        if (request as i32) >= 1 {
             return Ok(request);
         }
         let scanline = self.scanline_size64()?;
@@ -405,19 +425,14 @@ impl ImageGeometry {
     pub fn vtile_size64_upsampled(&self, nrows: u32, is_upsampled: bool) -> TiffResult<u64> {
         const MOD: &str = "TIFFVTileSize64";
         let (tw, _, _) = self.require_tile_dims(MOD)?;
-        let rows = if nrows == u32::MAX {
-            self.length
-        } else {
-            nrows
-        };
-        if rows == 0 {
+        if nrows == 0 {
             return Ok(0);
         }
         if self.is_packed_ycbcr(is_upsampled) {
-            self.ycbcr_strile_bytes(tw, rows, MOD)
+            self.ycbcr_strile_bytes(tw, nrows, MOD)
         } else {
             let row_bytes = self.tile_row_size64()?;
-            multiply_64(u64::from(rows), row_bytes, MOD)
+            multiply_64(u64::from(nrows), row_bytes, MOD)
         }
     }
 
@@ -550,10 +565,11 @@ impl ImageGeometry {
         Ok(total)
     }
 
-    /// Rounds `(width, length)` up to multiples of 16, defaulting `0` to `256` (`TIFFDefaultTileSize`).
+    /// Rounds `(width, length)` up to multiples of 16, defaulting signed `< 1` (`0` or
+    /// `>= 0x8000_0000`) to `256` (`TIFFDefaultTileSize`).
     pub fn default_tile_size(&self, width: u32, length: u32) -> (u32, u32) {
         let round_axis = |v: u32| -> u32 {
-            if v == 0 {
+            if (v as i32) < 1 {
                 256
             } else {
                 v.saturating_add(15) & !15
@@ -562,22 +578,147 @@ impl ImageGeometry {
         (round_axis(width), round_axis(length))
     }
 
-    /// Returns `true` when strip chopping should split the provided uncompressed strip layout.
+    fn plan_chopped_strip_layout(
+        &self,
+        strip_offsets: &[u64],
+        strip_byte_counts: &[u64],
+        strip_chop_enabled: bool,
+        file_size: Option<u64>,
+    ) -> TiffResult<Option<ChopPlan>> {
+        const MOD: &str = "chopped_strip_layout";
+        if !strip_chop_enabled
+            || self.is_tiled()
+            || self.compression != COMPRESSION_NONE
+            || self.width == 0
+            || self.length == 0
+            || self.bits_per_sample == 0
+            || self.samples_per_pixel == 0
+            || strip_offsets.is_empty()
+            || strip_offsets.len() != strip_byte_counts.len()
+        {
+            return Ok(None);
+        }
+        if self.planar_config != PLANARCONFIG_CONTIG && self.samples_per_pixel != 1 {
+            return Ok(None);
+        }
+
+        let (rows_unit, row_unit_bytes) = if self.is_packed_ycbcr(false) {
+            if self.samples_per_pixel != 3
+                || !matches!(self.ycbcr_subsampling[0], 1 | 2 | 4)
+                || !matches!(self.ycbcr_subsampling[1], 1 | 2 | 4)
+            {
+                return Ok(None);
+            }
+            let sub_x = u64::from(self.ycbcr_subsampling[0]);
+            let sub_y = u64::from(self.ycbcr_subsampling[1]);
+            let x_blocks = u64::from(self.width).div_ceil(sub_x);
+            let bits = x_blocks * (sub_x * sub_y + 2) * u64::from(self.bits_per_sample);
+            (self.ycbcr_subsampling[1] as u32, howmany8_64(bits))
+        } else {
+            let spp = if self.planar_config == PLANARCONFIG_CONTIG {
+                self.samples_per_pixel
+            } else {
+                1
+            };
+            (1, compute_row_size_64(self.width, spp, self.bits_per_sample))
+        };
+        if row_unit_bytes > BIGTIFF_CHOP_THRESHOLD {
+            return Ok(None);
+        }
+
+        let (new_rps_u64, new_strip_bytes) = if strip_offsets.len() == 1 {
+            let (new_rps, new_bytes) =
+                chop_chunk_size(STRIPCHOP_DEFAULT_SIZE, rows_unit, row_unit_bytes);
+            if new_rps == 0
+                || new_rps >= u64::from(self.length)
+                || strip_byte_counts[0] <= new_bytes
+            {
+                return Ok(None);
+            }
+            (new_rps, new_bytes)
+        } else {
+            let Ok(orig_strip_bytes) = self.strip_size64() else {
+                return Ok(None);
+            };
+            if orig_strip_bytes <= BIGTIFF_CHOP_THRESHOLD || self.rows_per_strip == 0 {
+                return Ok(None);
+            }
+            let n = strip_offsets.len();
+            for i in 0..n {
+                if i > 0 {
+                    let expected_off = add_64(strip_offsets[i - 1], strip_byte_counts[i - 1], MOD)?;
+                    if strip_offsets[i] != expected_off {
+                        return Ok(None);
+                    }
+                }
+                if i + 1 < n {
+                    if strip_byte_counts[i] != orig_strip_bytes {
+                        return Ok(None);
+                    }
+                } else {
+                    let consumed = u128::from(self.rows_per_strip) * (i as u128);
+                    if consumed >= u128::from(self.length) {
+                        return Ok(None);
+                    }
+                    let rem_rows = (u128::from(self.length) - consumed) as u32;
+                    if rem_rows > self.rows_per_strip {
+                        return Ok(None);
+                    }
+                    let expected_last =
+                        u64::from(rem_rows.div_ceil(rows_unit)) * row_unit_bytes;
+                    if strip_byte_counts[i] < expected_last {
+                        return Ok(None);
+                    }
+                }
+            }
+            let (new_rps, new_bytes) =
+                chop_chunk_size(BIGTIFF_CHOP_TARGET_SIZE, rows_unit, row_unit_bytes);
+            if new_rps >= u64::from(self.length) || new_rps >= u64::from(self.rows_per_strip) {
+                return Ok(None);
+            }
+            (new_rps, new_bytes)
+        };
+
+        let new_rps = new_rps_u64 as u32;
+        let new_nstrips_u64 = u64::from(self.length).div_ceil(new_rps_u64);
+        let new_nstrips = new_nstrips_u64 as usize;
+
+        let start_offset = strip_offsets[0];
+        let total_orig_bytes: u64 = strip_byte_counts
+            .iter()
+            .try_fold(0_u64, |acc, &b| add_64(acc, b, MOD))?;
+        let Some(fsz) = file_size else {
+            return Ok(None);
+        };
+        let last_start = (new_nstrips_u64 - 1) * new_strip_bytes;
+        let last_end = add_64(start_offset, last_start, MOD)?;
+        if last_end > fsz {
+            return Ok(None);
+        }
+
+        Ok(Some(ChopPlan {
+            rows_unit,
+            row_unit_bytes,
+            new_rps,
+            new_strip_bytes,
+            new_nstrips,
+            start_offset,
+            total_orig_bytes,
+        }))
+    }
+
+    /// Returns `true` when strip chopping should split the provided uncompressed strip layout
+    /// without allocating virtual strip vectors.
     pub fn should_chop_strips(
         &self,
         strip_offsets: &[u64],
         strip_byte_counts: &[u64],
-        is_big_tiff: bool,
+        _is_big_tiff: bool,
         strip_chop_enabled: bool,
+        file_size: Option<u64>,
     ) -> bool {
-        self.chopped_strip_layout(
-            strip_offsets,
-            strip_byte_counts,
-            is_big_tiff,
-            strip_chop_enabled,
-            None,
-        )
-        .is_ok_and(|layout| layout.is_some())
+        self.plan_chopped_strip_layout(strip_offsets, strip_byte_counts, strip_chop_enabled, file_size)
+            .is_ok_and(|plan| plan.is_some())
     }
 
     /// Computes a virtual chopped strip layout matching `ChopUpSingleUncompressedStrip` and
@@ -589,137 +730,83 @@ impl ImageGeometry {
         _is_big_tiff: bool,
         strip_chop_enabled: bool,
         file_size: Option<u64>,
+        tracker: &mut AllocTracker,
     ) -> TiffResult<Option<ChoppedStripLayout>> {
         const MOD: &str = "chopped_strip_layout";
-        if !strip_chop_enabled
-            || self.is_tiled()
-            || self.compression != COMPRESSION_NONE
-            || self.length == 0
-            || strip_offsets.is_empty()
-            || strip_offsets.len() != strip_byte_counts.len()
-        {
+        let Some(plan) = self.plan_chopped_strip_layout(
+            strip_offsets,
+            strip_byte_counts,
+            strip_chop_enabled,
+            file_size,
+        )?
+        else {
             return Ok(None);
-        }
-        if self.planar_config != PLANARCONFIG_CONTIG && self.samples_per_pixel != 1 {
-            return Ok(None);
-        }
-
-        let rows_unit = if self.photometric == PHOTOMETRIC_YCBCR {
-            u32::from(self.ycbcr_subsampling[1])
-        } else {
-            1
         };
-        let row_unit_bytes = self.vstrip_size64(rows_unit)?;
-        if row_unit_bytes > BIGTIFF_CHOP_THRESHOLD {
-            return Ok(None);
-        }
-
-        let (new_rps_u64, new_strip_bytes) = if strip_offsets.len() == 1 {
-            // Classic ChopUpSingleUncompressedStrip (8 KiB target).
-            let target = STRIPCHOP_DEFAULT_SIZE;
-            let (new_rps, new_bytes) = if row_unit_bytes <= target {
-                let factor = target / row_unit_bytes;
-                (factor * u64::from(rows_unit), factor * row_unit_bytes)
-            } else {
-                (u64::from(rows_unit), row_unit_bytes)
-            };
-            let eff_orig_rps = if self.rows_per_strip == 0 {
-                self.length
-            } else {
-                self.rows_per_strip
-            };
-            if new_rps >= u64::from(eff_orig_rps)
-                || new_rps >= u64::from(self.length)
-                || strip_byte_counts[0] <= new_bytes
-            {
-                return Ok(None);
-            }
-            (new_rps, new_bytes)
-        } else {
-            // TryChopUpUncompressedBigTiff (> 2 GiB - 1 contiguous multi-strip images -> 512 MiB chunks).
-            let orig_strip_bytes = self.strip_size64()?;
-            if orig_strip_bytes <= BIGTIFF_CHOP_THRESHOLD || self.rows_per_strip == 0 {
-                return Ok(None);
-            }
-            let n = strip_offsets.len();
-            for i in 0..n {
-                if i > 0 {
-                    let expected_off = strip_offsets[i - 1]
-                        .checked_add(strip_byte_counts[i - 1])
-                        .ok_or_else(|| TiffError::integer_overflow(MOD))?;
-                    if strip_offsets[i] != expected_off {
-                        return Ok(None);
-                    }
-                }
-                if i + 1 < n {
-                    if strip_byte_counts[i] != orig_strip_bytes {
-                        return Ok(None);
-                    }
-                } else {
-                    let consumed = u64::from(self.rows_per_strip) * (i as u64);
-                    if consumed >= u64::from(self.length) {
-                        return Ok(None);
-                    }
-                    let rem_rows = (u64::from(self.length) - consumed) as u32;
-                    let expected_last = self.vstrip_size64(rem_rows)?;
-                    if strip_byte_counts[i] < expected_last {
-                        return Ok(None);
-                    }
-                }
-            }
-            if row_unit_bytes <= BIGTIFF_CHOP_TARGET_SIZE {
-                let factor = BIGTIFF_CHOP_TARGET_SIZE / row_unit_bytes;
-                (factor * u64::from(rows_unit), factor * row_unit_bytes)
-            } else {
-                (u64::from(rows_unit), row_unit_bytes)
-            }
-        };
-
-        let new_rps = new_rps_u64 as u32;
-        let new_nstrips_u64 = u64::from(self.length).div_ceil(new_rps_u64);
-        let new_nstrips = new_nstrips_u64 as usize;
-
-        let start_offset = strip_offsets[0];
-        let total_orig_bytes: u64 = strip_byte_counts
-            .iter()
-            .try_fold(0_u64, |acc, &b| add_64(acc, b, MOD))?;
-        if let Some(fsz) = file_size {
-            if new_nstrips_u64 > CHOP_FILESIZE_CHECK_STRIPS {
-                let last_start = (new_nstrips_u64 - 1) * new_strip_bytes;
-                let last_end = add_64(start_offset, last_start, MOD)?;
-                if last_end > fsz {
-                    return Ok(None);
-                }
-            }
-        }
 
         let mut offsets = Vec::new();
         let mut byte_counts = Vec::new();
-        try_reserve_vec(&mut offsets, new_nstrips, MOD)?;
-        try_reserve_vec(&mut byte_counts, new_nstrips, MOD)?;
+        let tracked_offs = tracker.try_reserve_vec(&mut offsets, plan.new_nstrips, MOD)?;
+        let tracked_bcs = match tracker.try_reserve_vec(&mut byte_counts, plan.new_nstrips, MOD) {
+            Ok(delta) => delta,
+            Err(e) => {
+                tracker.record_free(tracked_offs);
+                return Err(e);
+            }
+        };
 
-        let mut cur_off = start_offset;
-        let mut remaining_bytes = total_orig_bytes;
-        let mut remaining_rows = self.length;
-        for _ in 0..new_nstrips {
-            let chunk_rows = remaining_rows.min(new_rps);
-            let expected_chunk = if chunk_rows == new_rps {
-                new_strip_bytes
-            } else {
-                self.vstrip_size64(chunk_rows)?
-            };
-            let chunk_bytes = expected_chunk.min(remaining_bytes);
-            offsets.push(cur_off);
-            byte_counts.push(chunk_bytes);
-            cur_off = add_64(cur_off, chunk_bytes, MOD)?;
-            remaining_bytes -= chunk_bytes;
-            remaining_rows -= chunk_rows;
+        let mut build = || -> TiffResult<()> {
+            let mut cur_off = plan.start_offset;
+            let mut remaining_bytes = plan.total_orig_bytes;
+            let mut remaining_rows = self.length;
+            for _ in 0..plan.new_nstrips {
+                let chunk_rows = remaining_rows.min(plan.new_rps);
+                let expected_chunk = if chunk_rows == plan.new_rps {
+                    plan.new_strip_bytes
+                } else {
+                    u64::from(chunk_rows.div_ceil(plan.rows_unit)) * plan.row_unit_bytes
+                };
+                let chunk_bytes = expected_chunk.min(remaining_bytes);
+                if chunk_bytes == 0 {
+                    offsets.push(0);
+                } else {
+                    offsets.push(cur_off);
+                    cur_off = add_64(cur_off, chunk_bytes, MOD)?;
+                }
+                byte_counts.push(chunk_bytes);
+                remaining_bytes -= chunk_bytes;
+                remaining_rows -= chunk_rows;
+            }
+            Ok(())
+        };
+
+        if let Err(e) = build() {
+            tracker.record_free(tracked_offs + tracked_bcs);
+            return Err(e);
         }
 
         Ok(Some(ChoppedStripLayout {
-            rows_per_strip: new_rps,
+            rows_per_strip: plan.new_rps,
             offsets,
             byte_counts,
         }))
+    }
+}
+
+struct ChopPlan {
+    rows_unit: u32,
+    row_unit_bytes: u64,
+    new_rps: u32,
+    new_strip_bytes: u64,
+    new_nstrips: usize,
+    start_offset: u64,
+    total_orig_bytes: u64,
+}
+
+fn chop_chunk_size(target: u64, rows_unit: u32, row_unit_bytes: u64) -> (u64, u64) {
+    if row_unit_bytes <= target {
+        let factor = target / row_unit_bytes;
+        (factor * u64::from(rows_unit), factor * row_unit_bytes)
+    } else {
+        (u64::from(rows_unit), row_unit_bytes)
     }
 }

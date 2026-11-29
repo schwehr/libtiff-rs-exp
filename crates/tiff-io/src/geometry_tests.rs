@@ -23,6 +23,7 @@
  */
 
 use super::*;
+use tiff_core::alloc::OpenOptions;
 
 fn rgb_geom(w: u32, h: u32, planar: u16, rps: u32) -> ImageGeometry {
     ImageGeometry {
@@ -82,7 +83,21 @@ fn test_scanline_and_strip_geometry_parity_with_libtiff() {
     assert_eq!(rgb_s.default_strip_size(0).unwrap(), 819);
     assert!(rgb_s.compute_strip(0, 3).is_err());
 
-    // 1-bit packed pixels and rows_per_strip == 0 / > length clamping.
+    // 1-bit packed pixels (separate vs contig) and rows_per_strip == 0 / u32::MAX clamping.
+    let sep_bit1 = ImageGeometry {
+        width: 10,
+        length: 0,
+        bits_per_sample: 1,
+        samples_per_pixel: 3,
+        planar_config: PLANARCONFIG_SEPARATE,
+        rows_per_strip: u32::MAX,
+        ..Default::default()
+    };
+    assert_eq!(sep_bit1.scanline_size64().unwrap(), 2);
+    assert_eq!(sep_bit1.raster_scanline_size64().unwrap(), 6);
+    assert_eq!(sep_bit1.number_of_strips().unwrap(), 3);
+    assert_eq!(sep_bit1.expected_strip_size64(0).unwrap(), 0);
+
     let mut bit1 = ImageGeometry {
         width: 10,
         length: 20,
@@ -95,15 +110,19 @@ fn test_scanline_and_strip_geometry_parity_with_libtiff() {
     assert_eq!(bit1.strip_size64().unwrap(), 40);
     assert_eq!(bit1.number_of_strips().unwrap(), 1);
     assert_eq!(bit1.default_strip_size(0).unwrap(), 4096);
+    assert_eq!(bit1.default_strip_size(u32::MAX).unwrap(), 4096);
+    assert_eq!(bit1.default_strip_size(0x8000_0000).unwrap(), 4096);
 
     bit1.rows_per_strip = 0;
     assert_eq!(bit1.strip_size64().unwrap(), 40);
     assert!(bit1.number_of_strips().is_err());
     assert!(bit1.compute_strip(0, 0).is_err());
 
-    // Zero-height image and huge scanline > 8192 clamping default_strip_size to 1.
+    // Zero-height image with explicit rows_per_strip vs u32::MAX, and huge scanline clamping.
     let zero_h = rgb_geom(10, 0, PLANARCONFIG_CONTIG, 5);
     assert_eq!(zero_h.number_of_strips().unwrap(), 0);
+    let zero_h_max = rgb_geom(10, 0, PLANARCONFIG_CONTIG, u32::MAX);
+    assert_eq!(zero_h_max.number_of_strips().unwrap(), 1);
     let huge_sl = rgb_geom(10_000, 100, PLANARCONFIG_CONTIG, 5);
     assert_eq!(huge_sl.default_strip_size(0).unwrap(), 1);
 
@@ -208,8 +227,33 @@ fn test_ycbcr_scanline_strip_and_tile_sizes() {
     let mut bad_sub = y22.clone();
     bad_sub.ycbcr_subsampling = [3, 2];
     assert!(bad_sub.scanline_size64().is_err());
+    bad_sub.ycbcr_subsampling = [2, 3];
+    assert!(bad_sub.scanline_size64().is_err());
     bad_sub.ycbcr_subsampling = [2, 0];
-    assert!(bad_sub.vstrip_size64(1).is_err());
+    assert!(matches!(
+        bad_sub.vstrip_size64(1),
+        Err(TiffError::InvalidArgument { .. })
+    ));
+    bad_sub.ycbcr_subsampling = [0, 2];
+    assert!(matches!(
+        bad_sub.vstrip_size64(1),
+        Err(TiffError::InvalidArgument { .. })
+    ));
+    let zero_w_y = ycbcr_geom(0, 10, 8, PLANARCONFIG_CONTIG, 4, [2, 2]);
+    assert!(matches!(
+        zero_w_y.scanline_size64(),
+        Err(TiffError::InvalidArgument { .. })
+    ));
+    let zero_bps_y = ycbcr_geom(10, 10, 0, PLANARCONFIG_CONTIG, 4, [2, 2]);
+    assert!(matches!(
+        zero_bps_y.scanline_size64(),
+        Err(TiffError::InvalidArgument { .. })
+    ));
+    let tiny_1bit_y = ycbcr_geom(1, 4, 1, PLANARCONFIG_CONTIG, 4, [4, 4]);
+    assert!(matches!(
+        tiny_1bit_y.scanline_size64(),
+        Err(TiffError::InvalidArgument { .. })
+    ));
 
     // Zero scanline / raster scanline size errors.
     let zero_w = rgb_geom(0, 10, PLANARCONFIG_CONTIG, 5);
@@ -238,14 +282,32 @@ fn test_tile_geometry_and_validation() {
     assert_eq!(ty.tile_row_size64().unwrap(), 48);
     assert_eq!(ty.vtile_size64(0).unwrap(), 0);
     assert_eq!(ty.vtile_size64(3).unwrap(), 96);
-    assert_eq!(ty.vtile_size64(u32::MAX).unwrap(), 864);
+    assert_eq!(ty.vtile_size64(u32::MAX).unwrap(), 103_079_215_104);
+    assert_eq!(ty.vtile_size64(0x7FFF_FFFF).unwrap(), 51_539_607_552);
     assert_eq!(ty.tile_size64().unwrap(), 384);
     assert_eq!(ty.tile_size64_upsampled(true).unwrap(), 768);
     assert_eq!(ty.number_of_tiles().unwrap(), 18);
     assert_eq!(ty.compute_tile(17, 17, 0, 1).unwrap(), 4);
     assert_eq!(ty.default_tile_size(0, 0), (256, 256));
+    assert_eq!(ty.default_tile_size(u32::MAX, 0x8000_0000), (256, 256));
+    assert_eq!(ty.default_tile_size(0x7FFF_FFFF, 17), (0x8000_0000, 32));
     assert_eq!(ty.default_tile_size(17, 1), (32, 16));
     assert_eq!(ty.default_tile_size(16, 16), (16, 16));
+
+    // TIFFVTileSize64(-1) on 1-bit 16-px tile matches 8589934590 and YCbCr spp!=3 errors.
+    let bit1_tile = ImageGeometry {
+        width: 32,
+        length: 32,
+        bits_per_sample: 1,
+        samples_per_pixel: 1,
+        tile_width: 16,
+        tile_length: 16,
+        ..Default::default()
+    };
+    assert_eq!(bit1_tile.vtile_size64(u32::MAX).unwrap(), 8_589_934_590);
+    let mut bad_y_tile = ty.clone();
+    bad_y_tile.samples_per_pixel = 4;
+    assert!(bad_y_tile.vtile_size64(2).is_err());
     ty.check_tile(17, 17, 0, 1).unwrap();
     assert!(ty.check_tile(35, 0, 0, 0).is_err());
     assert!(ty.check_tile(0, 35, 0, 0).is_err());
@@ -384,6 +446,7 @@ fn test_tile_geometry_and_validation() {
 
 #[test]
 fn test_strip_chopping_classic_and_bigtiff() {
+    let mut tracker = AllocTracker::default();
     // 1024x17 single uncompressed strip -> chopped into 3 strips (8192, 8192, 1024).
     let g = ImageGeometry {
         width: 1024,
@@ -393,15 +456,69 @@ fn test_strip_chopping_classic_and_bigtiff() {
         rows_per_strip: 17,
         ..Default::default()
     };
-    assert!(g.should_chop_strips(&[8], &[17_408], false, true));
-    assert!(!g.should_chop_strips(&[8], &[17_408], false, false));
+    let g_fsz = Some(8 + 17_408);
+    assert!(g.should_chop_strips(&[8], &[17_408], false, true, g_fsz));
+    assert!(!g.should_chop_strips(&[8], &[17_408], false, false, g_fsz));
+    // Mandatory EOF bound: missing file_size or truncated file_size (< last_end) refuses chopping.
+    assert!(!g.should_chop_strips(&[8], &[17_408], false, true, None));
+    assert!(!g.should_chop_strips(&[8], &[17_408], false, true, Some(16_391)));
+    assert!(g
+        .chopped_strip_layout(&[8], &[17_408], false, true, None, &mut tracker)
+        .unwrap()
+        .is_none());
+    assert!(g
+        .chopped_strip_layout(&[8], &[17_408], false, true, Some(16_391), &mut tracker)
+        .unwrap()
+        .is_none());
+
     let layout = g
-        .chopped_strip_layout(&[8], &[17_408], false, true, None)
+        .chopped_strip_layout(&[8], &[17_408], false, true, g_fsz, &mut tracker)
         .unwrap()
         .unwrap();
     assert_eq!(layout.rows_per_strip, 8);
     assert_eq!(layout.offsets, vec![8, 8200, 16_392]);
     assert_eq!(layout.byte_counts, vec![8192, 8192, 1024]);
+
+    // rows_per_strip = 1000 on length = 10 (still chops single strip > 8192) and rows_per_strip = 2
+    // on single strip (removed extra new_rps >= eff_orig_rps guard!).
+    let rps_large = ImageGeometry {
+        width: 2000,
+        length: 10,
+        bits_per_sample: 8,
+        samples_per_pixel: 1,
+        rows_per_strip: 1000,
+        ..Default::default()
+    };
+    let rps_l = rps_large
+        .chopped_strip_layout(&[8], &[20_000], false, true, Some(30_000), &mut tracker)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rps_l.rows_per_strip, 4);
+    assert_eq!(rps_l.byte_counts, vec![8000, 8000, 4000]);
+    let rps_small_tag = ImageGeometry {
+        rows_per_strip: 2,
+        ..rps_large.clone()
+    };
+    assert!(rps_small_tag
+        .chopped_strip_layout(&[8], &[20_000], false, true, Some(30_000), &mut tracker)
+        .unwrap()
+        .is_some());
+
+    // Truncated / padding trailing zero-byte chopped strips receive offset 0.
+    let trunc_g = ImageGeometry {
+        width: 1024,
+        length: 30,
+        bits_per_sample: 8,
+        samples_per_pixel: 1,
+        rows_per_strip: 30,
+        ..Default::default()
+    };
+    let trunc_l = trunc_g
+        .chopped_strip_layout(&[8], &[16_384], false, true, Some(40_000), &mut tracker)
+        .unwrap()
+        .unwrap();
+    assert_eq!(trunc_l.offsets, vec![8, 8200, 0, 0]);
+    assert_eq!(trunc_l.byte_counts, vec![8192, 8192, 0, 0]);
 
     // Scanline > 8192 (10000x10) -> rows_per_strip = 1, 10 strips of 10000.
     let wide = ImageGeometry {
@@ -413,7 +530,7 @@ fn test_strip_chopping_classic_and_bigtiff() {
         ..Default::default()
     };
     let wide_l = wide
-        .chopped_strip_layout(&[100], &[100_000], false, true, None)
+        .chopped_strip_layout(&[100], &[100_000], false, true, Some(100_100), &mut tracker)
         .unwrap()
         .unwrap();
     assert_eq!(wide_l.rows_per_strip, 1);
@@ -423,12 +540,65 @@ fn test_strip_chopping_classic_and_bigtiff() {
     // YCbCr single-strip chopping aligns to vertical subsampling factor!
     let ycbcr_big = ycbcr_geom(1024, 32, 8, PLANARCONFIG_CONTIG, 32, [2, 2]);
     let y_l = ycbcr_big
-        .chopped_strip_layout(&[16], &[49_152], false, true, None)
+        .chopped_strip_layout(&[16], &[49_152], false, true, Some(50_000), &mut tracker)
         .unwrap()
         .unwrap();
     assert_eq!(y_l.rows_per_strip, 4); // 8192 / 3072 = 2 -> 2 * 2 = 4 rows = 6144 bytes
     assert_eq!(y_l.offsets.len(), 8);
     assert_eq!(y_l.byte_counts, vec![6144; 8]);
+
+    // Separate single-sample YCbCr does not use packed YCbCr subsampling.
+    let ycbcr_sep1 = ImageGeometry {
+        width: 1024,
+        length: 17,
+        bits_per_sample: 8,
+        samples_per_pixel: 1,
+        planar_config: PLANARCONFIG_SEPARATE,
+        rows_per_strip: 17,
+        photometric: PHOTOMETRIC_YCBCR,
+        ycbcr_subsampling: [2, 0],
+        ..Default::default()
+    };
+    let y_sep_l = ycbcr_sep1
+        .chopped_strip_layout(&[8], &[17_408], false, true, g_fsz, &mut tracker)
+        .unwrap()
+        .unwrap();
+    assert_eq!(y_sep_l.rows_per_strip, 8);
+
+    // BUG-029: Degenerate YCbCr subsampling / zero dimensions return Ok(None) cleanly without panicking.
+    let bad_y_sub0 = ycbcr_geom(1024, 32, 8, PLANARCONFIG_CONTIG, 32, [2, 0]);
+    assert!(bad_y_sub0
+        .chopped_strip_layout(&[16], &[49_152], false, true, Some(50_000), &mut tracker)
+        .unwrap()
+        .is_none());
+    let bad_y_sub3 = ycbcr_geom(1024, 32, 8, PLANARCONFIG_CONTIG, 32, [3, 2]);
+    assert!(bad_y_sub3
+        .chopped_strip_layout(&[16], &[49_152], false, true, Some(50_000), &mut tracker)
+        .unwrap()
+        .is_none());
+    let mut bad_y_spp = ycbcr_big.clone();
+    bad_y_spp.samples_per_pixel = 1;
+    assert!(bad_y_spp
+        .chopped_strip_layout(&[16], &[49_152], false, true, Some(50_000), &mut tracker)
+        .unwrap()
+        .is_none());
+    let zero_w_chop = rgb_geom(0, 10, PLANARCONFIG_CONTIG, 10);
+    assert!(zero_w_chop
+        .chopped_strip_layout(&[8], &[100], false, true, Some(1000), &mut tracker)
+        .unwrap()
+        .is_none());
+    let mut zero_bps = g.clone();
+    zero_bps.bits_per_sample = 0;
+    assert!(zero_bps
+        .chopped_strip_layout(&[8], &[17_408], false, true, g_fsz, &mut tracker)
+        .unwrap()
+        .is_none());
+    let mut zero_spp = g.clone();
+    zero_spp.samples_per_pixel = 0;
+    assert!(zero_spp
+        .chopped_strip_layout(&[8], &[17_408], false, true, g_fsz, &mut tracker)
+        .unwrap()
+        .is_none());
 
     // Non-choppable conditions: <= 8192 bytes, tiled, compressed, planar separate spp>1, mismatched slices.
     let small = ImageGeometry {
@@ -439,22 +609,22 @@ fn test_strip_chopping_classic_and_bigtiff() {
         rows_per_strip: 8,
         ..Default::default()
     };
-    assert!(!small.should_chop_strips(&[8], &[8192], false, true));
+    assert!(!small.should_chop_strips(&[8], &[8192], false, true, Some(10_000)));
 
     let mut tiled = g.clone();
     tiled.tile_width = 16;
     tiled.tile_length = 16;
-    assert!(!tiled.should_chop_strips(&[8], &[17_408], false, true));
+    assert!(!tiled.should_chop_strips(&[8], &[17_408], false, true, g_fsz));
 
     let mut comp = g.clone();
     comp.compression = tiff_core::tags::COMPRESSION_LZW;
-    assert!(!comp.should_chop_strips(&[8], &[17_408], false, true));
+    assert!(!comp.should_chop_strips(&[8], &[17_408], false, true, g_fsz));
 
     let sep = rgb_geom(1024, 32, PLANARCONFIG_SEPARATE, 32);
-    assert!(!sep.should_chop_strips(&[8, 32776, 65544], &[32768; 3], false, true));
+    assert!(!sep.should_chop_strips(&[8, 32776, 65544], &[32768; 3], false, true, Some(100_000)));
 
-    assert!(!g.should_chop_strips(&[], &[], false, true));
-    assert!(!g.should_chop_strips(&[8, 16], &[17_408], false, true));
+    assert!(!g.should_chop_strips(&[], &[], false, true, g_fsz));
+    assert!(!g.should_chop_strips(&[8, 16], &[17_408], false, true, g_fsz));
 
     // Classic row unit > 2 GiB rejects chopping safely.
     let giant_row = ImageGeometry {
@@ -465,9 +635,15 @@ fn test_strip_chopping_classic_and_bigtiff() {
         rows_per_strip: 2,
         ..Default::default()
     };
-    assert!(!giant_row.should_chop_strips(&[8], &[u64::from(u32::MAX) * 2], true, true));
+    assert!(!giant_row.should_chop_strips(
+        &[8],
+        &[u64::from(u32::MAX) * 2],
+        true,
+        true,
+        Some(10_000_000_000),
+    ));
 
-    // > 1_000_000 strip file-size DoS guard rejects oversized claims on small files.
+    // Small-count & large-count EOF DoS guard rejects oversized claims on small files.
     let many = ImageGeometry {
         width: 10_000,
         length: 1_000_002,
@@ -477,9 +653,24 @@ fn test_strip_chopping_classic_and_bigtiff() {
         ..Default::default()
     };
     assert!(many
-        .chopped_strip_layout(&[16], &[10_000_020_000], true, true, Some(1024))
+        .chopped_strip_layout(&[16], &[10_000_020_000], true, true, Some(1024), &mut tracker)
         .unwrap()
         .is_none());
+
+    // AllocTracker limit enforcement + rollback on failure (offsets succeeds, byte_counts exceeds cumulated).
+    let mut single_lim = AllocTracker::new(&OpenOptions::new().with_max_single_mem_alloc(16));
+    assert!(matches!(
+        g.chopped_strip_layout(&[8], &[17_408], false, true, g_fsz, &mut single_lim),
+        Err(TiffError::AllocationLimitExceeded { .. })
+    ));
+    assert_eq!(single_lim.current_cumulated(), 0);
+
+    let mut cum_lim = AllocTracker::new(&OpenOptions::new().with_max_cumulated_mem_alloc(24));
+    assert!(matches!(
+        g.chopped_strip_layout(&[8], &[17_408], false, true, g_fsz, &mut cum_lim),
+        Err(TiffError::AllocationLimitExceeded { .. })
+    ));
+    assert_eq!(cum_lim.current_cumulated(), 0);
 
     // BigTIFF multi-strip chopping (TryChopUpUncompressedBigTiff: > 2 GiB - 1 contiguous strips).
     let row_bytes = 1_048_576_u32; // 1 MiB/row
@@ -497,8 +688,9 @@ fn test_strip_chopping_classic_and_bigtiff() {
     let s_last = 4_u64 * 1_048_576;
     let big_offs = vec![16, 16 + s_full, 16 + 2 * s_full];
     let big_bcs = vec![s_full, s_full, s_last];
+    let big_fsz = Some(16 + 2 * s_full + s_last);
     let big_layout = big_g
-        .chopped_strip_layout(&big_offs, &big_bcs, true, true, None)
+        .chopped_strip_layout(&big_offs, &big_bcs, true, true, big_fsz, &mut tracker)
         .unwrap()
         .unwrap();
     assert_eq!(big_layout.rows_per_strip, 512);
@@ -521,34 +713,50 @@ fn test_strip_chopping_classic_and_bigtiff() {
             &[2_147_483_648, 2_147_483_648],
             true,
             true,
-            None,
+            Some(16 + 4_294_967_296),
+            &mut tracker,
         )
         .unwrap()
         .unwrap();
     assert_eq!(big_row_l.rows_per_strip, 1);
     assert_eq!(big_row_l.byte_counts, vec![1_073_741_824; 4]);
 
-    // Multi-strip rejections: <= 2 GiB, non-contiguous, bad byte count, short last strip, over-consumed.
-    assert!(!g.should_chop_strips(&[8, 8200], &[8192, 9216], false, true));
+    // Multi-strip rejections: <= 2 GiB, non-contiguous, bad byte count, short last strip,
+    // over-consumed, under-covered rem_rows > rps, strip_size64 overflow, rps == 0.
+    assert!(!g.should_chop_strips(&[8, 8200], &[8192, 9216], false, true, g_fsz));
     let mut non_contig = big_offs.clone();
     non_contig[1] += 1;
-    assert!(!big_g.should_chop_strips(&non_contig, &big_bcs, true, true));
+    assert!(!big_g.should_chop_strips(&non_contig, &big_bcs, true, true, big_fsz));
     let mut bad_mid_bc = big_bcs.clone();
     bad_mid_bc[0] -= 1;
-    assert!(!big_g.should_chop_strips(&big_offs, &bad_mid_bc, true, true));
+    assert!(!big_g.should_chop_strips(&big_offs, &bad_mid_bc, true, true, big_fsz));
     let mut short_last = big_bcs.clone();
     short_last[2] -= 1;
-    assert!(!big_g.should_chop_strips(&big_offs, &short_last, true, true));
+    assert!(!big_g.should_chop_strips(&big_offs, &short_last, true, true, big_fsz));
     let mut short_len = big_g.clone();
     short_len.length = 4096; // 3 strips but 2*2048 already consumes all rows
-    assert!(!short_len.should_chop_strips(&big_offs, &big_bcs, true, true));
+    assert!(!short_len.should_chop_strips(&big_offs, &big_bcs, true, true, big_fsz));
+    let mut too_few_strips = big_g.clone();
+    too_few_strips.length = 10_000; // 3 strips of 2048 rows leaves rem_rows > 2048
+    assert!(!too_few_strips.should_chop_strips(&big_offs, &big_bcs, true, true, big_fsz));
+
+    let mut strip_ovf_g = big_row_g.clone();
+    strip_ovf_g.length = u32::MAX;
+    strip_ovf_g.rows_per_strip = u32::MAX; // 1 GiB * u32::MAX overflows strip_size64 -> Ok(None)
+    assert!(!strip_ovf_g.should_chop_strips(
+        &[16, 16 + 2_147_483_648],
+        &[2_147_483_648, 2_147_483_648],
+        true,
+        true,
+        Some(16 + 4_294_967_296),
+    ));
 
     // When rows_per_strip == 0 in multi-strip call, rejected safely.
     let mut zero_rps = big_g.clone();
     zero_rps.rows_per_strip = 0;
-    assert!(!zero_rps.should_chop_strips(&big_offs, &big_bcs, true, true));
+    assert!(!zero_rps.should_chop_strips(&big_offs, &big_bcs, true, true, big_fsz));
 
-    // When new_rps >= length in BigTIFF multi-strip (not eligible because orig <= 2GiB-1).
+    // When new_rps >= rps in BigTIFF multi-strip (not eligible because orig <= 2GiB-1).
     let single_row_unit = ImageGeometry {
         width: 1_073_741_824,
         length: 2,
@@ -561,33 +769,44 @@ fn test_strip_chopping_classic_and_bigtiff() {
         &[16, 16 + 1_073_741_824],
         &[1_073_741_824, 1_073_741_824],
         true,
-        true
+        true,
+        Some(16 + 2_147_483_648),
     ));
 
-    // Overflow checks on corrupt huge offsets/byte_counts in chopped_strip_layout, plus zero-width error.
-    let zero_w_chop = rgb_geom(0, 10, PLANARCONFIG_CONTIG, 10);
-    assert!(zero_w_chop
-        .chopped_strip_layout(&[8], &[100], false, true, None)
-        .is_err());
+    // Overflow checks on corrupt huge offsets/byte_counts in chopped_strip_layout + build rollback.
     assert!(matches!(
-        big_g.chopped_strip_layout(&[u64::MAX - 10, 0, 0], &big_bcs, true, true, None),
+        big_g.chopped_strip_layout(&[u64::MAX - 10, 0, 0], &big_bcs, true, true, big_fsz, &mut tracker),
         Err(TiffError::IntegerOverflow { .. })
     ));
     assert!(matches!(
-        big_g.chopped_strip_layout(&big_offs, &[s_full, s_full, u64::MAX], true, true, None),
+        big_g.chopped_strip_layout(&big_offs, &[s_full, s_full, u64::MAX], true, true, big_fsz, &mut tracker),
         Err(TiffError::IntegerOverflow { .. })
     ));
     assert!(matches!(
-        g.chopped_strip_layout(&[u64::MAX - 100], &[17_408], false, true, None),
+        g.chopped_strip_layout(&[u64::MAX - 100], &[17_408], false, true, Some(u64::MAX), &mut tracker),
         Err(TiffError::IntegerOverflow { .. })
     ));
+    let mut build_ovf_tracker = AllocTracker::default();
+    assert!(matches!(
+        g.chopped_strip_layout(
+            &[u64::MAX - 16_384 - 100],
+            &[17_408],
+            false,
+            true,
+            Some(u64::MAX),
+            &mut build_ovf_tracker,
+        ),
+        Err(TiffError::IntegerOverflow { .. })
+    ));
+    assert_eq!(build_ovf_tracker.current_cumulated(), 0);
     assert!(matches!(
         many.chopped_strip_layout(
             &[u64::MAX - 10],
             &[10_000_020_000],
             true,
             true,
-            Some(u64::MAX)
+            Some(u64::MAX),
+            &mut tracker,
         ),
         Err(TiffError::IntegerOverflow { .. })
     ));
@@ -599,6 +818,7 @@ fn test_strip_chopping_classic_and_bigtiff() {
             true,
             true,
             Some(20_000_000_000),
+            &mut tracker,
         )
         .unwrap()
         .unwrap();

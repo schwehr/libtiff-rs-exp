@@ -24,6 +24,7 @@
 
 use super::*;
 use std::io::Cursor;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -82,6 +83,7 @@ fn test_open_mode_parse_valid_and_canonical() {
     assert_eq!(r.fill_order, ModeFillOrder::Msb2Lsb);
     assert_eq!(r.fill_order.as_tag_value(), FILLORDER_MSB2LSB);
     assert!(!r.deprecated_host_fill_order);
+    assert!(!r.fill_order_h_deprecated());
     assert!(r.allow_mmap);
     assert!(r.strip_chop);
     assert!(!r.header_only);
@@ -103,6 +105,7 @@ fn test_open_mode_parse_valid_and_canonical() {
     assert_eq!(w8b.format_override, Some(ModeFormatOverride::BigTiff));
     assert_eq!(w8b.fill_order, ModeFillOrder::Lsb2Msb);
     assert_eq!(w8b.fill_order.as_tag_value(), FILLORDER_LSB2MSB);
+    assert!(!w8b.strip_chop);
     assert!(w8b.header_only);
     assert!(w8b.defer_strile_load);
     assert!(!w8b.lazy_strile_load);
@@ -116,6 +119,8 @@ fn test_open_mode_parse_valid_and_canonical() {
     assert_eq!(a4l.format_override, Some(ModeFormatOverride::Classic));
     assert_eq!(a4l.fill_order, ModeFillOrder::Msb2Lsb);
     assert!(a4l.deprecated_host_fill_order);
+    assert!(a4l.fill_order_h_deprecated());
+    assert!(!a4l.strip_chop);
     assert!(!a4l.creates_big_tiff());
     assert_eq!(a4l.as_canonical_mode_flags(), "al4");
 
@@ -139,25 +144,106 @@ fn test_open_mode_parse_valid_and_canonical() {
     let w_o = OpenMode::parse("wO").unwrap();
     assert!(!w_o.lazy_strile_load);
     assert!(!w_o.defer_strile_load);
+    assert!(!w_o.strip_chop);
     assert_eq!(w_o.as_canonical_mode_flags(), "w");
 
     let r_d = OpenMode::parse("rD").unwrap();
     assert!(r_d.defer_strile_load);
     assert!(!r_d.lazy_strile_load);
     assert_eq!(r_d.as_canonical_mode_flags(), "rD");
+
+    // Liberal LibTIFF 4.7.2 mode strings and precedence rules.
+    let rb_plus = OpenMode::parse("rb+").unwrap();
+    assert_eq!(rb_plus.access, OpenAccess::Read);
+    assert_eq!(rb_plus.endian_override, Some(ModeEndianOverride::Big));
+    assert!(rb_plus.strip_chop);
+
+    for benign in ["rx", "rt", "rw", "r?"] {
+        let parsed = OpenMode::parse(benign).unwrap();
+        assert_eq!(parsed.access, OpenAccess::Read);
+        assert!(parsed.strip_chop);
+    }
+    let r_plus_plus = OpenMode::parse("r++").unwrap();
+    assert_eq!(r_plus_plus.access, OpenAccess::ReadWrite);
+    assert!(r_plus_plus.strip_chop);
+
+    let rlb = OpenMode::parse("rlb").unwrap();
+    assert_eq!(rlb.endian_override, Some(ModeEndianOverride::Big));
+    let rbl = OpenMode::parse("rbl").unwrap();
+    assert_eq!(rbl.endian_override, Some(ModeEndianOverride::Big));
+    let wbl = OpenMode::parse("wbl").unwrap();
+    assert_eq!(wbl.access, OpenAccess::WriteTruncate);
+    assert_eq!(wbl.endian_override, Some(ModeEndianOverride::Big));
+    assert!(!wbl.strip_chop);
+
+    let wb_plus = OpenMode::parse("wb+").unwrap();
+    assert_eq!(wb_plus.access, OpenAccess::WriteTruncate);
+    assert_eq!(wb_plus.endian_override, Some(ModeEndianOverride::Big));
+    assert!(!wb_plus.strip_chop);
+    let wx = OpenMode::parse("wx").unwrap();
+    assert_eq!(wx.access, OpenAccess::WriteTruncate);
+    assert!(!wx.strip_chop);
+
+    assert!(OpenMode::parse("w48").unwrap().creates_big_tiff());
+    assert!(OpenMode::parse("w84").unwrap().creates_big_tiff());
+    assert!(!OpenMode::parse("w4").unwrap().creates_big_tiff());
+
+    let rc_c = OpenMode::parse("rcC").unwrap();
+    assert!(rc_c.strip_chop);
+    let r_cc = OpenMode::parse("rCc").unwrap();
+    assert!(!r_cc.strip_chop);
+    let rm_m = OpenMode::parse("rmM").unwrap();
+    assert!(rm_m.allow_mmap);
+    let r_mm = OpenMode::parse("rMm").unwrap();
+    assert!(!r_mm.allow_mmap);
+
+    // 'c'/'C'/'m'/'M' on w/a/r+ match upstream O_RDONLY gate and default strip_chop/allow_mmap.
+    assert!(!OpenMode::parse("wc").unwrap().strip_chop);
+    assert!(!OpenMode::parse("wC").unwrap().strip_chop);
+    assert!(!OpenMode::parse("wm").unwrap().allow_mmap);
+    assert!(!OpenMode::parse("wM").unwrap().allow_mmap);
+    assert!(!OpenMode::parse("ac").unwrap().strip_chop);
+    assert!(!OpenMode::parse("aC").unwrap().strip_chop);
+    assert!(!OpenMode::parse("am").unwrap().allow_mmap);
+    assert!(!OpenMode::parse("aM").unwrap().allow_mmap);
+    assert!(OpenMode::parse("r+c").unwrap().strip_chop);
+    assert!(OpenMode::parse("r+C").unwrap().strip_chop);
+
+    let r_hl = OpenMode::parse("rHL").unwrap();
+    assert_eq!(r_hl.fill_order, ModeFillOrder::Lsb2Msb);
+    assert!(r_hl.fill_order_h_deprecated());
+    let r_lh = OpenMode::parse("rLH").unwrap();
+    assert_eq!(r_lh.fill_order, ModeFillOrder::Msb2Lsb);
+    assert!(r_lh.fill_order_h_deprecated());
+
+    // Upstream 'H' deprecation warning helper.
+    let diag = VecDiagnosticHandler::new();
+    r.emit_mode_warnings("ok.tif", &diag);
+    assert!(diag.is_empty());
+    r_hl.emit_mode_warnings("legacy.tif", &diag);
+    let warnings = diag.warnings();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].module.as_ref(), "legacy.tif");
+    assert_eq!(
+        warnings[0].fmt,
+        "H(ost) mode is deprecated. Since libtiff 4.5.1, it is an alias of 'B' / FILLORDER_MSB2LSB."
+    );
+    assert!(warnings[0].args.is_empty());
 }
 
 #[test]
 fn test_open_mode_parse_invalid_and_conflicts() {
-    for bad in [
-        "", "x", "z+", "rw", "r8+", "r++", "rlb", "rbl", "w48", "w84", "rmM", "rMm", "rcC",
-        "rCc", "rHL", "rBL", "rLB", "rLH", "r?",
-    ] {
+    for bad in ["", "x", "z+", "\u{00e9}"] {
         let err = OpenMode::parse(bad).unwrap_err();
-        assert!(
-            matches!(err, TiffError::Unsupported(_)),
-            "expected Unsupported for '{bad}', got {err:?}"
-        );
+        match err {
+            TiffError::Diagnostic(d) => {
+                assert!(!d.is_warning);
+                assert_eq!(d.module.as_ref(), "TIFFOpen");
+                assert_eq!(d.fmt, "\"%s\": Bad mode");
+                assert_eq!(d.args, vec![DiagArg::Str(bad.to_owned())]);
+            }
+            other => panic!("expected Diagnostic Bad mode for '{bad}', got {other:?}"),
+        }
     }
 }
 
@@ -243,6 +329,20 @@ fn test_memory_io_and_tiff_io_defaults() {
             ..
         })
     ));
+    assert!(matches!(
+        ro.append(b"x"),
+        Err(TiffError::Io {
+            kind: io::ErrorKind::PermissionDenied,
+            ..
+        })
+    ));
+    assert_eq!(ro.seek_end().unwrap(), raw.len() as u64);
+
+    let mut non_trunc = MemoryIo::with_access(raw.clone(), "rw_keep", OpenAccess::ReadWrite);
+    assert_eq!(non_trunc.as_slice(), raw.as_slice());
+    assert_eq!(non_trunc.seek_end().unwrap(), raw.len() as u64);
+    let append_keep = MemoryIo::with_access(raw.clone(), "app_keep", OpenAccess::Append);
+    assert_eq!(append_keep.as_slice(), raw.as_slice());
 
     let trunc = MemoryIo::with_access(raw, "trunc", OpenAccess::WriteTruncate);
     assert!(trunc.as_slice().is_empty());
@@ -309,6 +409,7 @@ fn test_tiff_io_partial_loops_and_guards() {
     };
     io.write_all_at(0, b"ABCDEFG").unwrap();
     assert_eq!(io.size().unwrap(), 7);
+    assert_eq!(io.seek_end().unwrap(), 7);
     let mut out = [0_u8; 7];
     io.read_exact_at(0, &mut out).unwrap();
     assert_eq!(&out, b"ABCDEFG");
@@ -383,6 +484,7 @@ fn test_file_io_and_fd_io_roundtrip() {
         fio.write_all_at(0, b"II*\0\x08\0\0\0").unwrap();
         fio.flush().unwrap();
         assert_eq!(fio.size().unwrap(), 8);
+        assert_eq!(fio.seek_end().unwrap(), 8);
         let cloned = fio.try_clone_file().unwrap();
         assert_eq!(cloned.metadata().unwrap().len(), 8);
     }
@@ -413,6 +515,7 @@ fn test_file_io_and_fd_io_roundtrip() {
         let raw_file = fd_io.into_file();
         let mut fd2 = FdIo::from_file(raw_file, "fd2");
         assert_eq!(fd2.size().unwrap(), 12);
+        assert_eq!(fd2.seek_end().unwrap(), 12);
     }
 
     // Read rejects writes cleanly.
@@ -442,7 +545,7 @@ fn test_file_io_and_fd_io_roundtrip() {
     ));
     assert!(matches!(
         FileIo::open_str(&path, "invalid"),
-        Err(TiffError::Unsupported(_))
+        Err(TiffError::Diagnostic(_))
     ));
 
     let _ = std::fs::remove_file(&path);
@@ -501,16 +604,21 @@ fn test_client_callback_io() {
     assert_eq!(cio.write_at(0, &[]).unwrap(), 0);
     assert_eq!(seek_count.load(Ordering::Relaxed), 0);
 
-    // Sequential writes reuse tracked seek position without redundant seek!
+    // Mandatory seek before every non-empty write and read (no seek elision).
     cio.write_all_at(0, b"HELLO").unwrap();
     assert_eq!(cio.current_pos(), Some(5));
     assert_eq!(seek_count.load(Ordering::Relaxed), 1);
 
     cio.write_all_at(5, b"WORLD").unwrap();
     assert_eq!(cio.current_pos(), Some(10));
-    assert_eq!(seek_count.load(Ordering::Relaxed), 1);
+    assert_eq!(seek_count.load(Ordering::Relaxed), 2);
 
     assert_eq!(cio.size().unwrap(), 10);
+    // size() resets pos_known so internal callback seeks cannot desync position tracking.
+    assert_eq!(cio.current_pos(), None);
+    assert_eq!(cio.seek_end().unwrap(), 10);
+    assert_eq!(cio.current_pos(), Some(10));
+    assert_eq!(seek_count.load(Ordering::Relaxed), 3);
     cio.flush().unwrap();
 
     let mut out = [0_u8; 5];
@@ -519,11 +627,13 @@ fn test_client_callback_io() {
     assert_eq!(cio.current_pos(), Some(5));
     cio.read_exact_at(5, &mut out).unwrap();
     assert_eq!(&out, b"WORLD");
-    assert_eq!(seek_count.load(Ordering::Relaxed), 2);
+    assert_eq!(seek_count.load(Ordering::Relaxed), 5);
 
     // Explicit close and idempotent second close, plus post-close errors.
+    assert!(cio.is_close_armed());
     cio.close().unwrap();
     assert!(cio.is_closed());
+    assert!(!cio.is_close_armed());
     assert!(closed_flag.load(Ordering::Relaxed));
     cio.close().unwrap();
     assert!(matches!(
@@ -548,12 +658,57 @@ fn test_client_callback_io() {
         })
     ));
     assert!(matches!(
+        cio.seek_end(),
+        Err(TiffError::Io {
+            kind: io::ErrorKind::BrokenPipe,
+            ..
+        })
+    ));
+    assert!(matches!(
         cio.flush(),
         Err(TiffError::Io {
             kind: io::ErrorKind::BrokenPipe,
             ..
         })
     ));
+
+    // disarm_close prevents Drop from invoking close callback (Stage 6 TIFFCleanup).
+    let disarmed_closed = Arc::new(AtomicBool::new(false));
+    let dc_flag = Arc::clone(&disarmed_closed);
+    {
+        let mut cio_disarmed = ClientCallbackIo::from_closures(
+            "cb_disarmed",
+            |_| Ok(0),
+            |_| Ok(0),
+            |off, _| Ok(off),
+            move || {
+                dc_flag.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+            || Ok(0),
+        );
+        assert!(cio_disarmed.is_close_armed());
+        cio_disarmed.disarm_close();
+        assert!(!cio_disarmed.is_close_armed());
+    }
+    assert!(!disarmed_closed.load(Ordering::Relaxed));
+
+    // Callback panic leaves pos_known == false.
+    let mut panic_io = ClientCallbackIo::from_closures(
+        "cb_panic",
+        |_| panic!("boom during read"),
+        |_| panic!("boom during write"),
+        |off, origin| Ok(if origin == SeekOrigin::End { 16 } else { off }),
+        || Ok(()),
+        || Ok(16),
+    );
+    assert_eq!(panic_io.seek_end().unwrap(), 16);
+    assert_eq!(panic_io.current_pos(), Some(16));
+    assert!(catch_unwind(AssertUnwindSafe(|| panic_io.read_at(0, &mut [0_u8; 2]))).is_err());
+    assert_eq!(panic_io.current_pos(), None);
+    assert_eq!(panic_io.seek_end().unwrap(), 16);
+    assert!(catch_unwind(AssertUnwindSafe(|| panic_io.write_at(0, b"ab"))).is_err());
+    assert_eq!(panic_io.current_pos(), None);
 
     // SeekOrigin Current / End direct coverage + Drop-triggered close.
     let drop_closed = Arc::new(AtomicBool::new(false));
@@ -670,6 +825,8 @@ fn test_client_callback_io() {
     );
     assert!(seek_err_io.read_at(0, &mut out).is_err());
     assert!(seek_err_io.write_at(0, b"a").is_err());
+    assert!(seek_err_io.seek_end().is_err());
+    assert_eq!(seek_err_io.current_pos(), None);
 
     let mut pos_ovf_io = ClientCallbackIo::from_closures(
         "pos_ovf",

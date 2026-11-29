@@ -101,6 +101,92 @@ impl Endian {
     }
 }
 
+fn reserve_byte_vec(needed: usize) -> TiffResult<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(needed)
+        .map_err(|_| TiffError::out_of_memory(HEADER_MODULE, needed))?;
+    Ok(out)
+}
+
+fn read_single<T, const N: usize>(
+    bytes: &[u8],
+    ty_name: &str,
+    decode: impl Fn([u8; N]) -> T,
+) -> TiffResult<T> {
+    let chunk = bytes.get(..N).ok_or_else(|| {
+        TiffError::InvalidIfd(format!("need {N} bytes to read {ty_name}, got {}", bytes.len()))
+    })?;
+    let mut arr = [0_u8; N];
+    arr.copy_from_slice(chunk);
+    Ok(decode(arr))
+}
+
+fn write_single<const N: usize>(
+    encoded: [u8; N],
+    out: &mut [u8],
+    ty_name: &str,
+) -> TiffResult<()> {
+    let out_len = out.len();
+    let dst = out.get_mut(..N).ok_or_else(|| {
+        TiffError::InvalidIfd(format!("need {N} bytes to write {ty_name}, got {out_len}"))
+    })?;
+    dst.copy_from_slice(&encoded);
+    Ok(())
+}
+
+#[allow(clippy::manual_is_multiple_of)]
+fn read_slice_bytes<T, const N: usize>(
+    bytes: &[u8],
+    ty_name: &str,
+    decode: impl Fn([u8; N]) -> T,
+) -> TiffResult<Vec<T>> {
+    if bytes.len() % N != 0 {
+        return Err(TiffError::InvalidIfd(format!(
+            "byte length {} is not a multiple of {N} for {ty_name}",
+            bytes.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / N);
+    for chunk in bytes.chunks_exact(N) {
+        let mut arr = [0_u8; N];
+        arr.copy_from_slice(chunk);
+        out.push(decode(arr));
+    }
+    Ok(out)
+}
+
+fn write_slice_bytes<T: Copy, const N: usize>(
+    values: &[T],
+    out: &mut [u8],
+    ty_name: &str,
+    encode: impl Fn(T) -> [u8; N],
+) -> TiffResult<()> {
+    let needed = values.len() * N;
+    if out.len() != needed {
+        return Err(TiffError::InvalidIfd(format!(
+            "destination length {} does not match required {needed} bytes for {ty_name}",
+            out.len()
+        )));
+    }
+    for (&val, dst) in values.iter().zip(out.chunks_exact_mut(N)) {
+        dst.copy_from_slice(&encode(val));
+    }
+    Ok(())
+}
+
+fn encode_slice_bytes<T: Copy, const N: usize>(
+    values: &[T],
+    encode: impl Fn(T) -> [u8; N],
+) -> TiffResult<Vec<u8>> {
+    let needed = values.len() * N;
+    reserve_byte_vec(needed).map(|mut out| {
+        for &val in values {
+            out.extend_from_slice(&encode(val));
+        }
+        out
+    })
+}
+
 macro_rules! impl_endian_numeric {
     ($ty:ty, $n:expr, $decode_fn:ident, $read_fn:ident, $write_fn:ident, $encode_fn:ident, $read_slice_fn:ident, $write_slice_fn:ident, $encode_slice_fn:ident) => {
         /// Decodes a single value from a fixed-size byte array in `self` byte order.
@@ -113,17 +199,7 @@ macro_rules! impl_endian_numeric {
 
         /// Reads a single value from the leading bytes of `bytes` in `self` byte order.
         pub fn $read_fn(self, bytes: &[u8]) -> TiffResult<$ty> {
-            let chunk = bytes.get(..$n).ok_or_else(|| {
-                TiffError::InvalidIfd(format!(
-                    "need {} bytes to read {}, got {}",
-                    $n,
-                    stringify!($ty),
-                    bytes.len()
-                ))
-            })?;
-            let mut arr = [0_u8; $n];
-            arr.copy_from_slice(chunk);
-            Ok(self.$decode_fn(arr))
+            read_single::<$ty, $n>(bytes, stringify!($ty), |arr| self.$decode_fn(arr))
         }
 
         /// Encodes `value` into a fixed-size byte array in `self` byte order.
@@ -136,60 +212,22 @@ macro_rules! impl_endian_numeric {
 
         /// Writes `value` into the leading bytes of `out` in `self` byte order.
         pub fn $write_fn(self, value: $ty, out: &mut [u8]) -> TiffResult<()> {
-            let out_len = out.len();
-            let dst = out.get_mut(..$n).ok_or_else(|| {
-                TiffError::InvalidIfd(format!(
-                    "need {} bytes to write {}, got {out_len}",
-                    $n,
-                    stringify!($ty)
-                ))
-            })?;
-            dst.copy_from_slice(&self.$encode_fn(value));
-            Ok(())
+            write_single::<$n>(self.$encode_fn(value), out, stringify!($ty))
         }
 
         /// Decodes an aligned slice of bytes into a `Vec` of values in `self` byte order.
         pub fn $read_slice_fn(self, bytes: &[u8]) -> TiffResult<Vec<$ty>> {
-            if bytes.len() % $n != 0 {
-                return Err(TiffError::InvalidIfd(format!(
-                    "byte length {} is not a multiple of {} for {}",
-                    bytes.len(),
-                    $n,
-                    stringify!($ty)
-                )));
-            }
-            let count = bytes.len() / $n;
-            let mut out = Vec::with_capacity(count);
-            for chunk in bytes.chunks_exact($n) {
-                let mut arr = [0_u8; $n];
-                arr.copy_from_slice(chunk);
-                out.push(self.$decode_fn(arr));
-            }
-            Ok(out)
+            read_slice_bytes::<$ty, $n>(bytes, stringify!($ty), |arr| self.$decode_fn(arr))
         }
 
         /// Encodes `values` into an exact-length destination byte slice `out`.
         pub fn $write_slice_fn(self, values: &[$ty], out: &mut [u8]) -> TiffResult<()> {
-            let needed = values.len() * $n;
-            if out.len() != needed {
-                return Err(TiffError::InvalidIfd(format!(
-                    "destination length {} does not match required {needed} bytes for {}",
-                    out.len(),
-                    stringify!($ty)
-                )));
-            }
-            for (&val, dst) in values.iter().zip(out.chunks_exact_mut($n)) {
-                dst.copy_from_slice(&self.$encode_fn(val));
-            }
-            Ok(())
+            write_slice_bytes::<$ty, $n>(values, out, stringify!($ty), |v| self.$encode_fn(v))
         }
 
         /// Encodes `values` into a newly allocated byte vector in `self` byte order.
         pub fn $encode_slice_fn(self, values: &[$ty]) -> TiffResult<Vec<u8>> {
-            let needed = values.len() * $n;
-            let mut out = vec![0_u8; needed];
-            self.$write_slice_fn(values, &mut out)?;
-            Ok(out)
+            encode_slice_bytes::<$ty, $n>(values, |v| self.$encode_fn(v))
         }
     };
 }
@@ -414,17 +452,17 @@ impl TiffHeader {
             }
             TIFF_VERSION_BIG => {
                 let mut tail = [0_u8; 8];
-                read_header_bytes(io, 8, &mut tail, "Cannot read BigTIFF header")?;
+                read_header_bytes(io, 8, &mut tail, "Cannot read TIFF header")?;
                 let offset_byte_size = endian.decode_u16([head[4], head[5]]);
                 if offset_byte_size != 8 {
                     return Err(TiffError::InvalidHeader(format!(
-                        "Unsupported BigTIFF offset size {offset_byte_size}"
+                        "Not a TIFF file, bad BigTIFF offsetsize {offset_byte_size} (0x{offset_byte_size:x})"
                     )));
                 }
                 let reserved = endian.decode_u16([head[6], head[7]]);
                 if reserved != 0 {
                     return Err(TiffError::InvalidHeader(format!(
-                        "Non-zero reserved field {reserved} in BigTIFF header"
+                        "Not a TIFF file, bad BigTIFF unused {reserved} (0x{reserved:x})"
                     )));
                 }
                 let first_dir_offset = endian.decode_u64(tail);
