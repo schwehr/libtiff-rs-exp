@@ -27,7 +27,7 @@
 
 use std::ffi::{c_char, c_int, CStr};
 use std::fmt;
-use std::ptr;
+use std::ptr::{self, NonNull};
 
 use tiff_core::alloc::AllocTracker;
 use tiff_core::error::{DiagArg, Diagnostic, TiffError, TiffResult};
@@ -36,11 +36,12 @@ use tiff_core::tags::{
     JPEGTABLESMODE_QUANT, PHOTOMETRIC_MINISBLACK, PHOTOMETRIC_RGB, PHOTOMETRIC_SEPARATED,
     PHOTOMETRIC_YCBCR, PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE, TIFFTAG_BITSPERSAMPLE,
     TIFFTAG_IMAGELENGTH, TIFFTAG_JPEGCOLORMODE, TIFFTAG_JPEGQUALITY, TIFFTAG_JPEGTABLES,
-    TIFFTAG_JPEGTABLESMODE, TIFFTAG_PHOTOMETRIC, TIFFTAG_PLANARCONFIG, TIFFTAG_SAMPLESPERPIXEL,
-    TIFFTAG_YCBCRSUBSAMPLING,
+    TIFFTAG_JPEGTABLESMODE, TIFFTAG_PHOTOMETRIC, TIFFTAG_PLANARCONFIG, TIFFTAG_REFERENCEBLACKWHITE,
+    TIFFTAG_SAMPLESPERPIXEL, TIFFTAG_YCBCRSUBSAMPLING,
 };
 use tiff_io::codec_hooks::{CodecDirSnapshot, CodecFieldVal, CodecIoContext};
 use tiff_io::field::{codec_fields_for_scheme, FieldDescriptor};
+use tiff_io::TagValue;
 
 use crate::codec::{check_out_capacity, ChunkInfo, CompressionBombGuard, CompressionCodec, UserChunkLayout};
 
@@ -59,7 +60,20 @@ pub(crate) const JPEG_ENC_MODE_RAW_YCBCR: i32 = 3;
 pub(crate) const JPEG_ENC_MODE_CMYK: i32 = 4;
 pub(crate) const JPEG_ENC_MODE_UNKNOWN: i32 = 5;
 
+#[cfg(test)]
+pub(crate) const LIBTIFF_RS_JPEG_WARN_SHORT_HEIGHT: u32 = 1;
+#[cfg(test)]
+pub(crate) const LIBTIFF_RS_JPEG_WARN_OVERTALL: u32 = 2;
+#[cfg(test)]
+pub(crate) const LIBTIFF_RS_JPEG_WARN_PREMATURE_EOF: u32 = 4;
+#[cfg(test)]
+pub(crate) const LIBTIFF_RS_JPEG_WARN_BENIGN: u32 = 8;
+
 const ERR_BUF_LEN: usize = 256;
+const MAX_FIXUP_PROBE_BYTES: usize = 65_536;
+
+enum LibtiffRsJpegDecCtx {}
+enum LibtiffRsJpegEncCtx {}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -75,10 +89,79 @@ pub(crate) struct LibtiffRsJpegHeader {
     pub(crate) v_samp: [u8; 4],
     pub(crate) comp_id: [u8; 4],
     pub(crate) quant_tbl_no: [u8; 4],
+    pub(crate) warn_flags: u32,
 }
 
 extern "C" {
+    #[cfg(test)]
     fn libtiff_rs_jpeg_free_buf(buf: *mut u8);
+
+    fn libtiff_rs_jpeg_dec_ctx_new(err_buf: *mut c_char, err_cap: usize) -> *mut LibtiffRsJpegDecCtx;
+    fn libtiff_rs_jpeg_dec_ctx_free(ctx: *mut LibtiffRsJpegDecCtx);
+    fn libtiff_rs_jpeg_dec_ctx_load_tables(
+        ctx: *mut LibtiffRsJpegDecCtx,
+        tables: *const u8,
+        tables_len: usize,
+        max_mem_bytes: i64,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+    fn libtiff_rs_jpeg_dec_ctx_decode(
+        ctx: *mut LibtiffRsJpegDecCtx,
+        input: *const u8,
+        input_len: usize,
+        expected_width: u32,
+        expected_rows: u32,
+        expected_components: i32,
+        decode_mode: i32,
+        allow_no_eoi: i32,
+        allow_overtall: i32,
+        max_mem_bytes: i64,
+        out: *mut u8,
+        out_len: usize,
+        out_written: *mut usize,
+        out_hdr: *mut LibtiffRsJpegHeader,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+
+    fn libtiff_rs_jpeg_enc_ctx_new(err_buf: *mut c_char, err_cap: usize) -> *mut LibtiffRsJpegEncCtx;
+    fn libtiff_rs_jpeg_enc_ctx_free(ctx: *mut LibtiffRsJpegEncCtx);
+    fn libtiff_rs_jpeg_enc_ctx_encode_tables(
+        ctx: *mut LibtiffRsJpegEncCtx,
+        quality: i32,
+        tables_mode: i32,
+        enc_mode: i32,
+        components: i32,
+        h_samp: i32,
+        v_samp: i32,
+        max_mem_bytes: i64,
+        out_buf: *mut *const u8,
+        out_len: *mut usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+    fn libtiff_rs_jpeg_enc_ctx_encode(
+        ctx: *mut LibtiffRsJpegEncCtx,
+        input: *const u8,
+        input_len: usize,
+        width: u32,
+        rows: u32,
+        components: i32,
+        enc_mode: i32,
+        quality: i32,
+        suppress_tables_mode: i32,
+        h_samp: i32,
+        v_samp: i32,
+        restart_interval: i32,
+        separate_plane_id: i32,
+        cap_hint: usize,
+        max_mem_bytes: i64,
+        out_buf: *mut *const u8,
+        out_len: *mut usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
 
     fn libtiff_rs_jpeg_peek_header(
         tables: *const u8,
@@ -109,6 +192,7 @@ extern "C" {
         err_cap: usize,
     ) -> c_int;
 
+    #[cfg(test)]
     fn libtiff_rs_jpeg_encode_tables(
         quality: i32,
         tables_mode: i32,
@@ -123,6 +207,7 @@ extern "C" {
         err_cap: usize,
     ) -> c_int;
 
+    #[cfg(test)]
     fn libtiff_rs_jpeg_encode_image(
         input: *const u8,
         input_len: usize,
@@ -144,11 +229,13 @@ extern "C" {
     ) -> c_int;
 }
 
+#[cfg(test)]
 pub(crate) struct OwnedJpegBuf {
     ptr: *mut u8,
     len: usize,
 }
 
+#[cfg(test)]
 impl OwnedJpegBuf {
     pub(crate) fn as_slice(&self) -> &[u8] {
         if self.ptr.is_null() || self.len == 0 {
@@ -161,6 +248,7 @@ impl OwnedJpegBuf {
     }
 }
 
+#[cfg(test)]
 impl Drop for OwnedJpegBuf {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
@@ -169,6 +257,233 @@ impl Drop for OwnedJpegBuf {
             unsafe { libtiff_rs_jpeg_free_buf(self.ptr) };
             self.ptr = ptr::null_mut();
         }
+    }
+}
+
+struct JpegDecCtxGuard {
+    ptr: NonNull<LibtiffRsJpegDecCtx>,
+}
+
+// SAFETY: Each `LibtiffRsJpegDecCtx` owns an isolated libjpeg decompress struct and error state;
+// access requires exclusive `&mut JpegDecCtxGuard`.
+unsafe impl Send for JpegDecCtxGuard {}
+
+impl Drop for JpegDecCtxGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was returned by `libtiff_rs_jpeg_dec_ctx_new` and not yet freed.
+        unsafe { libtiff_rs_jpeg_dec_ctx_free(self.ptr.as_ptr()) };
+    }
+}
+
+impl JpegDecCtxGuard {
+    fn new(scheme: u16) -> TiffResult<Self> {
+        let mut err_buf = [0 as c_char; ERR_BUF_LEN];
+        // SAFETY: `err_buf` points to valid stack memory of `ERR_BUF_LEN` bytes.
+        let raw = unsafe { libtiff_rs_jpeg_dec_ctx_new(err_buf.as_mut_ptr(), ERR_BUF_LEN) };
+        let ptr = NonNull::new(raw)
+            .ok_or_else(|| c_codec_err(scheme, &err_buf, "failed to allocate JPEG decode context"))?;
+        Ok(Self { ptr })
+    }
+
+    fn load_tables(
+        &mut self,
+        tables: Option<&[u8]>,
+        max_mem_bytes: i64,
+        scheme: u16,
+    ) -> TiffResult<()> {
+        let (t_ptr, t_len) = slice_ptr_len(tables);
+        let mut err_buf = [0 as c_char; ERR_BUF_LEN];
+        // SAFETY: `self.ptr` is an initialized `LibtiffRsJpegDecCtx` and `tables` is valid for
+        // the call; libjpeg `longjmp` is trapped inside C.
+        let rc = unsafe {
+            libtiff_rs_jpeg_dec_ctx_load_tables(
+                self.ptr.as_ptr(),
+                t_ptr,
+                t_len,
+                max_mem_bytes,
+                err_buf.as_mut_ptr(),
+                ERR_BUF_LEN,
+            )
+        };
+        if rc != 0 {
+            return Err(c_codec_err(scheme, &err_buf, "JPEG tables load failed"));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode(
+        &mut self,
+        input: &[u8],
+        expected_width: u32,
+        expected_rows: u32,
+        expected_components: i32,
+        decode_mode: i32,
+        allow_no_eoi: bool,
+        allow_overtall: bool,
+        max_mem_bytes: i64,
+        out: &mut [u8],
+        scheme: u16,
+    ) -> TiffResult<(usize, LibtiffRsJpegHeader)> {
+        let (i_ptr, i_len) = slice_ptr_len(Some(input));
+        let mut written = 0_usize;
+        let mut hdr = LibtiffRsJpegHeader::default();
+        let mut err_buf = [0 as c_char; ERR_BUF_LEN];
+        // SAFETY: `self.ptr` is valid, `input`/`out` point to valid Rust slices, and any C
+        // `longjmp` stays strictly within `libtiff_rs_jpeg_dec_ctx_decode`.
+        let rc = unsafe {
+            libtiff_rs_jpeg_dec_ctx_decode(
+                self.ptr.as_ptr(),
+                i_ptr,
+                i_len,
+                expected_width,
+                expected_rows,
+                expected_components,
+                decode_mode,
+                i32::from(allow_no_eoi),
+                i32::from(allow_overtall),
+                max_mem_bytes,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut written,
+                &mut hdr,
+                err_buf.as_mut_ptr(),
+                ERR_BUF_LEN,
+            )
+        };
+        if rc != 0 {
+            return Err(c_codec_err(scheme, &err_buf, "JPEG decode failed"));
+        }
+        Ok((written, hdr))
+    }
+}
+
+struct JpegEncCtxGuard {
+    ptr: NonNull<LibtiffRsJpegEncCtx>,
+}
+
+// SAFETY: Each `LibtiffRsJpegEncCtx` owns an isolated libjpeg compress struct and output buffer;
+// access requires exclusive `&mut JpegEncCtxGuard`.
+unsafe impl Send for JpegEncCtxGuard {}
+
+impl Drop for JpegEncCtxGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was returned by `libtiff_rs_jpeg_enc_ctx_new` and not yet freed.
+        unsafe { libtiff_rs_jpeg_enc_ctx_free(self.ptr.as_ptr()) };
+    }
+}
+
+impl JpegEncCtxGuard {
+    fn new(scheme: u16) -> TiffResult<Self> {
+        let mut err_buf = [0 as c_char; ERR_BUF_LEN];
+        // SAFETY: `err_buf` points to valid stack memory of `ERR_BUF_LEN` bytes.
+        let raw = unsafe { libtiff_rs_jpeg_enc_ctx_new(err_buf.as_mut_ptr(), ERR_BUF_LEN) };
+        let ptr = NonNull::new(raw)
+            .ok_or_else(|| c_codec_err(scheme, &err_buf, "failed to allocate JPEG encode context"))?;
+        Ok(Self { ptr })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_tables(
+        &mut self,
+        quality: i32,
+        tables_mode: i32,
+        enc_mode: i32,
+        components: i32,
+        h_samp: i32,
+        v_samp: i32,
+        max_mem_bytes: i64,
+        scheme: u16,
+    ) -> TiffResult<Vec<u8>> {
+        let mut out_ptr: *const u8 = ptr::null();
+        let mut out_len = 0_usize;
+        let mut err_buf = [0 as c_char; ERR_BUF_LEN];
+        // SAFETY: `self.ptr` is an initialized `LibtiffRsJpegEncCtx`; returned `out_ptr` remains
+        // valid until the next call on `self.ptr`.
+        let rc = unsafe {
+            libtiff_rs_jpeg_enc_ctx_encode_tables(
+                self.ptr.as_ptr(),
+                quality,
+                tables_mode,
+                enc_mode,
+                components,
+                h_samp,
+                v_samp,
+                max_mem_bytes,
+                &mut out_ptr,
+                &mut out_len,
+                err_buf.as_mut_ptr(),
+                ERR_BUF_LEN,
+            )
+        };
+        if rc != 0 {
+            return Err(c_codec_err(scheme, &err_buf, "JPEG table generation failed"));
+        }
+        Ok(borrowed_c_slice(out_ptr, out_len, scheme)?.to_vec())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_into(
+        &mut self,
+        input: &[u8],
+        width: u32,
+        rows: u32,
+        components: i32,
+        enc_mode: i32,
+        quality: i32,
+        suppress_tables_mode: i32,
+        h_samp: i32,
+        v_samp: i32,
+        restart_interval: i32,
+        separate_plane_id: i32,
+        cap_hint: usize,
+        max_mem_bytes: i64,
+        out: &mut Vec<u8>,
+        tracker: &mut AllocTracker,
+        scheme: u16,
+    ) -> TiffResult<()> {
+        let mut out_ptr: *const u8 = ptr::null();
+        let mut out_len = 0_usize;
+        let mut err_buf = [0 as c_char; ERR_BUF_LEN];
+        // SAFETY: `self.ptr` and `input` remain valid for the duration of the C call; returned
+        // `out_ptr` points into `ctx->buf` until we copy it into `out`.
+        let rc = unsafe {
+            libtiff_rs_jpeg_enc_ctx_encode(
+                self.ptr.as_ptr(),
+                input.as_ptr(),
+                input.len(),
+                width,
+                rows,
+                components,
+                enc_mode,
+                quality,
+                suppress_tables_mode,
+                h_samp,
+                v_samp,
+                restart_interval,
+                separate_plane_id,
+                cap_hint,
+                max_mem_bytes,
+                &mut out_ptr,
+                &mut out_len,
+                err_buf.as_mut_ptr(),
+                ERR_BUF_LEN,
+            )
+        };
+        if rc != 0 {
+            return Err(c_codec_err(scheme, &err_buf, "JPEG encode failed"));
+        }
+        let bytes = borrowed_c_slice(out_ptr, out_len, scheme)?;
+        tracker.try_reserve_vec(out, bytes.len(), "JPEGEncode")?;
+        out.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+fn c_codec_err(scheme: u16, err_buf: &[c_char; ERR_BUF_LEN], fallback: &str) -> TiffError {
+    TiffError::Codec {
+        scheme,
+        message: c_err_string(err_buf, fallback),
     }
 }
 
@@ -299,6 +614,7 @@ pub(crate) fn jpeg_bridge_decode(
     Ok(written)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn jpeg_bridge_encode_tables(
     scheme: u16,
@@ -342,6 +658,7 @@ pub(crate) fn jpeg_bridge_encode_tables(
     })
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn jpeg_bridge_encode_image(
     scheme: u16,
@@ -396,6 +713,18 @@ pub(crate) fn jpeg_bridge_encode_image(
     })
 }
 
+fn borrowed_c_slice<'a>(ptr: *const u8, len: usize, scheme: u16) -> TiffResult<&'a [u8]> {
+    if ptr.is_null() || len == 0 {
+        return Err(TiffError::Codec {
+            scheme,
+            message: "JPEG encoder produced empty output".to_owned(),
+        });
+    }
+    // SAFETY: `ptr` points to `len` initialized bytes returned by `c_shim/jpeg_bridge.c` and
+    // remains valid until the next call on the owning encoder context.
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
 pub(crate) fn validate_ycbcr_subsampling(scheme: u16, sub: [u16; 2]) -> TiffResult<(u16, u16)> {
     if !matches!(sub[0], 1 | 2 | 4) || !matches!(sub[1], 1 | 2 | 4) {
         return Err(TiffError::Codec {
@@ -446,14 +775,8 @@ pub(crate) fn ycbcr_packed_layout(
         .ok_or_else(|| TiffError::integer_overflow("JPEG"))?;
     let total = usize::try_from(total_u64)
         .map_err(|_| TiffError::integer_overflow("JPEG"))?;
-    #[allow(clippy::manual_is_multiple_of)]
-    let row_bytes = if rows <= 1 {
-        yblock_bytes / u64::from(v)
-    } else if total_u64 % u64::from(rows) == 0 {
-        total_u64 / u64::from(rows)
-    } else {
-        yblock_bytes / u64::from(v)
-    };
+    // Match `ImageGeometry::scanline_size64_upsampled` / `tif_strip.c` (`samplingrow_size / v`).
+    let row_bytes = yblock_bytes / u64::from(v);
     Ok((row_bytes, total))
 }
 
@@ -490,8 +813,11 @@ fn round_up_mcu(val: u32, unit: u32) -> u32 {
     }
 }
 
+fn has_nonzero_tables(tables: Option<&[u8]>) -> bool {
+    tables.is_some_and(|t| t.iter().any(|&b| b != 0))
+}
+
 /// [`CompressionCodec`] implementation for TIFF Technical Note #2 JPEG (`COMPRESSION_JPEG = 7`).
-#[derive(Debug, Clone)]
 pub struct JpegCodec {
     quality: i32,
     color_mode: i32,
@@ -502,11 +828,60 @@ pub struct JpegCodec {
     planar_config: u16,
     bits_per_sample: u16,
     image_length: u32,
+    rows_per_strip: u32,
     current_sample: u16,
     jpeg_tables: Option<Vec<u8>>,
     jpeg_tables_explicit: bool,
+    encode_tables_dirty: bool,
     max_mem_bytes: i64,
     max_ratio: u64,
+    dec_ctx: Option<JpegDecCtxGuard>,
+    dec_tables_synced: bool,
+    enc_ctx: Option<JpegEncCtxGuard>,
+    last_decode_warn_flags: u32,
+}
+
+impl fmt::Debug for JpegCodec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JpegCodec")
+            .field("quality", &self.quality)
+            .field("color_mode", &self.color_mode)
+            .field("tables_mode", &self.tables_mode)
+            .field("ycbcr_subsampling", &self.ycbcr_subsampling)
+            .field("photometric", &self.photometric)
+            .field("samples_per_pixel", &self.samples_per_pixel)
+            .field("planar_config", &self.planar_config)
+            .field("has_dec_ctx", &self.dec_ctx.is_some())
+            .field("has_enc_ctx", &self.enc_ctx.is_some())
+            .finish()
+    }
+}
+
+impl Clone for JpegCodec {
+    fn clone(&self) -> Self {
+        Self {
+            quality: self.quality,
+            color_mode: self.color_mode,
+            tables_mode: self.tables_mode,
+            ycbcr_subsampling: self.ycbcr_subsampling,
+            photometric: self.photometric,
+            samples_per_pixel: self.samples_per_pixel,
+            planar_config: self.planar_config,
+            bits_per_sample: self.bits_per_sample,
+            image_length: self.image_length,
+            rows_per_strip: self.rows_per_strip,
+            current_sample: self.current_sample,
+            jpeg_tables: self.jpeg_tables.clone(),
+            jpeg_tables_explicit: self.jpeg_tables_explicit,
+            encode_tables_dirty: self.encode_tables_dirty,
+            max_mem_bytes: self.max_mem_bytes,
+            max_ratio: self.max_ratio,
+            dec_ctx: None,
+            dec_tables_synced: false,
+            enc_ctx: None,
+            last_decode_warn_flags: 0,
+        }
+    }
 }
 
 impl Default for JpegCodec {
@@ -529,11 +904,17 @@ impl JpegCodec {
             planar_config: PLANARCONFIG_CONTIG,
             bits_per_sample: 8,
             image_length: 0,
+            rows_per_strip: u32::MAX,
             current_sample: 0,
             jpeg_tables: None,
             jpeg_tables_explicit: false,
+            encode_tables_dirty: false,
             max_mem_bytes: 0,
             max_ratio: 0,
+            dec_ctx: None,
+            dec_tables_synced: false,
+            enc_ctx: None,
+            last_decode_warn_flags: 0,
         }
     }
 
@@ -557,14 +938,15 @@ impl JpegCodec {
         self.ycbcr_subsampling
     }
 
+    #[cfg(test)]
+    pub(crate) const fn last_decode_warn_flags(&self) -> u32 {
+        self.last_decode_warn_flags
+    }
+
     fn mcu_extents(&self) -> (u32, u32) {
-        if self.photometric == PHOTOMETRIC_YCBCR && self.planar_config == PLANARCONFIG_CONTIG {
-            let h = u32::from(self.ycbcr_subsampling[0].max(1));
-            let v = u32::from(self.ycbcr_subsampling[1].max(1));
-            (8 * h, 8 * v)
-        } else {
-            (8, 8)
-        }
+        let h = u32::from(self.ycbcr_subsampling[0].max(1));
+        let v = u32::from(self.ycbcr_subsampling[1].max(1));
+        (8 * h, 8 * v)
     }
 
     fn sync_from_dir(&mut self, dir: &CodecDirSnapshot) {
@@ -573,10 +955,24 @@ impl JpegCodec {
         self.planar_config = dir.planar_config;
         self.bits_per_sample = dir.bits_per_sample;
         self.image_length = dir.length;
+        self.rows_per_strip = dir.rows_per_strip;
         self.ycbcr_subsampling = dir.ycbcr_subsampling;
-        if dir.jpeg_tables.is_some() && !self.jpeg_tables_explicit {
+        if dir.jpeg_tables.is_some()
+            && !self.jpeg_tables_explicit
+            && !self.encode_tables_dirty
+            && self.jpeg_tables.as_deref() != dir.jpeg_tables.as_deref()
+        {
             self.jpeg_tables = dir.jpeg_tables.clone();
+            self.dec_ctx = None;
+            self.dec_tables_synced = false;
         }
+    }
+
+    fn invalidate_tables(&mut self) {
+        self.jpeg_tables = None;
+        self.dec_ctx = None;
+        self.dec_tables_synced = false;
+        self.encode_tables_dirty = true;
     }
 
     fn encode_params_for_dir(
@@ -586,12 +982,13 @@ impl JpegCodec {
         color_mode: i32,
         sub: [u16; 2],
     ) -> TiffResult<(i32, i32, i32, i32)> {
+        if spp == 0 {
+            return Err(jpeg_err("SamplesPerPixel must be non-zero"));
+        }
         if planar == PLANARCONFIG_SEPARATE {
-            if spp == 0 {
-                return Err(jpeg_err("SamplesPerPixel must be non-zero"));
-            }
             if photometric == PHOTOMETRIC_YCBCR {
-                return Ok((JPEG_ENC_MODE_YCBCR_FROM_RGB, 3, 1, 1));
+                let (h, v) = validate_ycbcr_subsampling(COMPRESSION_JPEG, sub)?;
+                return Ok((JPEG_ENC_MODE_YCBCR_FROM_RGB, 3, i32::from(h), i32::from(v)));
             }
             return Ok((JPEG_ENC_MODE_GRAY, 1, 1, 1));
         }
@@ -617,20 +1014,45 @@ impl JpegCodec {
                     Ok((JPEG_ENC_MODE_UNKNOWN, 4, 1, 1))
                 }
             }
-            _ => Err(TiffError::Unsupported(format!(
-                "JPEG unsupported SamplesPerPixel={spp}"
-            ))),
+            n => Ok((JPEG_ENC_MODE_UNKNOWN, i32::from(n), 1, 1)),
         }
     }
 
-    fn ensure_encode_tables(&mut self, dir: &CodecDirSnapshot) -> TiffResult<()> {
-        if self.tables_mode == 0 {
-            if !self.jpeg_tables_explicit {
-                self.jpeg_tables = None;
-            }
+    fn ensure_enc_ctx(&mut self) -> TiffResult<&mut JpegEncCtxGuard> {
+        if self.enc_ctx.is_none() {
+            self.enc_ctx = Some(JpegEncCtxGuard::new(COMPRESSION_JPEG)?);
+        }
+        Ok(self.enc_ctx.as_mut().expect("enc_ctx initialized"))
+    }
+
+    fn ensure_dec_ctx_tables(&mut self, max_mem: i64) -> TiffResult<&mut JpegDecCtxGuard> {
+        if self.dec_ctx.is_none() {
+            self.dec_tables_synced = false;
+            self.dec_ctx = Some(JpegDecCtxGuard::new(COMPRESSION_JPEG)?);
+        }
+        let ctx = self.dec_ctx.as_mut().expect("dec_ctx initialized");
+        if !self.dec_tables_synced {
+            ctx.load_tables(self.jpeg_tables.as_deref(), max_mem, COMPRESSION_JPEG)?;
+            self.dec_tables_synced = true;
+        }
+        Ok(ctx)
+    }
+
+    fn ensure_encode_tables_with_budget(
+        &mut self,
+        dir: &CodecDirSnapshot,
+        max_mem: i64,
+    ) -> TiffResult<()> {
+        if self.jpeg_tables_explicit {
             return Ok(());
         }
-        if self.jpeg_tables_explicit {
+        if !self.encode_tables_dirty && has_nonzero_tables(dir.jpeg_tables.as_deref()) {
+            return Ok(());
+        }
+        if self.tables_mode == 0 {
+            self.jpeg_tables = None;
+            self.dec_ctx = None;
+            self.dec_tables_synced = false;
             return Ok(());
         }
         let (enc_mode, comp, h, v) = Self::encode_params_for_dir(
@@ -640,17 +1062,21 @@ impl JpegCodec {
             self.color_mode,
             dir.ycbcr_subsampling,
         )?;
-        let owned = jpeg_bridge_encode_tables(
-            COMPRESSION_JPEG,
-            self.quality,
-            self.tables_mode,
+        let quality = self.quality;
+        let tables_mode = self.tables_mode;
+        let tables = self.ensure_enc_ctx()?.encode_tables(
+            quality,
+            tables_mode,
             enc_mode,
             comp,
             h,
             v,
-            self.max_mem_bytes,
+            max_mem,
+            COMPRESSION_JPEG,
         )?;
-        self.jpeg_tables = Some(owned.as_slice().to_vec());
+        self.jpeg_tables = Some(tables);
+        self.dec_ctx = None;
+        self.dec_tables_synced = false;
         Ok(())
     }
 
@@ -660,6 +1086,9 @@ impl JpegCodec {
                 "JPEG only supports 8-bit samples, got BitsPerSample={}",
                 dir.bits_per_sample
             )));
+        }
+        if dir.samples_per_pixel == 0 {
+            return Err(jpeg_err("SamplesPerPixel must be non-zero"));
         }
         if dir.photometric == PHOTOMETRIC_YCBCR {
             if dir.samples_per_pixel != 3 {
@@ -675,17 +1104,8 @@ impl JpegCodec {
                 )));
             }
         }
-        let _ = Self::encode_params_for_dir(
-            dir.photometric,
-            dir.samples_per_pixel,
-            dir.planar_config,
-            self.color_mode,
-            dir.ycbcr_subsampling,
-        )?;
 
-        let (mcu_w, mcu_h) = if dir.photometric == PHOTOMETRIC_YCBCR
-            && dir.planar_config == PLANARCONFIG_CONTIG
-        {
+        let (mcu_w, mcu_h) = if dir.photometric == PHOTOMETRIC_YCBCR {
             (
                 8 * u32::from(dir.ycbcr_subsampling[0]),
                 8 * u32::from(dir.ycbcr_subsampling[1]),
@@ -716,6 +1136,74 @@ impl JpegCodec {
         }
         Ok(())
     }
+
+    fn is_last_strip(&self, chunk: &ChunkInfo) -> bool {
+        if chunk.is_tiled || self.image_length == 0 {
+            return false;
+        }
+        let rps = if self.rows_per_strip == 0 || self.rows_per_strip == u32::MAX {
+            self.image_length
+        } else {
+            self.rows_per_strip
+        };
+        let per_plane = self.image_length.div_ceil(rps);
+        (chunk.index % u64::from(per_plane)) == u64::from(per_plane - 1)
+    }
+
+    /// Returns directory fields (`TIFFTAG_REFERENCEBLACKWHITE` for `YCbCr`, plus updated
+    /// `TIFFTAG_JPEGTABLES` when needed) to persist before pre-write codec fixup runs.
+    #[allow(dead_code)]
+    pub(crate) fn pre_write_dir_fields(&self, dir: &CodecDirSnapshot) -> Vec<(u32, TagValue)> {
+        let mut fields = Vec::new();
+        if dir.photometric == PHOTOMETRIC_YCBCR {
+            fields.push((
+                TIFFTAG_REFERENCEBLACKWHITE,
+                TagValue::Rational(vec![
+                    (0, 1),
+                    (255, 1),
+                    (128, 1),
+                    (255, 1),
+                    (128, 1),
+                    (255, 1),
+                ]),
+            ));
+        }
+        if let Some(tables) = &self.jpeg_tables {
+            let needs_tables =
+                self.encode_tables_dirty || !has_nonzero_tables(dir.jpeg_tables.as_deref());
+            if needs_tables
+                && !tables.is_empty()
+                && dir.jpeg_tables.as_deref() != Some(tables.as_slice())
+            {
+                fields.push((TIFFTAG_JPEGTABLES, TagValue::Undefined(tables.clone())));
+            }
+        }
+        fields
+    }
+
+    /// Returns the upper compression-ratio bound matching LibTIFF `TIFFGetMaxCompressionRatio`.
+    #[allow(dead_code)]
+    pub(crate) fn max_compression_ratio(&self, dir: &CodecDirSnapshot) -> u64 {
+        if dir.photometric == PHOTOMETRIC_YCBCR
+            && dir.planar_config == PLANARCONFIG_CONTIG
+            && dir.samples_per_pixel == 3
+        {
+            match dir.ycbcr_subsampling {
+                [2, 2] => {
+                    if dir.bits_per_sample == 12 {
+                        768
+                    } else {
+                        512
+                    }
+                }
+                _ => 0,
+            }
+        } else if dir.bits_per_sample == 12 {
+            384
+        } else {
+            256
+        }
+    }
 }
 
 impl CompressionCodec for JpegCodec {
@@ -725,6 +1213,10 @@ impl CompressionCodec for JpegCodec {
 
     fn name(&self) -> &str {
         "JPEG"
+    }
+
+    fn handles_fill_order(&self) -> bool {
+        true
     }
 
     fn set_max_ratio(&mut self, max_ratio: u64) {
@@ -766,8 +1258,12 @@ impl CompressionCodec for JpegCodec {
     }
 
     fn default_strip_size(&self, s: u32) -> u32 {
-        let (_, mcu_h) = self.mcu_extents();
-        round_up_mcu(s, mcu_h)
+        if self.image_length > 0 && s >= self.image_length {
+            s
+        } else {
+            let (_, mcu_h) = self.mcu_extents();
+            round_up_mcu(s, mcu_h)
+        }
     }
 
     fn default_tile_size(&self, w: u32, l: u32) -> (u32, u32) {
@@ -790,78 +1286,113 @@ impl CompressionCodec for JpegCodec {
         dir: &mut CodecDirSnapshot,
         io: &mut dyn CodecIoContext,
     ) -> TiffResult<()> {
-        if dir.bits_per_sample != 8 {
-            return Err(TiffError::Unsupported(format!(
-                "JPEG only supports 8-bit samples, got BitsPerSample={}",
-                dir.bits_per_sample
-            )));
-        }
-        self.max_mem_bytes = effective_jpeg_max_mem(io.tracker());
+        let max_mem = effective_jpeg_max_mem(io.tracker());
+        self.max_mem_bytes = max_mem;
         self.sync_from_dir(dir);
 
         if !dir.read_mode {
             self.validate_encode_dir(dir)?;
-            self.ensure_encode_tables(dir)?;
-            dir.jpeg_tables = self.jpeg_tables.clone();
+            self.ensure_encode_tables_with_budget(dir, max_mem)?;
+            if !self.jpeg_tables_explicit
+                && !self.encode_tables_dirty
+                && has_nonzero_tables(dir.jpeg_tables.as_deref())
+            {
+                return Ok(());
+            }
+            if let Some(tables) = &self.jpeg_tables {
+                if dir.jpeg_tables.as_deref() != Some(tables.as_slice()) {
+                    io.tracker().check_limit(tables.len(), "JPEGTables")?;
+                    dir.jpeg_tables = Some(tables.clone());
+                }
+            } else {
+                dir.jpeg_tables = None;
+            }
             return Ok(());
         }
 
-        // Read-mode JPEGFixupTagsSubsampling: peek strip/tile 0 SOF to verify/fix YCbCrSubsampling.
-        let strip0 = match (io.strile_offset(0), io.strile_byte_count(0)) {
+        // Read-mode JPEGFixupTagsSubsampling only inspects YCbCr CONTIG 3-component strip/tile 0.
+        if !(dir.photometric == PHOTOMETRIC_YCBCR
+            && dir.planar_config == PLANARCONFIG_CONTIG
+            && dir.samples_per_pixel == 3)
+        {
+            return Ok(());
+        }
+
+        let mut tracked_len = 0_usize;
+        let mut strip0: Option<Vec<u8>> = None;
+        match (io.strile_offset(0), io.strile_byte_count(0)) {
             (Ok(off), Ok(cnt)) if off > 0 && cnt > 0 => {
-                let len = usize::try_from(cnt).map_err(|_| TiffError::integer_overflow("JPEG"))?;
+                let len = usize::try_from(cnt.min(MAX_FIXUP_PROBE_BYTES as u64))
+                    .unwrap_or(MAX_FIXUP_PROBE_BYTES);
                 let mut buf = Vec::new();
-                io.tracker().try_reserve_vec(&mut buf, len, "JPEG")?;
+                tracked_len = io.tracker().try_reserve_vec(&mut buf, len, "JPEG")?;
                 buf.resize(len, 0);
-                let read_res = io.read_raw_at(off, &mut buf);
-                io.tracker().record_free(len);
-                let n = read_res?;
-                buf.truncate(n);
-                Some(buf)
+                match io.read_raw_at(off, &mut buf) {
+                    Ok(n) => {
+                        buf.truncate(n);
+                        strip0 = Some(buf);
+                    }
+                    Err(e) => {
+                        drop(buf);
+                        io.tracker().record_free(tracked_len);
+                        return Err(e);
+                    }
+                }
             }
-            (Err(TiffError::Unsupported(_)), _) | (_, Err(TiffError::Unsupported(_))) => None,
+            (Err(TiffError::Unsupported(_)), _) | (_, Err(TiffError::Unsupported(_))) => {}
             (Err(e), _) => return Err(e),
             (_, Err(e)) => return Err(e),
-            _ => None,
-        };
+            _ => {}
+        }
 
         let tables_ref = dir.jpeg_tables.as_deref();
-        if tables_ref.is_some() || strip0.is_some() {
-            let hdr = jpeg_bridge_peek_header(
+        let peek_res = if tables_ref.is_some() || strip0.is_some() {
+            Some(jpeg_bridge_peek_header(
                 COMPRESSION_JPEG,
                 tables_ref,
                 strip0.as_deref(),
-                self.max_mem_bytes,
-            )?;
-            if hdr.saw_sof != 0 {
-                if hdr.data_precision != 8 {
-                    return Err(TiffError::Unsupported(format!(
-                        "JPEG only supports 8-bit precision, got {}",
-                        hdr.data_precision
-                    )));
-                }
-                if dir.photometric == PHOTOMETRIC_YCBCR
-                    && dir.planar_config == PLANARCONFIG_CONTIG
-                    && dir.samples_per_pixel == 3
-                    && hdr.num_components == 3
-                    && hdr.h_samp[1] == 1
-                    && hdr.v_samp[1] == 1
-                    && hdr.h_samp[2] == 1
-                    && hdr.v_samp[2] == 1
-                {
-                    let sub = [u16::from(hdr.h_samp[0]), u16::from(hdr.v_samp[0])];
-                    if matches!(sub[0], 1 | 2 | 4)
-                        && matches!(sub[1], 1 | 2 | 4)
-                        && sub != dir.ycbcr_subsampling
+                max_mem,
+            ))
+        } else {
+            None
+        };
+        drop(strip0);
+        io.tracker().record_free(tracked_len);
+
+        if let Some(res) = peek_res {
+            match res {
+                Ok(hdr) => {
+                    if hdr.saw_sof != 0
+                        && hdr.num_components == 3
+                        && hdr.h_samp[1] == 1
+                        && hdr.v_samp[1] == 1
+                        && hdr.h_samp[2] == 1
+                        && hdr.v_samp[2] == 1
                     {
-                        io.emit_diagnostic(&Diagnostic::warning(
-                            "JPEGFixupTagsSubsampling",
-                            "Subsampling tag is not set or wrong, using JPEG sampling (%u, %u)",
-                            vec![DiagArg::U32(u32::from(sub[0])), DiagArg::U32(u32::from(sub[1]))],
-                        ));
-                        dir.ycbcr_subsampling = sub;
-                        self.ycbcr_subsampling = sub;
+                        let sub = [u16::from(hdr.h_samp[0]), u16::from(hdr.v_samp[0])];
+                        if matches!(sub[0], 1 | 2 | 4)
+                            && matches!(sub[1], 1 | 2 | 4)
+                            && sub != dir.ycbcr_subsampling
+                        {
+                            io.emit_diagnostic(&Diagnostic::warning(
+                                "JPEGFixupTagsSubsampling",
+                                "Subsampling tag is not set or wrong, using JPEG sampling (%u, %u)",
+                                vec![
+                                    DiagArg::U32(u32::from(sub[0])),
+                                    DiagArg::U32(u32::from(sub[1])),
+                                ],
+                            ));
+                            dir.ycbcr_subsampling = sub;
+                            self.ycbcr_subsampling = sub;
+                        }
                     }
+                }
+                Err(_) => {
+                    io.emit_diagnostic(&Diagnostic::warning(
+                        "JPEGFixupTagsSubsampling",
+                        "Unable to auto-correct subsampling values",
+                        vec![],
+                    ));
                 }
             }
         }
@@ -879,9 +1410,7 @@ impl CompressionCodec for JpegCodec {
                 dir.bits_per_sample
             )));
         }
-        if dir.samples_per_pixel == 0
-            || (dir.planar_config == PLANARCONFIG_CONTIG && !matches!(dir.samples_per_pixel, 1 | 3 | 4))
-        {
+        if dir.samples_per_pixel == 0 {
             return Err(TiffError::Unsupported(format!(
                 "JPEG unsupported SamplesPerPixel={}",
                 dir.samples_per_pixel
@@ -896,6 +1425,11 @@ impl CompressionCodec for JpegCodec {
             }
             validate_ycbcr_subsampling(COMPRESSION_JPEG, dir.ycbcr_subsampling)?;
         }
+        if dir.jpeg_tables.is_none() && !self.jpeg_tables_explicit && self.jpeg_tables.is_some() {
+            self.jpeg_tables = None;
+            self.dec_ctx = None;
+            self.dec_tables_synced = false;
+        }
         self.max_mem_bytes = effective_jpeg_max_mem(io.tracker());
         self.sync_from_dir(dir);
         Ok(())
@@ -904,7 +1438,7 @@ impl CompressionCodec for JpegCodec {
     fn setup_encode(&mut self, dir: &CodecDirSnapshot) -> TiffResult<()> {
         self.validate_encode_dir(dir)?;
         self.sync_from_dir(dir);
-        self.ensure_encode_tables(dir)
+        self.ensure_encode_tables_with_budget(dir, self.max_mem_bytes)
     }
 
     fn pre_decode(&mut self, sample: u16, dir: &CodecDirSnapshot) -> TiffResult<()> {
@@ -928,8 +1462,8 @@ impl CompressionCodec for JpegCodec {
                         "invalid JPEG quality {q} (expected 1..=100)"
                     )));
                 }
-                if self.quality != q && !self.jpeg_tables_explicit {
-                    self.jpeg_tables = None;
+                if !self.jpeg_tables_explicit {
+                    self.invalidate_tables();
                 }
                 self.quality = q;
                 Ok(true)
@@ -952,8 +1486,8 @@ impl CompressionCodec for JpegCodec {
                         "invalid JPEGTablesMode {m} (expected bitmask of QUANT|HUFF)"
                     )));
                 }
-                if self.tables_mode != m && !self.jpeg_tables_explicit {
-                    self.jpeg_tables = None;
+                if !self.jpeg_tables_explicit {
+                    self.invalidate_tables();
                 }
                 self.tables_mode = m;
                 Ok(true)
@@ -967,12 +1501,15 @@ impl CompressionCodec for JpegCodec {
                 }
                 self.jpeg_tables = Some(bytes.to_vec());
                 self.jpeg_tables_explicit = true;
+                self.encode_tables_dirty = false;
+                self.dec_ctx = None;
+                self.dec_tables_synced = false;
                 Ok(true)
             }
             TIFFTAG_PHOTOMETRIC => {
                 if let Some(p) = val.as_u16() {
                     if self.photometric != p && !self.jpeg_tables_explicit {
-                        self.jpeg_tables = None;
+                        self.invalidate_tables();
                     }
                     self.photometric = p;
                 }
@@ -1061,57 +1598,122 @@ impl CompressionCodec for JpegCodec {
         } else {
             i32::from(chunk.samples_per_pixel)
         };
-        let (decode_mode, expected_bytes) = if !is_separate
+        let is_raw_ycbcr = !is_separate
             && chunk.photometric == PHOTOMETRIC_YCBCR
             && chunk.samples_per_pixel == 3
-        {
-            if self.color_mode == JPEGCOLORMODE_RGB {
-                let total = checked_plane_bytes(COMPRESSION_JPEG, chunk.width, chunk.rows, 3)?;
-                (JPEG_DECODE_MODE_RGB, total)
-            } else {
-                let hdr = jpeg_bridge_peek_header(
-                    COMPRESSION_JPEG,
-                    self.jpeg_tables.as_deref(),
-                    Some(input),
-                    effective_jpeg_max_mem_with_override(tracker, self.max_mem_bytes),
-                )?;
-                let sub = [u16::from(hdr.h_samp[0]), u16::from(hdr.v_samp[0])];
-                let (_, total) = ycbcr_packed_layout(COMPRESSION_JPEG, chunk.width, chunk.rows, sub)?;
-                (JPEG_DECODE_MODE_RAW_YCBCR, total)
-            }
+            && self.color_mode != JPEGCOLORMODE_RGB;
+        let (h_sub, v_sub) = if is_separate && chunk.photometric == PHOTOMETRIC_YCBCR {
+            validate_ycbcr_subsampling(COMPRESSION_JPEG, self.ycbcr_subsampling)?
         } else {
-            let mode = if !is_separate && chunk.photometric == PHOTOMETRIC_RGB {
-                JPEG_DECODE_MODE_RGB
-            } else {
-                JPEG_DECODE_MODE_NATIVE
-            };
+            (1, 1)
+        };
+        let is_sep_chroma =
+            is_separate && chunk.photometric == PHOTOMETRIC_YCBCR && self.current_sample > 0 && (h_sub > 1 || v_sub > 1);
+        let dec_w = if is_sep_chroma {
+            chunk.width.div_ceil(u32::from(h_sub))
+        } else {
+            chunk.width
+        };
+        let dec_h = if is_sep_chroma {
+            chunk.rows.div_ceil(u32::from(v_sub))
+        } else {
+            chunk.rows
+        };
+
+        let mut hint_sub = [2_u16, 2];
+        let (decode_mode, expected_bytes) = if is_raw_ycbcr {
+            let sub = validate_ycbcr_subsampling(COMPRESSION_JPEG, self.ycbcr_subsampling)
+                .map(|(h, v)| [h, v])
+                .unwrap_or([2, 2]);
+            hint_sub = sub;
+            let (_, hint_total) = ycbcr_packed_layout(COMPRESSION_JPEG, chunk.width, chunk.rows, sub)?;
+            (JPEG_DECODE_MODE_RAW_YCBCR, hint_total)
+        } else if !is_separate
+            && chunk.photometric == PHOTOMETRIC_YCBCR
+            && chunk.samples_per_pixel == 3
+            && self.color_mode == JPEGCOLORMODE_RGB
+        {
+            let total = checked_plane_bytes(COMPRESSION_JPEG, chunk.width, chunk.rows, 3)?;
+            (JPEG_DECODE_MODE_RGB, total)
+        } else {
             let total = checked_plane_bytes(
                 COMPRESSION_JPEG,
                 chunk.width,
                 chunk.rows,
                 expected_components as usize,
             )?;
-            (mode, total)
+            (JPEG_DECODE_MODE_NATIVE, total)
         };
 
-        CompressionBombGuard::new(self.max_ratio, 0)
-            .check_output(input.len(), expected_bytes as u64)?;
+        let bomb = CompressionBombGuard::new(self.max_ratio, 0);
+        bomb.check_output(input.len(), expected_bytes as u64)?;
         check_out_capacity(COMPRESSION_JPEG, self.name(), out.len(), expected_bytes)?;
         tracker.check_limit(expected_bytes, "JPEGDecode")?;
 
+        let allow_overtall = self.is_last_strip(chunk);
         let max_mem = effective_jpeg_max_mem_with_override(tracker, self.max_mem_bytes);
-        jpeg_bridge_decode(
-            COMPRESSION_JPEG,
-            self.jpeg_tables.as_deref(),
+        let res = self.ensure_dec_ctx_tables(max_mem)?.decode(
             input,
-            chunk.width,
-            chunk.rows,
+            dec_w,
+            dec_h,
             expected_components,
             decode_mode,
             false,
+            allow_overtall,
             max_mem,
             out,
-        )
+            COMPRESSION_JPEG,
+        );
+        let (written, hdr) = match res {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.dec_tables_synced = false;
+                if self.jpeg_tables.is_none() {
+                    self.dec_ctx = None;
+                }
+                return Err(e);
+            }
+        };
+        self.last_decode_warn_flags = hdr.warn_flags;
+
+        let final_expected = if is_raw_ycbcr {
+            let actual_sub = [u16::from(hdr.h_samp[0]), u16::from(hdr.v_samp[0])];
+            if actual_sub != hint_sub {
+                let (_, actual_total) =
+                    ycbcr_packed_layout(COMPRESSION_JPEG, chunk.width, chunk.rows, actual_sub)?;
+                bomb.check_output(input.len(), actual_total as u64)?;
+                check_out_capacity(COMPRESSION_JPEG, self.name(), out.len(), actual_total)?;
+                tracker.check_limit(actual_total, "JPEGDecode")?;
+                actual_total
+            } else {
+                expected_bytes
+            }
+        } else {
+            expected_bytes
+        };
+
+        if is_sep_chroma {
+            let sub_w = dec_w as usize;
+            let sub_h = dec_h as usize;
+            let full_w = chunk.width as usize;
+            let rows_decoded = (written / sub_w).min(sub_h);
+            out[rows_decoded * full_w..final_expected].fill(0);
+            for r in (0..rows_decoded).rev() {
+                let src_start = r * sub_w;
+                let dst_start = r * full_w;
+                if dst_start != src_start {
+                    out.copy_within(src_start..src_start + sub_w, dst_start);
+                }
+                out[dst_start + sub_w..dst_start + full_w].fill(0);
+            }
+            return Ok(final_expected);
+        }
+
+        if written < final_expected {
+            out[written..final_expected].fill(0);
+            return Ok(final_expected);
+        }
+        Ok(written)
     }
 
     fn encode_chunk(
@@ -1132,63 +1734,127 @@ impl CompressionCodec for JpegCodec {
         }
 
         let is_separate = chunk.planar_config == PLANARCONFIG_SEPARATE;
-        let (enc_mode, comp, h, v, sep_id, needed_in) = if is_separate {
-            let mode = if chunk.photometric == PHOTOMETRIC_YCBCR {
-                JPEG_ENC_MODE_YCBCR_FROM_RGB
-            } else {
-                JPEG_ENC_MODE_GRAY
-            };
-            let needed = checked_plane_bytes(COMPRESSION_JPEG, chunk.width, chunk.rows, 1)?;
-            (mode, 1_i32, 1_i32, 1_i32, i32::from(self.current_sample), needed)
+        let max_mem = effective_jpeg_max_mem_with_override(tracker, self.max_mem_bytes);
+        let mut suppress_mask = if self.jpeg_tables.is_some() {
+            self.tables_mode
         } else {
-            let (mode, comp, h, v) = Self::encode_params_for_dir(
+            0
+        };
+        if (self.tables_mode & JPEGTABLESMODE_HUFF) == 0 {
+            suppress_mask |= 4;
+        }
+        let quality = self.quality;
+
+        let mut packed: Option<Vec<u8>> = None;
+        let mut tracked_packed = 0_usize;
+        let (enc_w, enc_h, comp, enc_mode, h, v, sep_id, cap_hint) = if is_separate {
+            let needed = checked_plane_bytes(COMPRESSION_JPEG, chunk.width, chunk.rows, 1)?;
+            if input.len() < needed {
+                return Err(jpeg_err(format!(
+                    "JPEG encode input {} smaller than expected {} bytes",
+                    input.len(),
+                    needed
+                )));
+            }
+            let plane_id = i32::from(self.current_sample);
+            if chunk.photometric == PHOTOMETRIC_YCBCR {
+                let (h_sub, v_sub) =
+                    validate_ycbcr_subsampling(COMPRESSION_JPEG, self.ycbcr_subsampling)?;
+                if self.current_sample > 0 && (h_sub > 1 || v_sub > 1) {
+                    let sub_w = chunk.width.div_ceil(u32::from(h_sub));
+                    let sub_h = chunk.rows.div_ceil(u32::from(v_sub));
+                    let packed_len = checked_plane_bytes(COMPRESSION_JPEG, sub_w, sub_h, 1)?;
+                    let mut buf = Vec::new();
+                    tracked_packed = tracker.try_reserve_vec(&mut buf, packed_len, "JPEGEncode")?;
+                    let full_w = chunk.width as usize;
+                    let sub_w_us = sub_w as usize;
+                    for r in 0..(sub_h as usize) {
+                        let start = r * full_w;
+                        buf.extend_from_slice(&input[start..start + sub_w_us]);
+                    }
+                    packed = Some(buf);
+                    (
+                        sub_w,
+                        sub_h,
+                        1_i32,
+                        JPEG_ENC_MODE_YCBCR_FROM_RGB,
+                        1_i32,
+                        1_i32,
+                        plane_id,
+                        packed_len,
+                    )
+                } else {
+                    (
+                        chunk.width,
+                        chunk.rows,
+                        1_i32,
+                        JPEG_ENC_MODE_YCBCR_FROM_RGB,
+                        1_i32,
+                        1_i32,
+                        plane_id,
+                        needed,
+                    )
+                }
+            } else {
+                (
+                    chunk.width,
+                    chunk.rows,
+                    1_i32,
+                    JPEG_ENC_MODE_GRAY,
+                    1_i32,
+                    1_i32,
+                    plane_id,
+                    needed,
+                )
+            }
+        } else {
+            let (mode, c, hs, vs) = Self::encode_params_for_dir(
                 chunk.photometric,
                 chunk.samples_per_pixel,
                 chunk.planar_config,
                 self.color_mode,
                 self.ycbcr_subsampling,
             )?;
-            let needed = if mode == JPEG_ENC_MODE_RAW_YCBCR {
-                ycbcr_packed_layout(COMPRESSION_JPEG, chunk.width, chunk.rows, self.ycbcr_subsampling)?.1
+            let needed_in = if mode == JPEG_ENC_MODE_RAW_YCBCR {
+                ycbcr_packed_layout(COMPRESSION_JPEG, chunk.width, chunk.rows, self.ycbcr_subsampling)?
+                    .1
             } else {
-                checked_plane_bytes(COMPRESSION_JPEG, chunk.width, chunk.rows, comp as usize)?
+                checked_plane_bytes(COMPRESSION_JPEG, chunk.width, chunk.rows, c as usize)?
             };
-            (mode, comp, h, v, -1_i32, needed)
+            if input.len() < needed_in {
+                return Err(jpeg_err(format!(
+                    "JPEG encode input {} smaller than expected {} bytes",
+                    input.len(),
+                    needed_in
+                )));
+            }
+            (chunk.width, chunk.rows, c, mode, hs, vs, -1_i32, needed_in)
         };
 
-        if input.len() < needed_in {
-            return Err(jpeg_err(format!(
-                "JPEG encode input {} smaller than expected {} bytes",
-                input.len(),
-                needed_in
-            )));
-        }
-
-        let suppress_mask = if self.jpeg_tables.is_some() {
-            self.tables_mode
-        } else {
-            0
-        };
-        let max_mem = effective_jpeg_max_mem_with_override(tracker, self.max_mem_bytes);
-        let encoded = jpeg_bridge_encode_image(
-            COMPRESSION_JPEG,
-            input,
-            chunk.width,
-            chunk.rows,
+        let in_slice = packed.as_deref().unwrap_or(input);
+        let res = self.ensure_enc_ctx()?.encode_into(
+            in_slice,
+            enc_w,
+            enc_h,
             comp,
             enc_mode,
-            self.quality,
+            quality,
             suppress_mask,
             h,
             v,
             0,
             sep_id,
+            cap_hint,
             max_mem,
-        )?;
-        let bytes = encoded.as_slice();
-        tracker.try_reserve_vec(out, bytes.len(), "JPEGEncode")?;
-        out.extend_from_slice(bytes);
-        Ok(())
+            out,
+            tracker,
+            COMPRESSION_JPEG,
+        );
+        if let Some(buf) = packed {
+            drop(buf);
+            tracker.record_free(tracked_packed);
+        }
+        res
     }
 
     fn clone_codec(&self) -> Box<dyn CompressionCodec> {

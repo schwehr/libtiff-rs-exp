@@ -27,22 +27,24 @@ use std::sync::Mutex;
 use tiff_core::alloc::{AllocTracker, OpenOptions};
 use tiff_core::error::{Diagnostic, TiffError, TiffResult};
 use tiff_core::tags::{
-    COMPRESSION_OJPEG, JPEGPROC_BASELINE, JPEGPROC_LOSSLESS, PHOTOMETRIC_MINISBLACK,
-    PHOTOMETRIC_MINISWHITE, PHOTOMETRIC_RGB, PHOTOMETRIC_SEPARATED, PHOTOMETRIC_YCBCR,
-    PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE, SAMPLEFORMAT_UINT, TIFFTAG_BITSPERSAMPLE,
-    TIFFTAG_COMPRESSION, TIFFTAG_IMAGELENGTH, TIFFTAG_JPEGACTABLES, TIFFTAG_JPEGDCTABLES,
-    TIFFTAG_JPEGIFBYTECOUNT, TIFFTAG_JPEGIFOFFSET, TIFFTAG_JPEGPROC, TIFFTAG_JPEGQTABLES,
-    TIFFTAG_JPEGRESTARTINTERVAL, TIFFTAG_PHOTOMETRIC, TIFFTAG_PLANARCONFIG,
-    TIFFTAG_SAMPLESPERPIXEL, TIFFTAG_YCBCRSUBSAMPLING,
+    COMPRESSION_OJPEG, FILLORDER_LSB2MSB, JPEGPROC_BASELINE, JPEGPROC_LOSSLESS,
+    PHOTOMETRIC_MINISBLACK, PHOTOMETRIC_MINISWHITE, PHOTOMETRIC_RGB, PHOTOMETRIC_SEPARATED,
+    PHOTOMETRIC_YCBCR, PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE, SAMPLEFORMAT_UINT,
+    TIFFTAG_BITSPERSAMPLE, TIFFTAG_COMPRESSION, TIFFTAG_FILLORDER, TIFFTAG_IMAGELENGTH,
+    TIFFTAG_IMAGEWIDTH, TIFFTAG_JPEGACTABLES, TIFFTAG_JPEGDCTABLES, TIFFTAG_JPEGIFBYTECOUNT,
+    TIFFTAG_JPEGIFOFFSET, TIFFTAG_JPEGPROC, TIFFTAG_JPEGQTABLES, TIFFTAG_JPEGRESTARTINTERVAL,
+    TIFFTAG_PHOTOMETRIC, TIFFTAG_PLANARCONFIG, TIFFTAG_ROWSPERSTRIP, TIFFTAG_SAMPLESPERPIXEL,
+    TIFFTAG_TILELENGTH, TIFFTAG_TILEWIDTH, TIFFTAG_YCBCRSUBSAMPLING,
 };
 use tiff_io::codec_hooks::{CodecDirSnapshot, CodecFieldVal, CodecIoContext, NoopCodecIoContext};
 use tiff_io::directory::TiffDocument;
 use tiff_io::stream::MemoryIo;
+use tiff_io::tag_value::TagValue;
 
 use super::*;
 use crate::jpeg_codec::{
-    jpeg_bridge_encode_image, JPEG_ENC_MODE_CMYK, JPEG_ENC_MODE_GRAY, JPEG_ENC_MODE_RGB,
-    JPEG_ENC_MODE_UNKNOWN, JPEG_ENC_MODE_YCBCR_FROM_RGB,
+    jpeg_bridge_decode, jpeg_bridge_encode_image, JPEG_ENC_MODE_CMYK, JPEG_ENC_MODE_GRAY,
+    JPEG_ENC_MODE_RGB, JPEG_ENC_MODE_UNKNOWN, JPEG_ENC_MODE_YCBCR_FROM_RGB,
 };
 use crate::pipeline::TiffPipeline;
 use crate::registry::CodecRegistry;
@@ -290,10 +292,10 @@ fn test_ojpeg_basics_tags_decode_only_and_print_dir() {
     ));
     let mut wdir = dir.clone();
     wdir.read_mode = false;
-    assert!(matches!(
-        codec.fixup_tags(&mut wdir, &mut NoopCodecIoContext::default()),
-        Err(TiffError::Unsupported(_))
-    ));
+    codec
+        .fixup_tags(&mut wdir, &mut NoopCodecIoContext::default())
+        .unwrap();
+    assert!(codec.handles_fill_order());
 
     // user_layout: raw packed for contig YCbCr, None for RGB / Separate
     assert!(codec.user_layout(&dir, 16, 16, false).unwrap().is_some());
@@ -414,8 +416,11 @@ fn test_ojpeg_basics_tags_decode_only_and_print_dir() {
         .vset_field(TIFFTAG_JPEGQTABLES, CodecFieldVal::U32Slice(vec![]))
         .is_err());
     assert!(codec
-        .vset_field(TIFFTAG_JPEGQTABLES, CodecFieldVal::U32Slice(vec![1, 2, 3, 4, 5]))
+        .vset_field(TIFFTAG_JPEGQTABLES, CodecFieldVal::U32Slice(vec![1, 2, 3, 4]))
         .is_err());
+    assert!(codec
+        .vset_field(TIFFTAG_JPEGQTABLES, CodecFieldVal::U32Slice(vec![1, 2, 3]))
+        .is_ok());
     assert!(codec
         .vset_field(TIFFTAG_JPEGQTABLES, CodecFieldVal::U32Slice(vec![0]))
         .is_err());
@@ -782,6 +787,21 @@ fn test_ojpeg_interchange_format_gray_ycbcr_cmyk_separate_and_pipeline() {
             .unwrap(),
         yraw_len
     );
+    let mut yraw_ref = vec![0_u8; yraw_len];
+    jpeg_bridge_decode(
+        COMPRESSION_OJPEG,
+        None,
+        ycbcr_21.as_slice(),
+        w,
+        h,
+        3,
+        JPEG_DECODE_MODE_RAW_YCBCR,
+        true,
+        0,
+        &mut yraw_ref,
+    )
+    .unwrap();
+    assert_max_diff(&yraw_ref, &yraw_out, 0);
 
     // Table-reconstructed Grayscale, YCbCr [2,2], CMYK, Unknown 3/4-comp, and Separate planes
     for (spp, phot, planar, enc_mode, h_s, v_s) in [
@@ -849,6 +869,25 @@ fn test_ojpeg_interchange_format_gray_ycbcr_cmyk_separate_and_pipeline() {
         };
         let mut got = vec![0_u8; out_sz];
         assert_eq!(cdec.decode_chunk(&parts.ecs, &mut got, &ck, &mut tr).unwrap(), out_sz);
+        if planar == PLANARCONFIG_CONTIG && phot == PHOTOMETRIC_YCBCR && spp == 3 {
+            let mut ref_raw = vec![0_u8; out_sz];
+            jpeg_bridge_decode(
+                COMPRESSION_OJPEG,
+                None,
+                encoded.as_slice(),
+                w,
+                h,
+                3,
+                JPEG_DECODE_MODE_RAW_YCBCR,
+                true,
+                0,
+                &mut ref_raw,
+            )
+            .unwrap();
+            assert_max_diff(&ref_raw, &got, 0);
+        } else {
+            assert_max_diff(&inp, &got, 20);
+        }
     }
 }
 
@@ -885,10 +924,12 @@ fn test_ojpeg_error_paths_and_malformed_inputs() {
     ));
     codec.cleanup();
 
-    // BitsPerSample != 8, SamplesPerPixel invalid, YCbCr subsampling invalid
+    // BitsPerSample != 8 passes metadata open (fixup_tags) and rejects cleanly in setup_decode
     let mut bad_dir = default_ojpeg_dir(16, 16, 3, PHOTOMETRIC_RGB);
     bad_dir.bits_per_sample = 16;
-    assert!(codec.fixup_tags(&mut bad_dir, &mut NoopCodecIoContext::default()).is_err());
+    codec
+        .fixup_tags(&mut bad_dir, &mut NoopCodecIoContext::default())
+        .unwrap();
     assert!(codec.setup_decode(&bad_dir, &mut NoopCodecIoContext::default()).is_err());
     bad_dir.bits_per_sample = 8;
     bad_dir.samples_per_pixel = 2;
@@ -928,10 +969,10 @@ fn test_ojpeg_error_paths_and_malformed_inputs() {
     bad_dc[80] = 255;
     bad_dc[81] = 2;
     assert!(codec.setup_decode(&dir, &mut BufCodecIo::new(bad_dc.clone())).is_err());
-    // DC table valid 1 symbol, truncated values
+    // DC table valid 1 symbol, truncated values at offset + 16 (96)
     bad_dc[80] = 1;
     bad_dc[81] = 0;
-    assert!(codec.setup_decode(&dir, &mut BufCodecIo::new(bad_dc[..85].to_vec())).is_err());
+    assert!(codec.setup_decode(&dir, &mut BufCodecIo::new(bad_dc[..96].to_vec())).is_err());
 
     // Marker scanner error paths on JPEGInterchangeFormat
     for bad_jfif in [
@@ -985,8 +1026,9 @@ fn test_ojpeg_error_paths_and_malformed_inputs() {
     let mut io12 = BufCodecIo::new(hdr12);
     let mut c12 = OjpegCodec::new();
     c12.vset_field(TIFFTAG_JPEGIFOFFSET, CodecFieldVal::U64(8)).unwrap();
+    c12.fixup_tags(&mut dir.clone(), &mut io12).unwrap();
     assert!(matches!(
-        c12.fixup_tags(&mut dir.clone(), &mut io12),
+        c12.setup_decode(&dir, &mut io12),
         Err(TiffError::Unsupported(_))
     ));
 
@@ -1075,8 +1117,12 @@ fn test_ojpeg_coverage_completion() {
     let mut norm_more = Vec::new();
     append_normalized_ecs(&mut norm_more, &[0x12, 0xFF, 0xD0, 0x34]);
     assert!(norm_more.contains(&0xD0));
-    assert!(!has_more_ecs_data(&[0xFF, 0xD0, 0xFF, 0xFF]));
-    assert!(!has_more_ecs_data(&[0xFF, 0xD0, 0xFF, 0xD9]));
+    let mut norm_trail_ff = Vec::new();
+    append_normalized_ecs(&mut norm_trail_ff, &[0x12, 0xFF, 0xD0, 0xFF, 0xFF]);
+    assert_eq!(norm_trail_ff, vec![0x12, 0xFF, 0xD9]);
+    let mut norm_trail_eoi = Vec::new();
+    append_normalized_ecs(&mut norm_trail_eoi, &[0x12, 0xFF, 0xD0, 0xFF, 0xD9]);
+    assert_eq!(norm_trail_eoi, vec![0x12, 0xFF, 0xD9]);
 
     // 3. validate_sof_precision_and_patch truncated SOF and 12-bit SOF in decode
     let mut short_sof = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x04, 8, 0, 0xFF, 0xD9];
@@ -1127,6 +1173,7 @@ fn test_ojpeg_coverage_completion() {
             .unwrap(),
         rgb.len()
     );
+    assert_max_diff(&rgb, &out, 10);
 
     // 5. SOI chunk missing SOF or SOS rejected cleanly
     assert!(dec
@@ -1221,7 +1268,6 @@ fn test_ojpeg_region_completion() {
     ];
     assert!(scan_jpeg_markers(&trunc_dht).is_ok());
     assert!(scan_jpeg_markers(&[0xFF, 0xD8, 0x01, 0xFF]).is_ok());
-    assert!(has_more_ecs_data(&[0xFF, 0xD0, 0x12]));
     let mut norm_lead = Vec::new();
     append_normalized_ecs(&mut norm_lead, &[0xFF, 0xD0, 0x05]);
     assert_eq!(norm_lead, vec![0x05, 0xFF, 0xD9]);
@@ -1470,4 +1516,346 @@ fn test_ojpeg_region_completion() {
             &mut AllocTracker::default(),
         )
         .is_err());
+}
+
+#[test]
+fn test_ojpeg_wave4d_edge_cases_and_r_plus() {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+    use tiff_io::stream::NoopDiagnosticHandler;
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    struct TempFileGuard(PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    // 1. 0xFF 0x00 at byte 0 of strip and immediately after RST, plus O(N) RST storm
+    let mut n_byte0 = Vec::new();
+    append_normalized_ecs(&mut n_byte0, &[0xFF, 0x00, 0x11]);
+    assert_eq!(n_byte0, vec![0xFF, 0x00, 0x11, 0xFF, 0xD9]);
+
+    let mut n_lead_rst_stuff = Vec::new();
+    append_normalized_ecs(&mut n_lead_rst_stuff, &[0xFF, 0xD5, 0xFF, 0x00, 0x11]);
+    assert_eq!(n_lead_rst_stuff, vec![0xFF, 0x00, 0x11, 0xFF, 0xD9]);
+
+    let mut n_mid_rst_stuff = Vec::new();
+    append_normalized_ecs(&mut n_mid_rst_stuff, &[0x11, 0xFF, 0xD4, 0xFF, 0x00, 0x22]);
+    assert_eq!(
+        n_mid_rst_stuff,
+        vec![0x11, 0xFF, 0xD0, 0xFF, 0x00, 0x22, 0xFF, 0xD9]
+    );
+
+    let mut storm = Vec::with_capacity(200_002);
+    storm.push(0x11);
+    for k in 0..100_000_usize {
+        storm.push(0xFF);
+        storm.push(0xD0 + ((k & 7) as u8));
+    }
+    storm.push(0x22);
+    let t0 = Instant::now();
+    let mut norm_storm = Vec::new();
+    append_normalized_ecs(&mut norm_storm, &storm);
+    assert!(t0.elapsed().as_secs() < 2);
+    assert_eq!(norm_storm.len(), 200_004);
+    assert_eq!(norm_storm[0], 0x11);
+    assert_eq!(&norm_storm[norm_storm.len() - 3..], &[0x22, 0xFF, 0xD9]);
+
+    // 2. SOI-prefixed chunk with inline DQT + DHT and loaded external tables (borrowed fast path)
+    let rgb = vec![140_u8; 16 * 16 * 3];
+    let full = jpeg_bridge_encode_image(
+        COMPRESSION_OJPEG,
+        &rgb,
+        16,
+        16,
+        3,
+        JPEG_ENC_MODE_RGB,
+        95,
+        0,
+        1,
+        1,
+        0,
+        -1,
+        0,
+    )
+    .unwrap();
+    let parts = split_jpeg_stream(full.as_slice());
+    let mut fbuf = vec![0_u8; 8];
+    let qo = fbuf.len() as u32;
+    fbuf.extend_from_slice(&parts.q_tables[0]);
+    let dco = fbuf.len() as u32;
+    fbuf.extend_from_slice(&parts.dc_tables[0].1);
+    let aco = fbuf.len() as u32;
+    fbuf.extend_from_slice(&parts.ac_tables[0].1);
+    let mut tio = BufCodecIo::new(fbuf);
+    let dir = default_ojpeg_dir(16, 16, 3, PHOTOMETRIC_RGB);
+    let mut cdec = OjpegCodec::new();
+    cdec.vset_field(TIFFTAG_JPEGQTABLES, CodecFieldVal::U32Slice(vec![qo]))
+        .unwrap();
+    cdec.vset_field(TIFFTAG_JPEGDCTABLES, CodecFieldVal::U32Slice(vec![dco]))
+        .unwrap();
+    cdec.vset_field(TIFFTAG_JPEGACTABLES, CodecFieldVal::U32Slice(vec![aco]))
+        .unwrap();
+    cdec.setup_decode(&dir, &mut tio).unwrap();
+
+    let mut tr = AllocTracker::default();
+    let chunk = make_chunk(16, 16, 3, PHOTOMETRIC_RGB, PLANARCONFIG_CONTIG);
+    let mut got_inline = vec![0_u8; rgb.len()];
+    assert_eq!(
+        cdec.decode_chunk(full.as_slice(), &mut got_inline, &chunk, &mut tr)
+            .unwrap(),
+        rgb.len()
+    );
+    assert_max_diff(&rgb, &got_inline, 12);
+
+    // 3. AllocTracker OOM in assemble_chunk_stream & zero cumulated-byte leak on success/error
+    let mut balance_tr = AllocTracker::default();
+    let mut out_ecs = vec![0_u8; rgb.len()];
+    assert_eq!(
+        cdec.decode_chunk(&parts.ecs, &mut out_ecs, &chunk, &mut balance_tr)
+            .unwrap(),
+        rgb.len()
+    );
+    assert_eq!(balance_tr.current_cumulated(), 0);
+
+    let oom_opts = OpenOptions {
+        max_single_mem_alloc: 64,
+        ..Default::default()
+    };
+    let mut oom_tr = AllocTracker::new(&oom_opts);
+    assert!(cdec.decode_chunk(&parts.ecs, &mut out_ecs, &chunk, &mut oom_tr).is_err());
+    assert_eq!(oom_tr.current_cumulated(), 0);
+
+    // 4. BigTIFF u64::MAX - 8 Huffman table offset overflow does not panic
+    let mut ov_codec = OjpegCodec::new();
+    assert!(ov_codec
+        .vset_field(TIFFTAG_JPEGQTABLES, CodecFieldVal::U64(0))
+        .is_err());
+    ov_codec
+        .vset_field(TIFFTAG_JPEGQTABLES, CodecFieldVal::U64(8))
+        .unwrap();
+    ov_codec
+        .vset_field(TIFFTAG_JPEGDCTABLES, CodecFieldVal::U64(u64::MAX - 8))
+        .unwrap();
+    ov_codec
+        .vset_field(TIFFTAG_JPEGACTABLES, CodecFieldVal::U64(8))
+        .unwrap();
+    struct HugeHuffIo(AllocTracker);
+    impl CodecIoContext for HugeHuffIo {
+        fn read_raw_at(&mut self, offset: u64, buf: &mut [u8]) -> TiffResult<usize> {
+            if offset == u64::MAX - 8 {
+                buf.fill(0);
+                if !buf.is_empty() {
+                    buf[0] = 1;
+                }
+                return Ok(buf.len());
+            }
+            buf.fill(1);
+            Ok(buf.len())
+        }
+        fn strile_offset(&mut self, _index: u64) -> TiffResult<u64> {
+            Ok(0)
+        }
+        fn strile_byte_count(&mut self, _index: u64) -> TiffResult<u64> {
+            Ok(0)
+        }
+        fn emit_diagnostic(&self, _diag: &Diagnostic) {}
+        fn tracker(&mut self) -> &mut AllocTracker {
+            &mut self.0
+        }
+    }
+    assert!(ov_codec
+        .setup_decode(&dir, &mut HugeHuffIo(AllocTracker::default()))
+        .is_err());
+
+    // 5. JPEGInterchangeFormat-only decode when StripOffsets is absent/zero (empty input)
+    let mut if_buf = vec![0_u8; 8];
+    if_buf.extend_from_slice(full.as_slice());
+    let mut if_only_io = BufCodecIo::new(if_buf);
+    let mut if_only_dec = OjpegCodec::new();
+    if_only_dec
+        .vset_field(TIFFTAG_JPEGIFOFFSET, CodecFieldVal::U64(8))
+        .unwrap();
+    if_only_dec
+        .vset_field(
+            TIFFTAG_JPEGIFBYTECOUNT,
+            CodecFieldVal::U64(full.as_slice().len() as u64),
+        )
+        .unwrap();
+    let mut if_dir = default_ojpeg_dir(16, 16, 3, PHOTOMETRIC_RGB);
+    if_only_dec.fixup_tags(&mut if_dir, &mut if_only_io).unwrap();
+    if_only_dec.setup_decode(&if_dir, &mut if_only_io).unwrap();
+    let mut if_out = vec![0_u8; rgb.len()];
+    assert_eq!(
+        if_only_dec
+            .decode_chunk(&[], &mut if_out, &chunk, &mut tr)
+            .unwrap(),
+        rgb.len()
+    );
+    assert_max_diff(&rgb, &if_out, 12);
+    let mut c1 = chunk.clone();
+    c1.index = 1;
+    assert!(if_only_dec.decode_chunk(&[], &mut if_out, &c1, &mut tr).is_err());
+
+    // Also test JPEGInterchangeFormat-only with unknown bytecount (None -> bounded probe)
+    let mut if_none_dec = OjpegCodec::new();
+    if_none_dec
+        .vset_field(TIFFTAG_JPEGIFOFFSET, CodecFieldVal::U64(8))
+        .unwrap();
+    let mut if_only_io2 = BufCodecIo::new({
+        let mut b = vec![0_u8; 8];
+        b.extend_from_slice(full.as_slice());
+        b
+    });
+    if_none_dec.setup_decode(&if_dir, &mut if_only_io2).unwrap();
+    let mut if_out2 = vec![0_u8; rgb.len()];
+    assert_eq!(
+        if_none_dec
+            .decode_chunk(&[], &mut if_out2, &chunk, &mut tr)
+            .unwrap(),
+        rgb.len()
+    );
+    assert_max_diff(&rgb, &if_out2, 12);
+
+    // 6. Tiled OJPEG + FillOrder=2 OJPEG + r+ open/write rejection via TiffPipeline
+    let reg = CodecRegistry::new();
+    reg.register_codec(Box::new(OjpegCodec::new()));
+
+    // (a) Tiled OJPEG (2x2 tiles of 16x16 on 32x32 image)
+    let mem_tiled = Box::new(MemoryIo::new("ojpeg_tiled"));
+    let mut wt = TiffPipeline::create_with_registry(mem_tiled, "wl", reg.clone()).unwrap();
+    wt.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![32])).unwrap();
+    wt.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![32])).unwrap();
+    wt.set_field(TIFFTAG_TILEWIDTH, TagValue::Long(vec![16])).unwrap();
+    wt.set_field(TIFFTAG_TILELENGTH, TagValue::Long(vec![16])).unwrap();
+    wt.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8])).unwrap();
+    wt.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![3])).unwrap();
+    wt.set_field(TIFFTAG_PLANARCONFIG, TagValue::Short(vec![PLANARCONFIG_CONTIG])).unwrap();
+    wt.set_field(TIFFTAG_PHOTOMETRIC, TagValue::Short(vec![PHOTOMETRIC_RGB])).unwrap();
+    wt.set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![COMPRESSION_OJPEG])).unwrap();
+    let tile_rgb: Vec<u8> = (0..(16 * 16 * 3)).map(|i| ((i * 3 + 20) % 200 + 20) as u8).collect();
+    let tile_j = jpeg_bridge_encode_image(
+        COMPRESSION_OJPEG,
+        &tile_rgb,
+        16,
+        16,
+        3,
+        JPEG_ENC_MODE_YCBCR_FROM_RGB,
+        95,
+        0,
+        2,
+        2,
+        0,
+        -1,
+        0,
+    )
+    .unwrap();
+    for t in 0..4_u32 {
+        wt.write_raw_tile(t, tile_j.as_slice()).unwrap();
+    }
+    wt.write_directory().unwrap();
+    let mut tdoc = wt.into_document().unwrap();
+    let tlen = tdoc.io_size().unwrap() as usize;
+    let mut tbytes = vec![0_u8; tlen];
+    tdoc.read_raw_at(0, &mut tbytes).unwrap();
+    let mut rt = TiffPipeline::open_with_options(
+        Box::new(MemoryIo::read_only(tbytes, "ojpeg_tiled")),
+        "r",
+        OpenOptions::default(),
+        std::sync::Arc::new(NoopDiagnosticHandler),
+        reg.clone(),
+    )
+    .unwrap();
+    let (_, raw_tile_len) = ycbcr_packed_layout(COMPRESSION_OJPEG, 16, 16, [2, 2]).unwrap();
+    let mut tile_ref = vec![0_u8; raw_tile_len];
+    jpeg_bridge_decode(
+        COMPRESSION_OJPEG,
+        None,
+        tile_j.as_slice(),
+        16,
+        16,
+        3,
+        JPEG_DECODE_MODE_RAW_YCBCR,
+        true,
+        0,
+        &mut tile_ref,
+    )
+    .unwrap();
+    for t in 0..4_u32 {
+        let mut got_t = vec![0_u8; raw_tile_len];
+        assert_eq!(rt.read_encoded_tile(t, &mut got_t).unwrap(), raw_tile_len);
+        assert_max_diff(&tile_ref, &got_t, 0);
+    }
+
+    // (b) FillOrder=2 stripped OJPEG + r+ file open
+    let tmp_path = std::env::temp_dir().join(format!(
+        "libtiff_rs_ojpeg_rplus_{}_{}.tif",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _guard = TempFileGuard(tmp_path.clone());
+    {
+        let fio_w = tiff_io::stream::FileIo::open(&tmp_path, tiff_io::stream::OpenAccess::WriteTruncate)
+            .unwrap();
+        let mut wf = TiffPipeline::create_with_registry(Box::new(fio_w), "wl", reg.clone()).unwrap();
+        wf.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![16])).unwrap();
+        wf.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![16])).unwrap();
+        wf.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8])).unwrap();
+        wf.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![3])).unwrap();
+        wf.set_field(TIFFTAG_PLANARCONFIG, TagValue::Short(vec![PLANARCONFIG_CONTIG])).unwrap();
+        wf.set_field(TIFFTAG_PHOTOMETRIC, TagValue::Short(vec![PHOTOMETRIC_RGB])).unwrap();
+        wf.set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![COMPRESSION_OJPEG])).unwrap();
+        wf.set_field(TIFFTAG_FILLORDER, TagValue::Short(vec![FILLORDER_LSB2MSB])).unwrap();
+        wf.set_field(TIFFTAG_ROWSPERSTRIP, TagValue::Long(vec![16])).unwrap();
+        wf.write_raw_strip(0, tile_j.as_slice()).unwrap();
+        wf.write_directory().unwrap();
+    }
+    let fio_rp = tiff_io::stream::FileIo::open(&tmp_path, tiff_io::stream::OpenAccess::ReadWrite)
+        .unwrap();
+    let mut rplus = TiffPipeline::open_with_options(
+        Box::new(fio_rp),
+        "r+",
+        OpenOptions::default(),
+        std::sync::Arc::new(NoopDiagnosticHandler),
+        reg,
+    )
+    .unwrap();
+    let mut rplus_got = vec![0_u8; raw_tile_len];
+    assert_eq!(rplus.read_encoded_strip(0, &mut rplus_got).unwrap(), raw_tile_len);
+    assert_max_diff(&tile_ref, &rplus_got, 0);
+    // Writing back in r+ on OJPEG fails cleanly since can_encode() == false
+    assert!(rplus.write_encoded_strip(0, &tile_ref).is_err());
+
+    // 7. Short-height OJPEG strip zero-pads trailing rows cleanly
+    let short_rgb = vec![150_u8; 16 * 8 * 3];
+    let short_j = jpeg_bridge_encode_image(
+        COMPRESSION_OJPEG,
+        &short_rgb,
+        16,
+        8,
+        3,
+        JPEG_ENC_MODE_RGB,
+        95,
+        0,
+        1,
+        1,
+        0,
+        -1,
+        0,
+    )
+    .unwrap();
+    let mut short_dec = OjpegCodec::new();
+    short_dec.setup_decode(&dir, &mut NoopCodecIoContext::default()).unwrap();
+    let mut short_out = vec![0xCC_u8; 16 * 16 * 3];
+    assert_eq!(
+        short_dec
+            .decode_chunk(short_j.as_slice(), &mut short_out, &chunk, &mut tr)
+            .unwrap(),
+        16 * 16 * 3
+    );
+    assert!(short_out[16 * 8 * 3..].iter().all(|&b| b == 0));
 }
