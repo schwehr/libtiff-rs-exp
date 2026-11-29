@@ -1259,9 +1259,11 @@ fn test_read_rgba_image_oriented_strip_and_tile_ext() {
         assert_eq!(tile_buf[5], rgba_pack(165, 1, 77, 255));
         assert_eq!(&tile_buf[6..8], &[0, 0]);
 
-        // Unaligned & out-of-range & null checks.
+        // Unaligned, out-of-range, > i32::MAX offset, and null checks.
         assert_eq!(TIFFReadRGBATile(h_tile.as_ptr(), 2, 0, tile_buf.as_mut_ptr()), 0);
         assert_eq!(TIFFReadRGBATile(h_tile.as_ptr(), 8, 0, tile_buf.as_mut_ptr()), 0);
+        assert_eq!(TIFFReadRGBATileExt(h_tile.as_ptr(), u32::MAX, 0, tile_buf.as_mut_ptr(), 1), 0);
+        assert_eq!(TIFFReadRGBATileExt(h_tile.as_ptr(), 0, u32::MAX, tile_buf.as_mut_ptr(), 1), 0);
         assert_eq!(TIFFReadRGBATile(null_mut(), 0, 0, tile_buf.as_mut_ptr()), 0);
         assert_eq!(TIFFReadRGBATile(h_tile.as_ptr(), 0, 0, null_mut()), 0);
     }
@@ -1334,6 +1336,7 @@ fn test_read_rgba_image_oriented_strip_and_tile_ext() {
         assert_eq!(TIFFReadRGBATileExt(h_closed.as_ptr(), 0, 0, r.as_mut_ptr(), 1), 0);
         assert_eq!(TIFFReadRGBAImageOriented(h_bad_strip.as_ptr(), 2, 2, r.as_mut_ptr(), 1, 1), 0);
         assert_eq!(TIFFReadRGBAStripExt(h_bad_strip.as_ptr(), 0, r.as_mut_ptr(), 1), 0);
+        assert_eq!(TIFFReadRGBAStripExt(h_img.as_ptr(), u32::MAX, r.as_mut_ptr(), 1), 0);
         assert_eq!(TIFFReadRGBATileExt(h_bad_tile.as_ptr(), 0, 0, r.as_mut_ptr(), 1), 0);
 
         let _borrowed = (*h_img.as_ptr()).pipe.borrow_mut();
@@ -1432,18 +1435,20 @@ fn test_reentrant_hooks_fallback_put_variants_and_null_guards() {
     #[allow(clippy::too_many_arguments)]
     unsafe extern "C" fn err_contig_put(
         img: *mut CTiffRgbaImage,
-        _cp: *mut u32,
-        _x: u32,
-        _y: u32,
+        cp: *mut u32,
+        x: u32,
+        y: u32,
         _w: u32,
         _h: u32,
         _fromskew: i32,
         _toskew: i32,
         pp: *mut u8,
     ) {
-        // SAFETY: `SAVED_CONTIG` holds `c_default_put_contig`; tests 0x0 and null-cp error propagation.
+        // SAFETY: `SAVED_CONTIG` holds `c_default_put_contig`; tests external slice, 0x0, and null-cp errors.
         unsafe {
             let f = *SAVED_CONTIG.lock().unwrap();
+            let mut ext_px = [11u8, 22, 33];
+            f.unwrap()(img, cp, x, y, 1, 1, 0, 0, ext_px.as_mut_ptr());
             f.unwrap()(img, null_mut(), 0, 0, 0, 0, 0, 0, null_mut());
             f.unwrap()(img, null_mut(), 0, 0, 1, 1, 0, 0, pp);
         }
@@ -1504,9 +1509,21 @@ fn test_reentrant_hooks_fallback_put_variants_and_null_guards() {
         (*img).put.contig.unwrap()(img, out_bw.as_mut_ptr(), 0, 0, 8, 1, 0, 0, src_bw.as_mut_ptr());
         assert_eq!(out_bw[0], rgba_pack(255, 255, 255, 255));
         assert_eq!(out_bw[1], rgba_pack(0, 0, 0, 255));
-        // Null img guard and null cp error emission on direct fallback c_default_put_contig.
+        // Null img guard, null cp, negative stride, and raster-span overflow on fallback c_default_put_contig.
         (*img).put.contig.unwrap()(null_mut(), out_bw.as_mut_ptr(), 0, 0, 1, 1, 0, 0, src_bw.as_mut_ptr());
         (*img).put.contig.unwrap()(img, null_mut(), 0, 0, 1, 1, 0, 0, src_bw.as_mut_ptr());
+        (*img).put.contig.unwrap()(img, out_bw.as_mut_ptr(), 0, 0, 1, 1, -2, 0, src_bw.as_mut_ptr());
+        (*img).put.contig.unwrap()(
+            img,
+            out_bw.as_mut_ptr(),
+            0,
+            0,
+            u32::MAX,
+            u32::MAX,
+            0,
+            0,
+            src_bw.as_mut_ptr(),
+        );
         TIFFRGBAImageEnd(img);
 
         assert_eq!(TIFFRGBAImageBegin(img, h_yc.as_ptr(), 1, emsg.as_mut_ptr()), 1);
@@ -1549,7 +1566,7 @@ fn test_reentrant_hooks_fallback_put_variants_and_null_guards() {
             null_mut(),
         );
         assert!(rgba_get_r(out_ys[0]) >= 198);
-        // Null img guard and null separate `put` check via orig_get.
+        // Null img guard, null cp error, negative stride, and null separate `put` check via orig_get.
         (*img).put.separate.unwrap()(
             null_mut(),
             out_ys.as_mut_ptr(),
@@ -1558,6 +1575,34 @@ fn test_reentrant_hooks_fallback_put_variants_and_null_guards() {
             1,
             1,
             0,
+            0,
+            py.as_mut_ptr(),
+            pcb.as_mut_ptr(),
+            pcr.as_mut_ptr(),
+            null_mut(),
+        );
+        (*img).put.separate.unwrap()(
+            img,
+            null_mut(),
+            0,
+            0,
+            1,
+            1,
+            0,
+            0,
+            py.as_mut_ptr(),
+            pcb.as_mut_ptr(),
+            pcr.as_mut_ptr(),
+            null_mut(),
+        );
+        (*img).put.separate.unwrap()(
+            img,
+            out_ys.as_mut_ptr(),
+            0,
+            0,
+            1,
+            1,
+            -2,
             0,
             py.as_mut_ptr(),
             pcb.as_mut_ptr(),

@@ -30,7 +30,7 @@ use std::ffi::{c_char, c_int};
 use std::mem::{align_of, size_of, ManuallyDrop, MaybeUninit};
 use std::ptr::{addr_of_mut, null, null_mut};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tiff_codecs::TiffPipeline;
 use tiff_core::color::YCbCrToRgb;
@@ -236,8 +236,12 @@ static STATE_REGISTRY: Mutex<StateRegistry> = Mutex::new(StateRegistry {
     end_requested: BTreeMap::new(),
 });
 
+fn lock_registry() -> MutexGuard<'static, StateRegistry> {
+    STATE_REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn registry_take_for_get(key: usize) -> Option<Box<RgbaCState>> {
-    let mut guard = STATE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock_registry();
     let state = guard.entries.remove(&key)?;
     guard.end_requested.insert(key, false);
     Some(state)
@@ -270,7 +274,7 @@ impl Drop for StateRestorer {
         // SAFETY: `self.state` is initialized in `new` and taken exactly once here in `drop`.
         let state = unsafe { ManuallyDrop::take(&mut self.state) };
         {
-            let mut guard = STATE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = lock_registry();
             if !guard.end_requested.remove(&self.key).unwrap_or(false) {
                 guard.entries.insert(self.key, state);
                 return;
@@ -288,11 +292,9 @@ fn finalize_rgba_state(state: Box<RgbaCState>) {
         if let Ok(mut pipe_guard) = handle.pipe.try_borrow_mut() {
             if let Some(ref mut pipe) = *pipe_guard {
                 state.rust_img.end(pipe);
-                return;
             }
         }
     }
-    drop(state);
 }
 
 struct ActivePutFrame {
@@ -366,9 +368,8 @@ impl Drop for PutFrameGuard {
     fn drop(&mut self) {
         ACTIVE_PUT_STACK.with(|stack| {
             let mut s = stack.borrow_mut();
-            if s.len() == self.expected_len {
-                let _ = s.pop();
-            }
+            debug_assert_eq!(s.len(), self.expected_len);
+            let _ = s.pop();
         });
     }
 }
@@ -388,11 +389,10 @@ unsafe fn write_emsg(emsg: *mut c_char, msg: &str) {
         }
         cut
     };
-    // SAFETY: Caller supplies a writable `char[1024]` buffer (`emsg`); `copy_len + 1 <= 1024`.
+    // SAFETY: Caller supplies a writable `char[1024]` buffer (`emsg`); `copy_len + 1 <= 1024`
+    // and both pointers are non-null, valid for `copy_len` `u8` elements.
     unsafe {
-        if copy_len > 0 {
-            std::ptr::copy_nonoverlapping(clean.as_ptr(), emsg as *mut u8, copy_len);
-        }
+        std::ptr::copy_nonoverlapping(clean.as_ptr(), emsg as *mut u8, copy_len);
         *emsg.add(copy_len) = 0;
     }
 }
@@ -467,15 +467,15 @@ fn checked_raster_slice<'a>(
     h: u32,
     module: &'static str,
 ) -> TiffResult<&'a mut [u32]> {
-    let Some(pixels) = (w as usize).checked_mul(h as usize) else {
-        return Err(TiffError::integer_overflow(module));
-    };
-    let Some(bytes) = pixels.checked_mul(size_of::<u32>()) else {
+    let pixels_u128 = u128::from(w) * u128::from(h);
+    let bytes_u128 = pixels_u128 * (size_of::<u32>() as u128);
+    let Ok(bytes) = usize::try_from(bytes_u128) else {
         return Err(TiffError::integer_overflow(module));
     };
     if isize::try_from(bytes).is_err() {
         return Err(TiffError::integer_overflow(module));
     }
+    let pixels = pixels_u128 as usize;
     if pixels == 0 {
         return Ok(&mut []);
     }
@@ -518,7 +518,7 @@ unsafe fn clear_c_img_buffers(img: *mut CTiffRgbaImage) {
 
 fn cleanup_existing_img_state(key: usize) {
     let removed = {
-        let mut guard = STATE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_registry();
         if guard.end_requested.contains_key(&key) {
             guard.end_requested.insert(key, true);
         }
@@ -603,38 +603,31 @@ fn expected_contig_bytes(ctx: &PutContext<'_>, w: u32, h: u32, fromskew: i32) ->
     if w == 0 || h == 0 {
         return Some(0);
     }
-    let w = w as usize;
-    let h = h as usize;
-    let stride = usize::try_from(i64::from(w as u32).checked_add(i64::from(fromskew))?).ok()?;
-    if ctx.effective_photometric == tags::PHOTOMETRIC_YCBCR {
-        let hs = ctx.meta.ycbcr_subsampling[0].max(1) as usize;
-        let vs = ctx.meta.ycbcr_subsampling[1].max(1) as usize;
-        let x_off = ctx.src_mcu_offset[0] as usize;
-        let y_off = ctx.src_mcu_offset[1] as usize;
-        let mcu_bytes = hs.checked_mul(vs)?.checked_add(2)?;
-        let mcus_across = stride.checked_add(hs - 1)? / hs;
-        let band_bytes = mcus_across.checked_mul(mcu_bytes)?;
-        let max_band = y_off.checked_add(h - 1)? / vs;
-        let max_mcu = x_off.checked_add(w - 1)? / hs;
-        return max_band
-            .checked_mul(band_bytes)?
-            .checked_add(max_mcu.checked_add(1)?.checked_mul(mcu_bytes)?);
+    let stride_i64 = i64::from(w) + i64::from(fromskew);
+    if stride_i64 < 0 {
+        return None;
     }
-    let bps = ctx.effective_bps as usize;
-    let spp = ctx.effective_spp as usize;
-    if bps < 8 {
-        let px_bits = bps.checked_mul(spp)?;
-        let row_bytes = stride.checked_mul(px_bits)?.div_ceil(8);
-        let active_bytes = (ctx.src_bit_offset as usize)
-            .checked_add(w.checked_mul(px_bits)?)?
-            .div_ceil(8);
-        return (h - 1).checked_mul(row_bytes)?.checked_add(active_bytes);
-    }
-    let px_bytes = spp.checked_mul(bps / 8)?;
-    let row_bytes = stride.checked_mul(px_bytes)?;
-    (h - 1)
-        .checked_mul(row_bytes)?
-        .checked_add(w.checked_mul(px_bytes)?)
+    let w128 = u128::from(w);
+    let h128 = u128::from(h);
+    let stride = stride_i64 as u128;
+    let total = if ctx.effective_photometric == tags::PHOTOMETRIC_YCBCR {
+        let hs = u128::from(ctx.meta.ycbcr_subsampling[0].max(1));
+        let vs = u128::from(ctx.meta.ycbcr_subsampling[1].max(1));
+        let x_off = u128::from(ctx.src_mcu_offset[0]);
+        let y_off = u128::from(ctx.src_mcu_offset[1]);
+        let mcu_bytes = hs * vs + 2;
+        let mcus_across = stride.div_ceil(hs);
+        let band_bytes = mcus_across * mcu_bytes;
+        let max_band = (y_off + h128 - 1) / vs;
+        let max_mcu = (x_off + w128 - 1) / hs;
+        max_band * band_bytes + (max_mcu + 1) * mcu_bytes
+    } else {
+        let px_bits = u128::from(ctx.effective_bps) * u128::from(ctx.effective_spp);
+        let row_bytes = (stride * px_bits).div_ceil(8);
+        let active_bytes = (u128::from(ctx.src_bit_offset) + w128 * px_bits).div_ceil(8);
+        (h128 - 1) * row_bytes + active_bytes
+    };
+    usize::try_from(total).ok()
 }
 
 fn expected_separate_bytes(
@@ -647,30 +640,44 @@ fn expected_separate_bytes(
     if w == 0 || h == 0 {
         return Some(0);
     }
-    let w = w as usize;
-    let h = h as usize;
-    let stride = usize::try_from(i64::from(w as u32).checked_add(i64::from(fromskew))?).ok()?;
-    if ctx.effective_photometric == tags::PHOTOMETRIC_YCBCR && plane_idx > 0 {
+    let stride_i64 = i64::from(w) + i64::from(fromskew);
+    if stride_i64 < 0 {
+        return None;
+    }
+    let w128 = u128::from(w);
+    let h128 = u128::from(h);
+    let stride = stride_i64 as u128;
+    let total = if ctx.effective_photometric == tags::PHOTOMETRIC_YCBCR && plane_idx > 0 {
         if plane_idx >= 3 {
             return Some(0);
         }
-        let hs = ctx.meta.ycbcr_subsampling[0].max(1) as usize;
-        let vs = ctx.meta.ycbcr_subsampling[1].max(1) as usize;
-        let x_off = ctx.src_mcu_offset[0] as usize;
-        let y_off = ctx.src_mcu_offset[1] as usize;
-        let c_stride = stride.checked_add(hs - 1)? / hs;
-        let max_cy = y_off.checked_add(h - 1)? / vs;
-        let max_cx = x_off.checked_add(w - 1)? / hs;
-        return max_cy
-            .checked_mul(c_stride)?
-            .checked_add(max_cx.checked_add(1)?);
-    }
-    let bps = ctx.effective_bps as usize;
-    let row_bytes = stride.checked_mul(bps)?.div_ceil(8);
-    let active_bytes = (ctx.src_bit_offset as usize)
-        .checked_add(w.checked_mul(bps)?)?
-        .div_ceil(8);
-    (h - 1).checked_mul(row_bytes)?.checked_add(active_bytes)
+        let hs = u128::from(ctx.meta.ycbcr_subsampling[0].max(1));
+        let vs = u128::from(ctx.meta.ycbcr_subsampling[1].max(1));
+        let x_off = u128::from(ctx.src_mcu_offset[0]);
+        let y_off = u128::from(ctx.src_mcu_offset[1]);
+        let c_stride = stride.div_ceil(hs);
+        let max_cy = (y_off + h128 - 1) / vs;
+        let max_cx = (x_off + w128 - 1) / hs;
+        max_cy * c_stride + (max_cx + 1)
+    } else {
+        let bps = u128::from(ctx.effective_bps);
+        let row_bytes = (stride * bps).div_ceil(8);
+        let active_bytes = (u128::from(ctx.src_bit_offset) + w128 * bps).div_ceil(8);
+        (h128 - 1) * row_bytes + active_bytes
+    };
+    usize::try_from(total).ok()
+}
+
+fn checked_raster_span(w: u32, h: u32, toskew: i32) -> Option<(usize, usize, isize)> {
+    let row_step = i128::from(w) + i128::from(toskew);
+    let last_start = i128::from(h - 1) * row_step;
+    let min_off = 0_i128.min(last_start);
+    let max_off = i128::from(w).max(last_start + i128::from(w));
+    let span_elems = usize::try_from(max_off - min_off).ok()?;
+    let bytes = span_elems.checked_mul(size_of::<u32>())?;
+    isize::try_from(bytes).ok()?;
+    // Since `0 <= -min_off <= span_elems <= isize::MAX / 4`, both casts are exact.
+    Some((span_elems, (-min_off) as usize, min_off as isize))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -732,24 +739,9 @@ unsafe fn resolve_dst_raster<'a>(
         }
     }
 
-    let row_step = i64::from(w) + i64::from(toskew);
-    let last_start = i64::from(h - 1)
-        .checked_mul(row_step)
-        .ok_or_else(|| TiffError::integer_overflow(MOD))?;
-    let min_off = 0_i64.min(last_start);
-    let max_off = i64::from(w).max(
-        last_start
-            .checked_add(i64::from(w))
-            .ok_or_else(|| TiffError::integer_overflow(MOD))?,
-    );
-    let span_elems =
-        usize::try_from(max_off - min_off).map_err(|_| TiffError::integer_overflow(MOD))?;
-    span_elems
-        .checked_mul(size_of::<u32>())
-        .and_then(|b| isize::try_from(b).ok())
-        .ok_or_else(|| TiffError::integer_overflow(MOD))?;
-    let base_index = usize::try_from(-min_off).map_err(|_| TiffError::integer_overflow(MOD))?;
-    let min_isize = isize::try_from(min_off).map_err(|_| TiffError::integer_overflow(MOD))?;
+    let Some((span_elems, base_index, min_isize)) = checked_raster_span(w, h, toskew) else {
+        return Err(TiffError::integer_overflow(MOD));
+    };
     // SAFETY: Caller supplies a destination buffer valid over the entire `(w, h, toskew)` span.
     let slice = unsafe { std::slice::from_raw_parts_mut(c_cp.offset(min_isize), span_elems) };
     Ok((
@@ -775,15 +767,13 @@ unsafe fn resolve_src_slice<'a>(
         return &[];
     }
     if let Some((k_ptr, k_len)) = known {
-        if !k_ptr.is_null() {
-            let k_start = k_ptr as usize;
-            let k_end = k_start.saturating_add(k_len);
-            let p_addr = ptr as usize;
-            if p_addr >= k_start && p_addr <= k_end {
-                let rem = k_len - (p_addr - k_start);
-                // SAFETY: `ptr` lies within `[k_ptr, k_ptr + k_len]`.
-                return unsafe { std::slice::from_raw_parts(ptr, rem) };
-            }
+        let k_start = k_ptr as usize;
+        let k_end = k_start.saturating_add(k_len);
+        let p_addr = ptr as usize;
+        if !k_ptr.is_null() && p_addr >= k_start && p_addr <= k_end {
+            let rem = k_len - (p_addr - k_start);
+            // SAFETY: `ptr` lies within `[k_ptr, k_ptr + k_len]`.
+            return unsafe { std::slice::from_raw_parts(ptr, rem) };
         }
     }
     let len = fallback_len.unwrap_or(0);
@@ -1048,6 +1038,14 @@ enum CustomPutFn {
     Separate(SeparateFn),
 }
 
+fn slice_ptr_or_null(s: &[u8]) -> *const u8 {
+    if s.is_empty() {
+        null()
+    } else {
+        s.as_ptr()
+    }
+}
+
 fn dispatch_c_put_hook(
     img_ptr: *mut CTiffRgbaImage,
     put_fn: &CustomPutFn,
@@ -1063,10 +1061,11 @@ fn dispatch_c_put_hook(
             "Raster base index out of bounds in %s",
         ));
     }
-    let fromskew_i32 =
-        i32::try_from(rect.fromskew).map_err(|_| TiffError::integer_overflow("TIFFRGBAImageGet"))?;
-    let toskew_i32 =
-        i32::try_from(rect.toskew).map_err(|_| TiffError::integer_overflow("TIFFRGBAImageGet"))?;
+    let (Ok(fromskew_i32), Ok(toskew_i32)) =
+        (i32::try_from(rect.fromskew), i32::try_from(rect.toskew))
+    else {
+        return Err(TiffError::integer_overflow("TIFFRGBAImageGet"));
+    };
 
     let raster_ptr = raster.as_mut_ptr();
     // SAFETY: `rect.base_index < raster_len`, strictly inside `raster`.
@@ -1075,7 +1074,7 @@ fn dispatch_c_put_hook(
     match (put_fn, src) {
         (CustomPutFn::Contig(f), PutHookSource::Contig(cp)) => {
             let contig_len = cp.len();
-            let contig_ptr = if contig_len == 0 { null() } else { cp.as_ptr() };
+            let contig_ptr = slice_ptr_or_null(cp);
             let frame = ActivePutFrame {
                 img_ptr: img_ptr as usize,
                 meta: *ctx.meta,
@@ -1125,10 +1124,10 @@ fn dispatch_c_put_hook(
                 planes.p3.len(),
             ];
             let p_ptrs = [
-                if p_lens[0] == 0 { null() } else { planes.p0.as_ptr() },
-                if p_lens[1] == 0 { null() } else { planes.p1.as_ptr() },
-                if p_lens[2] == 0 { null() } else { planes.p2.as_ptr() },
-                if p_lens[3] == 0 { null() } else { planes.p3.as_ptr() },
+                slice_ptr_or_null(planes.p0),
+                slice_ptr_or_null(planes.p1),
+                slice_ptr_or_null(planes.p2),
+                slice_ptr_or_null(planes.p3),
             ];
             let frame = ActivePutFrame {
                 img_ptr: img_ptr as usize,
@@ -1437,7 +1436,7 @@ pub unsafe extern "C" fn TIFFRGBAImageBegin(
         });
 
         {
-            let mut guard = STATE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = lock_registry();
             guard.entries.insert(key, state);
         }
 
@@ -1471,7 +1470,7 @@ pub unsafe extern "C" fn TIFFRGBAImageGet(
         // SAFETY: `img` is checked non-null and points to an initialized `CTiffRgbaImage`.
         let (get_fn, put_any, img_tif) = unsafe { ((*img).get, (*img).put.any, (*img).tif) };
         let live_tif = {
-            let guard = STATE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = lock_registry();
             if let Some(state) = guard.entries.get(&(img as usize)) {
                 state.tif_ptr_slot.load(Ordering::Acquire) as *mut TiffHandle
             } else {
@@ -1516,7 +1515,7 @@ pub unsafe extern "C" fn TIFFRGBAImageEnd(img: *mut CTiffRgbaImage) {
         }
         let key = img as usize;
         let removed = {
-            let mut guard = STATE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = lock_registry();
             if guard.end_requested.contains_key(&key) {
                 guard.end_requested.insert(key, true);
             }
@@ -1655,9 +1654,11 @@ pub unsafe extern "C" fn TIFFReadRGBAStripExt(
         };
 
         let res = (|| -> TiffResult<bool> {
+            let Ok(row_off) = i32::try_from(row) else {
+                return Err(TiffError::integer_overflow(MOD));
+            };
             let rows_to_read = img.strip_rows(pipe, row)?;
             let width = img.meta().width;
-            let row_off = i32::try_from(row).map_err(|_| TiffError::integer_overflow(MOD))?;
             let raster_slice = checked_raster_slice(raster, width, rows_to_read, MOD)?;
             img.set_row_offset(row_off);
             img.get(pipe, raster_slice, width, rows_to_read)
@@ -1728,10 +1729,11 @@ pub unsafe extern "C" fn TIFFReadRGBATileExt(
         };
 
         let res = (|| -> TiffResult<bool> {
+            let (Ok(col_off), Ok(row_off)) = (i32::try_from(col), i32::try_from(row)) else {
+                return Err(TiffError::integer_overflow(MOD));
+            };
             let _ = img.tile_extent(pipe, col, row)?;
             let (tw, tl) = img.tile_size();
-            let col_off = i32::try_from(col).map_err(|_| TiffError::integer_overflow(MOD))?;
-            let row_off = i32::try_from(row).map_err(|_| TiffError::integer_overflow(MOD))?;
             let raster_slice = checked_raster_slice(raster, tw, tl, MOD)?;
             raster_slice.fill(0);
             img.set_col_offset(col_off);
