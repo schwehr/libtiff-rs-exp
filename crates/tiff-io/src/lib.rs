@@ -27,9 +27,11 @@
 //! TIFF I/O streams, headers, IFD parsing/writing, geometry, and extensible tag registry.
 
 pub mod codec_hooks;
+pub mod field;
 pub mod geometry;
 pub mod header;
 pub mod stream;
+pub mod tag_value;
 
 #[cfg(test)]
 mod lib_tests;
