@@ -7,9 +7,21 @@ DIST_DIR="${DIST_DIR:-$ROOT/dist}"
 DIST_LIB="$DIST_DIR/lib"
 DIST_INC="$DIST_DIR/include"
 
-ARCH_DIR="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || echo x86_64-linux-gnu)"
+ARCH_DIR="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || echo "$(uname -m)-linux-gnu")"
 SYS_LIB_DIR="/usr/lib/$ARCH_DIR"
+if [ ! -f "$SYS_LIB_DIR/libtiff.so.6" ] && command -v pkg-config >/dev/null 2>&1; then
+    PC_LIBDIR="$(env -u PKG_CONFIG_PATH pkg-config --variable=libdir libtiff-4 2>/dev/null || true)"
+    if [ -n "$PC_LIBDIR" ] && [ -f "$PC_LIBDIR/libtiff.so.6" ]; then
+        SYS_LIB_DIR="$PC_LIBDIR"
+    fi
+fi
+if [ ! -f "$SYS_LIB_DIR/libtiff.so.6" ]; then
+    SYS_LIB_DIR="/usr/lib/x86_64-linux-gnu"
+fi
 SYS_INC_DIR="/usr/include/$ARCH_DIR"
+if [ ! -f "$SYS_INC_DIR/tiffio.h" ]; then
+    SYS_INC_DIR="/usr/include/x86_64-linux-gnu"
+fi
 
 for req in \
     "$DIST_LIB/libtiff.so.6" \
@@ -28,6 +40,7 @@ do
 done
 
 REAL_DIST_LIB="$(cd "$DIST_LIB" && pwd -P)"
+REAL_SYS_LIB_DIR="$(cd "$SYS_LIB_DIR" && pwd -P)"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/libtiff_rs_s7_harness.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
@@ -50,6 +63,11 @@ verify_ld_debug_libs() {
     local name="$1"
     local ld_log="$2"
     local need_xx="$3"
+
+    if [ "$REAL_DIST_LIB" = "$REAL_SYS_LIB_DIR" ]; then
+        echo "ERROR: [$name] REAL_DIST_LIB ($REAL_DIST_LIB) equals SYS_LIB_DIR ($REAL_SYS_LIB_DIR); refusing false positive" >&2
+        return 1
+    fi
 
     if ! grep -Fq "calling init: $DIST_LIB/libtiff.so.6" "$ld_log" \
         && ! grep -Fq "calling init: $REAL_DIST_LIB/libtiff.so.6" "$ld_log"; then
@@ -114,7 +132,7 @@ run_parity_case() {
             "${libs_sys[@]}" -o "$build_dir/${name}_sys"
     fi
 
-    "$build_dir/${name}_sys" "$run_sys" > "$build_dir/sys.out"
+    env -u LD_LIBRARY_PATH "$build_dir/${name}_sys" "$run_sys" > "$build_dir/sys.out"
     LD_DEBUG=libs LD_LIBRARY_PATH="$DIST_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
         "$build_dir/${name}_ours" "$run_ours" > "$build_dir/ours.out" 2> "$build_dir/ld_debug.log"
 
@@ -122,7 +140,10 @@ run_parity_case() {
         FAILED=1
     fi
 
-    if diff -u "$build_dir/sys.out" "$build_dir/ours.out"; then
+    if [[ ! -s "$build_dir/ours.out" ]]; then
+        echo "ERROR: [$name] harness produced empty output ($build_dir/ours.out)" >&2
+        FAILED=1
+    elif diff -u "$build_dir/sys.out" "$build_dir/ours.out"; then
         local count
         count="$(wc -l < "$build_dir/ours.out")"
         echo "PASS: [$name] Exact 1:1 raster & tag hash parity across $count harness checks."

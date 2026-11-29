@@ -452,7 +452,9 @@ pub trait CodecIoContext {
     fn read_raw_at(&mut self, offset: u64, buf: &mut [u8]) -> TiffResult<usize>;
 
     /// Returns the number of configured strip/tile entries (`0` when unset or deferred).
-    fn strile_count(&self) -> u64;
+    fn strile_count(&self) -> u64 {
+        0
+    }
 
     /// Returns the byte offset of strip or tile `index`.
     fn strile_offset(&mut self, index: u64) -> TiffResult<u64>;

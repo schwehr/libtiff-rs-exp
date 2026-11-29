@@ -22,7 +22,12 @@ assert features.check("libtiff"), "PIL.features.check('libtiff') is False"
 ver = features.version("libtiff")
 core_ver = Image.core.libtiff_version
 assert ver == "4.7.2", f"Expected PIL.features.version('libtiff') == '4.7.2', got {ver!r}"
-assert core_ver.startswith("LIBTIFF, Version 4.7.2"), f"Unexpected Image.core.libtiff_version: {core_ver!r}"
+expected_core_ver = (
+    "LIBTIFF, Version 4.7.2\n"
+    "Copyright (c) 1988-1996 Sam Leffler\n"
+    "Copyright (c) 1991-1996 Silicon Graphics, Inc."
+)
+assert core_ver == expected_core_ver, f"Unexpected Image.core.libtiff_version: {core_ver!r}"
 print(f"OK: Pillow {PIL.__version__}, libtiff={ver}, core={core_ver.splitlines()[0]!r}")
 PY
 assert_loaded_ours "$LD_LOG"
@@ -120,6 +125,7 @@ if action == "write_and_self_check":
         with Image.open(bio) as im3:
             im3.load()
             assert_roundtrip_same(im, im3, f"{side} BytesIO mode={mode}")
+        manifest.append({"name": f"bio_mode_{mode}", "path": bpath, "mode": mode, "lossy": False})
 
     # 2) All supported compressions on BOTH filesystem path and io.BytesIO
     compressions = [

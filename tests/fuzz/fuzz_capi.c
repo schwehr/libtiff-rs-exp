@@ -45,6 +45,7 @@
 #define FUZZ_MAX_TAGS       96
 #define FUZZ_DEFAULT_SEED   0x4C49425449464637ULL
 #define FUZZ_DEFAULT_ITERS  2000
+#define FUZZ_EXPECTED_SEEDS 30U
 
 /* =========================================================================
  * Deterministic PRNG (xorshift64* + splitmix64 per-iteration seeding)
@@ -313,7 +314,7 @@ static TIFF *open_mem_write(const char *name, const char *mode, MemBuf *m) {
 }
 
 static TIFF *open_mem_fuzz_read_with_err(
-    const char *mode, MemBuf *m, int warn_unknown, int *diag_counter
+    const char *mode, MemBuf *m, int warn_unknown, int *err_counter, int *warn_counter
 ) {
     TIFFOpenOptions *opts = TIFFOpenOptionsAlloc();
     if (!opts) {
@@ -322,8 +323,8 @@ static TIFF *open_mem_fuzz_read_with_err(
     TIFFOpenOptionsSetMaxSingleMemAlloc(opts, (tmsize_t)FUZZ_MAX_SINGLE_MEM);
     TIFFOpenOptionsSetMaxCumulatedMemAlloc(opts, (tmsize_t)FUZZ_MAX_CUM_MEM);
     TIFFOpenOptionsSetWarnAboutUnknownTags(opts, warn_unknown);
-    TIFFOpenOptionsSetErrorHandlerExtR(opts, quiet_err_extr, diag_counter);
-    TIFFOpenOptionsSetWarningHandlerExtR(opts, quiet_err_extr, diag_counter);
+    TIFFOpenOptionsSetErrorHandlerExtR(opts, quiet_err_extr, err_counter);
+    TIFFOpenOptionsSetWarningHandlerExtR(opts, quiet_err_extr, warn_counter);
 
     m->pos = 0;
     m->read_only = 1;
@@ -334,7 +335,7 @@ static TIFF *open_mem_fuzz_read_with_err(
 }
 
 static TIFF *open_mem_fuzz_read(const char *mode, MemBuf *m, int warn_unknown) {
-    return open_mem_fuzz_read_with_err(mode, m, warn_unknown, NULL);
+    return open_mem_fuzz_read_with_err(mode, m, warn_unknown, NULL, NULL);
 }
 
 /* =========================================================================
@@ -506,7 +507,7 @@ static void add_tiled_seed(
     tmsize_t tsz = TIFFTileSize(t);
     uint32_t ntiles = TIFFNumberOfTiles(t);
     size_t rgb_bytes = (size_t)tw * (size_t)tl * 3U;
-    size_t alloc_sz = ((size_t)tsz > rgb_bytes) ? (size_t)tsz : rgb_bytes;
+    size_t alloc_sz = (tsz > 0 && (size_t)tsz > rgb_bytes) ? (size_t)tsz : rgb_bytes;
     if (alloc_sz > 0 && ntiles > 0) {
         uint8_t *tbuf = (uint8_t *)malloc(alloc_sz);
         if (tbuf) {
@@ -865,7 +866,7 @@ static void build_seed_corpus(SeedCorpus *c) {
     add_stripped_rgb_seed(c, "bigtiff_le", "w8", 16, 12, 6, COMPRESSION_NONE, PREDICTOR_NONE, 8, 0, 0, 0);
     add_stripped_rgb_seed(c, "bigtiff_be_deflate", "w8b", 16, 12, 6, COMPRESSION_ADOBE_DEFLATE, PREDICTOR_NONE, 8, 0, 0, 0);
 
-    add_tiled_seed(c, "tiled_le_none", "wl", 24, 20, 16, 16, COMPRESSION_NONE, PHOTOMETRIC_RGB, 0, 0);
+    add_tiled_seed(c, "tiled_le_none", "wl", 40, 36, 32, 32, COMPRESSION_NONE, PHOTOMETRIC_RGB, 0, 0);
     add_tiled_seed(c, "tiled_be_lzw", "wb", 24, 20, 16, 16, COMPRESSION_LZW, PHOTOMETRIC_RGB, 0, 0);
     add_tiled_seed(c, "tiled_big_zstd", "w8", 24, 20, 16, 16, COMPRESSION_ZSTD, PHOTOMETRIC_RGB, 0, 0);
 
@@ -873,7 +874,7 @@ static void build_seed_corpus(SeedCorpus *c) {
     add_stripped_rgb_seed(c, "packbits_le", "wl", 16, 12, 6, COMPRESSION_PACKBITS, PREDICTOR_NONE, 8, 0, 0, 0);
     add_stripped_rgb_seed(c, "deflate_le", "wl", 16, 12, 6, COMPRESSION_ADOBE_DEFLATE, PREDICTOR_NONE, 8, 0, 0, 0);
     add_stripped_rgb_seed(c, "zstd_le", "wl", 16, 12, 6, COMPRESSION_ZSTD, PREDICTOR_NONE, 8, 0, 0, 0);
-    add_stripped_rgb_seed(c, "lzma_le", "wl", 16, 12, 6, COMPRESSION_LZMA, PREDICTOR_NONE, 8, 0, 0, 0);
+    add_stripped_rgb_seed(c, "lzma_le", "wl", 16, 12, 6, COMPRESSION_LZMA, PREDICTOR_NONE, 8, TIFFTAG_LZMAPRESET, 1, 0);
     add_stripped_rgb_seed(c, "jpeg_rgb", "wl", 16, 16, 16, COMPRESSION_JPEG, PREDICTOR_NONE, 8, TIFFTAG_JPEGQUALITY, 90, 0);
     add_tiled_seed(c, "jpeg_ycbcr_tiled", "wl", 32, 16, 16, 16, COMPRESSION_JPEG, PHOTOMETRIC_YCBCR, TIFFTAG_JPEGQUALITY, 90);
     add_stripped_rgb_seed(c, "webp_lossless", "wl", 16, 16, 16, COMPRESSION_WEBP, PREDICTOR_NONE, 8, TIFFTAG_WEBP_LOSSLESS, 1, 0);
@@ -1120,18 +1121,18 @@ static void mutate_light_valid_ish(uint8_t *buf, size_t *len_io, size_t cap, con
             uint64_t cnt_val = 0;
             if (offs->val_is_inline) {
                 off_val = offs->val_off;
-            } else if (offs->val_off < len) {
+            } else if (offs->val_off <= (uint64_t)len) {
                 size_t elem_sz = (offs->dtype == TIFF_LONG8 || offs->dtype == TIFF_IFD8) ? 8U : 4U;
-                if (offs->val_off + elem_sz <= len) {
+                if (len - (size_t)offs->val_off >= elem_sz) {
                     off_val = (elem_sz == 8U) ? read_u64_e(buf + (size_t)offs->val_off, map->is_be)
                                               : (uint64_t)read_u32_e(buf + (size_t)offs->val_off, map->is_be);
                 }
             }
             if (cnts->val_is_inline) {
                 cnt_val = cnts->val_off;
-            } else if (cnts->val_off < len) {
+            } else if (cnts->val_off <= (uint64_t)len) {
                 size_t elem_sz = (cnts->dtype == TIFF_LONG8 || cnts->dtype == TIFF_IFD8) ? 8U : 4U;
-                if (cnts->val_off + elem_sz <= len) {
+                if (len - (size_t)cnts->val_off >= elem_sz) {
                     cnt_val = (elem_sz == 8U) ? read_u64_e(buf + (size_t)cnts->val_off, map->is_be)
                                               : (uint64_t)read_u32_e(buf + (size_t)cnts->val_off, map->is_be);
                 }
@@ -1234,7 +1235,6 @@ static void mutate_byte_level(uint8_t *buf, size_t *len_io, size_t cap, Rng *r) 
 }
 
 static void mutate_structured(uint8_t *buf, size_t *len_io, size_t cap, const TiffMap *map, Rng *r) {
-    (void)cap;
     size_t len = *len_io;
     if (!map->valid_hdr || len < 8U) {
         mutate_byte_level(buf, len_io, cap, r);
@@ -1306,7 +1306,7 @@ static void mutate_structured(uint8_t *buf, size_t *len_io, size_t cap, const Ti
                 uint64_t bv = bomb_sz[rng_bound(r, 4U)];
                 if (bc->val_is_inline) {
                     write_ifd_val_e(buf + bc->val_pos, bv, map->is_big, map->is_be);
-                } else if (bc->val_off + 4U <= len) {
+                } else if (bc->val_off <= (uint64_t)len && len - (size_t)bc->val_off >= 4U) {
                     write_u32_e(buf + (size_t)bc->val_off, (uint32_t)bv, map->is_be);
                 }
             }
@@ -1327,7 +1327,7 @@ static void mutate_structured(uint8_t *buf, size_t *len_io, size_t cap, const Ti
                     uint16_t v = bps[rng_bound(r, 11U)];
                     if (tl->val_is_inline) {
                         write_u16_e(buf + tl->val_pos, v, map->is_be);
-                    } else if (tl->val_off + 2U <= len) {
+                    } else if (tl->val_off <= (uint64_t)len && len - (size_t)tl->val_off >= 2U) {
                         write_u16_e(buf + (size_t)tl->val_off, v, map->is_be);
                     }
                 } else if (tl->tag == TIFFTAG_SAMPLESPERPIXEL) {
@@ -1411,6 +1411,7 @@ static void mutate_structured(uint8_t *buf, size_t *len_io, size_t cap, const Ti
         } else {
             /* Premature truncation or targeted byte corruption inside IFD */
             mutate_byte_level(buf, &len, cap, r);
+            break;
         }
     }
     *len_io = len;
@@ -1726,8 +1727,9 @@ static void dump_hash_one_buffer(
     mb.len = len;
     mb.cap = len;
 
-    int diag_count = 0;
-    TIFF *tif = open_mem_fuzz_read_with_err("r", &mb, 0, &diag_count);
+    int err_count = 0;
+    int warn_count = 0;
+    TIFF *tif = open_mem_fuzz_read_with_err("r", &mb, 0, &err_count, &warn_count);
     if (!tif) {
         printf("ITER %" PRIu64 " SEED %zu %s ERR open_fail\n", iter, seed_idx, seed_name);
         fflush(stdout);
@@ -1752,11 +1754,10 @@ static void dump_hash_one_buffer(
         return;
     }
 
-    diag_count = 0;
     int ok = TIFFReadRGBAImageOriented(tif, w, h, raster, ORIENTATION_BOTLEFT, 1);
     if (ok == 1) {
         uint64_t hash = fnv1a_raster(raster, (size_t)w * (size_t)h);
-        const char *tag = (diag_count == 0) ? "OK_CLEAN" : "OK_CORRUPT";
+        const char *tag = (err_count > 0) ? "OK_ERR" : ((warn_count > 0) ? "OK_WARN" : "OK_CLEAN");
         printf("ITER %" PRIu64 " SEED %zu %s %s %ux%u %016" PRIx64 "\n", iter, seed_idx, seed_name,
                tag, w, h, hash);
     } else {
@@ -1794,6 +1795,7 @@ int main(int argc, char **argv) {
     uint64_t iters = parse_u64(getenv("FUZZ_ITERS"), FUZZ_DEFAULT_ITERS);
     uint64_t start_iter = 0ULL;
     int dump_hashes = 0;
+    int dump_seeds = 0;
     const char *save_corpus_path = NULL;
     const char *load_corpus_path = NULL;
 
@@ -1812,6 +1814,8 @@ int main(int argc, char **argv) {
             if (i + 1 < argc && argv[i + 1][0] != '-') {
                 iters = parse_u64(argv[++i], iters);
             }
+        } else if (strcmp(argv[i], "--dump-seeds") == 0) {
+            dump_seeds = 1;
         } else if (strcmp(argv[i], "--save-corpus") == 0 && i + 1 < argc) {
             save_corpus_path = argv[++i];
         } else if (strcmp(argv[i], "--load-corpus") == 0 && i + 1 < argc) {
@@ -1834,8 +1838,9 @@ int main(int argc, char **argv) {
         build_seed_corpus(&corpus);
     }
 
-    if (corpus.count == 0U) {
-        fprintf(stderr, "ERROR: Seed corpus is empty!\n");
+    if (corpus.count != FUZZ_EXPECTED_SEEDS) {
+        fprintf(stderr, "ERROR: Expected %u seeds in corpus, got %zu!\n", FUZZ_EXPECTED_SEEDS,
+                corpus.count);
         corpus_free(&corpus);
         return 2;
     }
@@ -1853,22 +1858,29 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    for (uint64_t iter = start_iter; iter < iters; iter++) {
-        size_t seed_idx = 0;
-        size_t len =
-            generate_mutated_input(&corpus, iter, base_seed, work_buf, work_cap, &seed_idx);
-        if (dump_hashes) {
-            dump_hash_one_buffer(work_buf, len, iter, seed_idx, corpus.items[seed_idx].name);
-        } else {
-            exercise_one_buffer(work_buf, len, iter);
+    if (dump_seeds) {
+        for (size_t si = 0; si < corpus.count; si++) {
+            dump_hash_one_buffer(corpus.items[si].data, corpus.items[si].len, (uint64_t)si, si,
+                                 corpus.items[si].name);
         }
-    }
+    } else {
+        for (uint64_t iter = start_iter; iter < iters; iter++) {
+            size_t seed_idx = 0;
+            size_t len =
+                generate_mutated_input(&corpus, iter, base_seed, work_buf, work_cap, &seed_idx);
+            if (dump_hashes) {
+                dump_hash_one_buffer(work_buf, len, iter, seed_idx, corpus.items[seed_idx].name);
+            } else {
+                exercise_one_buffer(work_buf, len, iter);
+            }
+        }
 
-    if (!dump_hashes) {
-        uint64_t completed = (iters > start_iter) ? (iters - start_iter) : (uint64_t)0;
-        printf("PASS: fuzz_capi completed %" PRIu64 " iterations (seed=0x%" PRIx64
-               ", seeds=%zu, start=%" PRIu64 ")\n",
-               completed, base_seed, corpus.count, start_iter);
+        if (!dump_hashes) {
+            uint64_t completed = (iters > start_iter) ? (iters - start_iter) : (uint64_t)0;
+            printf("PASS: fuzz_capi completed %" PRIu64 " iterations (seed=0x%" PRIx64
+                   ", seeds=%zu, start=%" PRIu64 ")\n",
+                   completed, base_seed, corpus.count, start_iter);
+        }
     }
 
     free(work_buf);

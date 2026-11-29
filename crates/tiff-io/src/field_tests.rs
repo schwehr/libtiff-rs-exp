@@ -705,6 +705,36 @@ fn test_registry_find_merge_and_anonymous() {
     assert!(reg.field_with_tag(61235).is_none());
     assert!(reg.field_with_tag(tags::TIFFTAG_IMAGEWIDTH).is_some());
     reg.clear_anonymous_fields();
+
+    // insert_descriptors_vec upgrades an existing anonymous entry when merging a concrete descriptor.
+    let mut upg_reg = FieldRegistry::core_tiff();
+    let anon_pred = upg_reg
+        .register_anonymous(tags::TIFFTAG_PREDICTOR, TiffDataType::Short)
+        .clone();
+    assert!(anon_pred.is_anonymous());
+    let added = upg_reg.merge_descriptors(codec_fields_for_scheme(COMPRESSION_LZW));
+    assert_eq!(added, 0);
+    let upgraded = upg_reg.field_with_tag(tags::TIFFTAG_PREDICTOR).unwrap();
+    assert!(!upgraded.is_anonymous());
+    assert_eq!(upgraded.name(), "Predictor");
+    assert_eq!(upgraded.set_get_type, SetGetFieldType::Uint16);
+
+    // Non-anonymous entries remain intact when merging another non-anonymous descriptor.
+    assert_eq!(
+        upg_reg.merge_descriptors(codec_fields_for_scheme(COMPRESSION_LZW)),
+        0
+    );
+
+    // is_known_disk_codec_tag excludes core tags (< 65536 non-codec) and pseudo-tags (>= 65536).
+    assert!(is_known_disk_codec_tag(tags::TIFFTAG_PREDICTOR));
+    assert!(is_known_disk_codec_tag(tags::TIFFTAG_GROUP3OPTIONS));
+    assert!(is_known_disk_codec_tag(tags::TIFFTAG_GROUP4OPTIONS));
+    assert!(is_known_disk_codec_tag(tags::TIFFTAG_JPEGTABLES));
+    assert!(is_known_disk_codec_tag(tags::TIFFTAG_LERC_PARAMETERS));
+    assert!(!is_known_disk_codec_tag(tags::TIFFTAG_IMAGEWIDTH));
+    assert!(!is_known_disk_codec_tag(tags::TIFFTAG_COMPRESSION));
+    assert!(!is_known_disk_codec_tag(tags::TIFFTAG_JPEGQUALITY));
+    assert!(is_known_codec_or_pseudo_tag(tags::TIFFTAG_JPEGQUALITY));
 }
 
 #[test]

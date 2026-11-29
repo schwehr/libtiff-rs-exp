@@ -1664,7 +1664,7 @@ fn test_stage2_ifd_hardening_and_coalesced_reads() {
 #[test]
 fn test_ifd_remaining_coverage_gaps() {
     use tiff_core::tags::{
-        TIFFTAG_COLORMAP, TIFFTAG_IMAGEDESCRIPTION, TIFFTAG_JPEGTABLES, TIFFTAG_SAMPLEFORMAT,
+        TIFFTAG_COLORMAP, TIFFTAG_IMAGEDESCRIPTION, TIFFTAG_SAMPLEFORMAT,
         TIFFTAG_SAMPLESPERPIXEL, TIFF_VARIABLE,
     };
 
@@ -1717,7 +1717,7 @@ fn test_ifd_remaining_coverage_gaps() {
     let mut large_tags = BTreeMap::new();
     large_tags.insert(TIFFTAG_SAMPLESPERPIXEL as u16, TagValue::Short(vec![1]));
     large_tags.insert(TIFFTAG_SAMPLEFORMAT as u16, TagValue::Short(vec![1]));
-    large_tags.insert(TIFFTAG_JPEGTABLES as u16, TagValue::Undefined(vec![0xab; 70_000]));
+    large_tags.insert(65402_u16, TagValue::Undefined(vec![0xab; 70_000]));
     large_tags.insert(TIFFTAG_STRIPOFFSETS as u16, TagValue::Long(vec![]));
     let lw = write_ifd(&mut large_io, &classic, 8, &large_tags, 0, false, &mut tracker).unwrap();
     let mut parsed_large = read_ifd(
@@ -1731,14 +1731,7 @@ fn test_ifd_remaining_coverage_gaps() {
         &diag,
     )
     .unwrap();
-    assert_eq!(
-        parsed_large
-            .values
-            .get(&(TIFFTAG_JPEGTABLES as u16))
-            .unwrap()
-            .len(),
-        70_000
-    );
+    assert_eq!(parsed_large.values.get(&65402_u16).unwrap().len(), 70_000);
     assert_eq!(parsed_large.cached_strile_offsets.as_deref(), Some(&[][..]));
     parsed_large.release_tracked(&mut tracker);
     assert_eq!(tracker.current_cumulated(), 0);
@@ -1758,7 +1751,7 @@ fn test_ifd_remaining_coverage_gaps() {
         &diag,
     )
     .unwrap();
-    assert!(!p_trunc_l.values.contains_key(&(TIFFTAG_JPEGTABLES as u16)));
+    assert!(!p_trunc_l.values.contains_key(&65402_u16));
     p_trunc_l.release_tracked(&mut tracker);
     assert_eq!(tracker.current_cumulated(), 0);
 
@@ -1818,7 +1811,7 @@ fn test_ifd_remaining_coverage_gaps() {
     iso_buf[off_far as usize..off_far as usize + 8].copy_from_slice(b"far_art\0");
 
     // Put IFD at offset 8 with 5 entries (asc tag order):
-    // 270 ImageDescription, 305 Software, 315 Artist, 347 JPEGTables, 65401 CustomByteArr
+    // 270 ImageDescription, 305 Software, 315 Artist, 65401 CustomByteArr, 65402 CustomUndefArr
     let ifd_pos = 8usize;
     iso_buf[ifd_pos..ifd_pos + 2].copy_from_slice(&5_u16.to_le_bytes());
     let mut push_raw = |idx: usize, tag: u16, dt: u16, cnt: u32, off: u32| {
@@ -1831,8 +1824,8 @@ fn test_ifd_remaining_coverage_gaps() {
     push_raw(0, TIFFTAG_IMAGEDESCRIPTION as u16, 2, 10, off_desc);
     push_raw(1, TIFFTAG_SOFTWARE as u16, 2, 10, off_soft);
     push_raw(2, TIFFTAG_ARTIST as u16, 2, 8, off_far);
-    push_raw(3, TIFFTAG_JPEGTABLES as u16, 7, 8, off_art);
-    push_raw(4, 65401, 1, 8, off_byte);
+    push_raw(3, 65401, 1, 8, off_byte);
+    push_raw(4, 65402, 7, 8, off_art);
 
     let iso_diag = VecDiagnosticHandler::new();
     let mut iso_io = MemoryIo::from_vec(iso_buf, "iso");
@@ -1852,7 +1845,7 @@ fn test_ifd_remaining_coverage_gaps() {
         Some("no_nul_asc")
     );
     assert_eq!(p_iso.values.get(&65401).unwrap().len(), 8);
-    assert_eq!(p_iso.values.get(&(TIFFTAG_JPEGTABLES as u16)).unwrap().len(), 8);
+    assert_eq!(p_iso.values.get(&65402).unwrap().len(), 8);
     let iso_warns = iso_diag.warnings();
     assert!(iso_warns.iter().any(|w| w.fmt.contains("does not end in null byte")));
     assert!(iso_warns.iter().any(|w| w.fmt.contains("contains null byte in value")));
@@ -1862,7 +1855,7 @@ fn test_ifd_remaining_coverage_gaps() {
     // 5. Coalesced > COALESCE_MAX_SPAN (65536) break + coalesced batch AllocationLimitExceeded & decode AllocationLimitExceeded
     let mut span_tags = BTreeMap::new();
     // Two Long arrays placed ~70_000 bytes apart? Better: put one 33_000-byte Undefined and one 33_000-byte Byte (each <= 65536, together > 65536!)
-    span_tags.insert(TIFFTAG_JPEGTABLES as u16, TagValue::Undefined(vec![1; 35_000]));
+    span_tags.insert(65402_u16, TagValue::Undefined(vec![1; 35_000]));
     span_tags.insert(65401_u16, TagValue::Byte(vec![2; 35_000]));
     let mut span_io = MemoryIo::new("span");
     classic.write_to(&mut span_io).unwrap();
@@ -2192,5 +2185,61 @@ fn test_mini_wave_6d1_ascii_short_count_and_classic_long8() {
     let mut bad_s8 = BTreeMap::new();
     bad_s8.insert(65201_u16, TagValue::SLong8(vec![i64::from(i32::MIN) - 1]));
     assert!(write_ifd(&mut mem, &classic, 8, &bad_s8, 0, false, &mut tracker).is_err());
+    assert_eq!(tracker.current_cumulated(), 0);
+
+    // Non-active disk codec tags (Group3Options/Group4Options/Predictor/JPEGTables/LercParameters)
+    // are dropped cleanly under COMPRESSION_NONE without registering anonymous descriptors or emitting warnings.
+    let mut codec_drop_io = MemoryIo::new("codec_drop");
+    classic.write_to(&mut codec_drop_io).unwrap();
+    let drop_tags = BTreeMap::from([
+        (TIFFTAG_COMPRESSION as u16, TagValue::Short(vec![1])),
+        (tiff_core::tags::TIFFTAG_GROUP3OPTIONS as u16, TagValue::Long(vec![1])),
+        (tiff_core::tags::TIFFTAG_GROUP4OPTIONS as u16, TagValue::Long(vec![0])),
+        (tiff_core::tags::TIFFTAG_PREDICTOR as u16, TagValue::Short(vec![2])),
+        (tiff_core::tags::TIFFTAG_JPEGTABLES as u16, TagValue::Undefined(vec![0xff, 0xd8, 0xff, 0xd9])),
+        (tiff_core::tags::TIFFTAG_LERC_PARAMETERS as u16, TagValue::Long(vec![4, 0])),
+    ]);
+    write_ifd(&mut codec_drop_io, &classic, 8, &drop_tags, 0, false, &mut tracker).unwrap();
+    let mut drop_reg = FieldRegistry::core_tiff();
+    let drop_diag = VecDiagnosticHandler::new();
+    let mut drop_parsed = read_ifd(
+        &mut codec_drop_io,
+        &classic,
+        8,
+        &OpenOptions::default(),
+        &OpenMode::parse("r").unwrap(),
+        &mut drop_reg,
+        &mut tracker,
+        &drop_diag,
+    )
+    .unwrap();
+    for dropped in [292_u16, 293, 317, 347, 50674] {
+        assert!(!drop_parsed.values.contains_key(&dropped));
+        assert!(drop_reg.field_with_tag(u32::from(dropped)).is_none());
+    }
+    assert!(drop_diag.warnings().is_empty());
+    drop_parsed.release_tracked(&mut tracker);
+    assert_eq!(tracker.current_cumulated(), 0);
+
+    // Custom EXIF directory retains core-numbered tags (e.g. ImageWidth=256) as anonymous.
+    let mut exif_io = MemoryIo::new("exif_core");
+    classic.write_to(&mut exif_io).unwrap();
+    let exif_tags = BTreeMap::from([(256_u16, TagValue::Long(vec![8]))]);
+    write_ifd(&mut exif_io, &classic, 8, &exif_tags, 0, false, &mut tracker).unwrap();
+    let mut exif_reg = FieldRegistry::exif();
+    let mut exif_parsed = read_ifd(
+        &mut exif_io,
+        &classic,
+        8,
+        &OpenOptions::default(),
+        &OpenMode::parse("r").unwrap(),
+        &mut exif_reg,
+        &mut tracker,
+        &VecDiagnosticHandler::new(),
+    )
+    .unwrap();
+    assert_eq!(exif_parsed.values.get(&256), Some(&TagValue::Long(vec![8])));
+    assert!(exif_reg.field_with_tag(256).is_some_and(|d| d.is_anonymous));
+    exif_parsed.release_tracked(&mut tracker);
     assert_eq!(tracker.current_cumulated(), 0);
 }

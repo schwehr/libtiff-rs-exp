@@ -245,4 +245,18 @@ fn test_tag_and_enum_constants_sample() {
 
     assert_eq!(GPSTAG_VERSIONID, 0);
     assert_eq!(GPSTAG_GPSHPOSITIONINGERROR, 31);
+
+    assert_eq!(max_color_channels(PHOTOMETRIC_MINISWHITE), 1);
+    assert_eq!(max_color_channels(PHOTOMETRIC_MINISBLACK), 1);
+    assert_eq!(max_color_channels(PHOTOMETRIC_PALETTE), 1);
+    assert_eq!(max_color_channels(PHOTOMETRIC_RGB), 3);
+    assert_eq!(max_color_channels(PHOTOMETRIC_YCBCR), 3);
+    assert_eq!(max_color_channels(PHOTOMETRIC_CIELAB), 3);
+    assert_eq!(max_color_channels(PHOTOMETRIC_ICCLAB), 3);
+    assert_eq!(max_color_channels(PHOTOMETRIC_ITULAB), 3);
+    assert_eq!(max_color_channels(PHOTOMETRIC_LOGLUV), 3);
+    assert_eq!(max_color_channels(PHOTOMETRIC_SEPARATED), 4);
+    assert_eq!(max_color_channels(PHOTOMETRIC_MASK), 4);
+    assert_eq!(max_color_channels(PHOTOMETRIC_LOGL), 0);
+    assert_eq!(max_color_channels(9999), 0);
 }

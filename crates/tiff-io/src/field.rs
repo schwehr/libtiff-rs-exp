@@ -721,7 +721,11 @@ impl FieldRegistry {
         }
         let fields = Arc::make_mut(&mut self.fields);
         if fields.is_empty() {
-            descriptors.sort_by_key(|d| d.tag);
+            descriptors.sort_by(|a, b| {
+                a.tag
+                    .cmp(&b.tag)
+                    .then_with(|| a.is_anonymous.cmp(&b.is_anonymous))
+            });
             descriptors.dedup_by_key(|d| d.tag);
             let added = descriptors.len();
             *fields = descriptors;
@@ -731,6 +735,9 @@ impl FieldRegistry {
         for desc in descriptors {
             let idx = fields.partition_point(|f| f.tag < desc.tag);
             if idx < fields.len() && fields[idx].tag == desc.tag {
+                if fields[idx].is_anonymous && !desc.is_anonymous {
+                    fields[idx] = desc;
+                }
                 continue;
             }
             fields.insert(idx, desc);
@@ -1399,6 +1406,12 @@ pub fn is_known_core_tag(tag: u32) -> bool {
 /// (`CODEC_AND_PSEUDO_SPECS`).
 pub fn is_known_codec_or_pseudo_tag(tag: u32) -> bool {
     CODEC_AND_PSEUDO_SPECS.iter().any(|spec| spec.tag == tag)
+}
+
+/// Returns `true` when `tag` is an on-disk (`< 65536`) compression codec tag in
+/// `CODEC_AND_PSEUDO_SPECS`.
+pub fn is_known_disk_codec_tag(tag: u32) -> bool {
+    tag < 65_536 && is_known_codec_or_pseudo_tag(tag)
 }
 
 /// Returns the 153 built-in LibTIFF 4.7.2 `tiffFields` descriptors.

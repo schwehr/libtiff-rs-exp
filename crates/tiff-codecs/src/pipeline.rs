@@ -79,6 +79,17 @@ struct CodecCaps {
     supports_direct_raw_io: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecodePlan {
+    Direct(usize),
+    ScratchFull(usize),
+}
+
+enum DecodeSource<'a> {
+    Strile,
+    UserBuffer(&'a mut [u8]),
+}
+
 #[derive(Debug)]
 struct ScanlineBuffer {
     strip: u32,
@@ -541,12 +552,19 @@ impl TiffPipeline {
     }
 
     /// Flushes all buffered pixel data, `post_encode()` hooks, dirty directory metadata, and backing
-    /// I/O (`TIFFFlush`).
-    pub fn flush(&mut self) -> TiffResult<()> {
+    /// I/O (`TIFFFlush`), returning `Ok(true)` if the backing stream is writable and was flushed or
+    /// `Ok(false)` on a read-only handle.
+    pub fn flush_with_status(&mut self) -> TiffResult<bool> {
         self.flush_data()?;
-        let res = self.doc.flush();
+        let res = self.doc.flush_with_status();
         self.release_scratch_buffers();
         res
+    }
+
+    /// Flushes all buffered pixel data, `post_encode()` hooks, dirty directory metadata, and backing
+    /// I/O (`TIFFFlush`).
+    pub fn flush(&mut self) -> TiffResult<()> {
+        self.flush_with_status().map(|_| ())
     }
 
     /// Returns user-space scanline byte size accounting for codec formats (`PixarLog` / `SGILog`).
@@ -670,18 +688,14 @@ impl TiffPipeline {
     ) -> TiffResult<usize> {
         let (rows, sample) = Self::strip_rows_and_sample(geom, strip);
         let (snap, layout, caps) = self.prepare_chunk_io(geom, geom.width, rows, false, false)?;
-        let target_len =
-            Self::resolve_decode_target_len(&snap, &layout, caps, "Strip decode", out.len())?;
-        let chunk = ChunkInfo::from_snapshot(
-            u64::from(strip),
-            &snap,
-            geom.width,
-            rows,
-            layout.row_bytes,
-            target_len,
-            0,
-        );
-        self.read_encoded_chunk(strip, sample, &snap, &chunk, caps, out)
+        self.decode_chunk_with_partial_fallback(
+            (strip, sample),
+            (geom.width, rows),
+            (&snap, &layout, caps),
+            "Strip decode",
+            DecodeSource::Strile,
+            out,
+        )
     }
 
     /// Encodes `data` (applying byte-swapping, `Predictor`, codec compression, and `FillOrder`),
@@ -709,24 +723,20 @@ impl TiffPipeline {
         )
     }
 
-    /// Reads and decodes `tile` into `out`, clamping smaller caller buffers when supported by the
-    /// codec, and returning decoded bytes written.
+    /// Reads and decodes `tile` into `out`, clamping smaller caller buffers (via codec partial
+    /// decode or tracked scratch fallback) and returning decoded bytes written.
     pub fn read_encoded_tile(&mut self, tile: u32, out: &mut [u8]) -> TiffResult<usize> {
         let (geom, _) = self.prepare_strile_io(true, tile, false)?;
         let (tw, rows, sample) = Self::tile_chunk_params(&geom, tile)?;
         let (snap, layout, caps) = self.prepare_chunk_io(&geom, tw, rows, true, false)?;
-        let target_len =
-            Self::resolve_decode_target_len(&snap, &layout, caps, "Tile decode", out.len())?;
-        let chunk = ChunkInfo::from_snapshot(
-            u64::from(tile),
-            &snap,
-            tw,
-            rows,
-            layout.row_bytes,
-            target_len,
-            0,
-        );
-        self.read_encoded_chunk(tile, sample, &snap, &chunk, caps, out)
+        self.decode_chunk_with_partial_fallback(
+            (tile, sample),
+            (tw, rows),
+            (&snap, &layout, caps),
+            "Tile decode",
+            DecodeSource::Strile,
+            out,
+        )
     }
 
     /// Decodes caller-supplied raw compressed bytes in `inbuf` for `strile` into `outbuf`
@@ -753,35 +763,14 @@ impl TiffPipeline {
             let (snap, layout, caps) =
                 self.prepare_chunk_io(&geom, chunk_width, rows, is_tiled, false)?;
             let label = if is_tiled { "Tile decode" } else { "Strip decode" };
-            let target_len =
-                Self::resolve_decode_target_len(&snap, &layout, caps, label, outbuf.len())?;
-            self.guard.check_output(inbuf.len(), target_len as u64)?;
-            let chunk = ChunkInfo::from_snapshot(
-                u64::from(strile),
-                &snap,
-                chunk_width,
-                rows,
-                layout.row_bytes,
-                target_len,
-                0,
-            );
-            let reverse_fill = !caps.handles_fill_order && snap.fill_order == FILLORDER_LSB2MSB;
-            if reverse_fill {
-                reverse_bits(inbuf);
-            }
-            let decode_res = self.decode_compressed_slice(
-                strile,
-                sample,
-                &snap,
-                &chunk,
-                caps,
-                inbuf,
+            self.decode_chunk_with_partial_fallback(
+                (strile, sample),
+                (chunk_width, rows),
+                (&snap, &layout, caps),
+                label,
+                DecodeSource::UserBuffer(inbuf),
                 outbuf,
-            );
-            if reverse_fill {
-                reverse_bits(inbuf);
-            }
-            decode_res
+            )
         })();
         if res.is_err() {
             outbuf.fill(0);
@@ -1154,41 +1143,173 @@ impl TiffPipeline {
         Ok((snap, layout, caps))
     }
 
-    fn resolve_decode_target_len(
+    fn resolve_decode_plan(
+        &self,
         snap: &CodecDirSnapshot,
         layout: &UserChunkLayout,
         caps: CodecCaps,
         label: &str,
         out_len: usize,
-    ) -> TiffResult<usize> {
+    ) -> TiffResult<DecodePlan> {
         let expected = layout.expected_decoded_bytes;
+        if expected > 0 && out_len == 0 {
+            return Err(Self::decode_too_small_err(
+                snap.compression,
+                label,
+                0,
+                expected,
+            ));
+        }
         if out_len >= expected {
-            return Ok(expected);
+            return Ok(DecodePlan::Direct(expected));
         }
-        if caps.supports_partial_decode && out_len > 0 {
-            let row_bytes = checked_usize_from_u64(layout.row_bytes, PIPELINE_MODULE)?;
-            #[allow(clippy::manual_is_multiple_of)]
-            let predictor_unaligned = caps.applies_generic_predictor
-                && snap.predictor != PREDICTOR_NONE
-                && row_bytes > 0
-                && out_len % row_bytes != 0;
-            return if predictor_unaligned {
-                Err(Self::decode_too_small_err(
-                    snap.compression,
-                    label,
-                    out_len,
-                    expected,
-                ))
-            } else {
-                Ok(out_len)
-            };
+        let row_bytes = checked_usize_from_u64(layout.row_bytes, PIPELINE_MODULE)?;
+        #[allow(clippy::manual_is_multiple_of)]
+        let predictor_unaligned = caps.applies_generic_predictor
+            && snap.predictor != PREDICTOR_NONE
+            && row_bytes > 0
+            && out_len % row_bytes != 0;
+        #[allow(clippy::manual_is_multiple_of)]
+        let swab_unaligned = self.doc.is_byte_swapped()
+            && !caps.native_endian_user_buf
+            && matches!(snap.bits_per_sample, 16 | 24 | 32 | 64 | 128)
+            && out_len % usize::from(snap.bits_per_sample / 8) != 0;
+        if caps.supports_partial_decode && !predictor_unaligned && !swab_unaligned {
+            Ok(DecodePlan::Direct(out_len))
+        } else {
+            Ok(DecodePlan::ScratchFull(expected))
         }
-        Err(Self::decode_too_small_err(
-            snap.compression,
-            label,
-            out_len,
-            expected,
-        ))
+    }
+
+    fn decode_user_buffer_slice(
+        &mut self,
+        target: (u32, u16),
+        snap: &CodecDirSnapshot,
+        chunk: &ChunkInfo,
+        caps: CodecCaps,
+        inbuf: &mut [u8],
+        out: &mut [u8],
+    ) -> TiffResult<usize> {
+        let (strile, sample) = target;
+        let reverse_fill = !caps.handles_fill_order && snap.fill_order == FILLORDER_LSB2MSB;
+        if reverse_fill {
+            reverse_bits(inbuf);
+        }
+        let decode_res =
+            self.decode_compressed_slice(strile, sample, snap, chunk, caps, inbuf, out);
+        if reverse_fill {
+            reverse_bits(inbuf);
+        }
+        decode_res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_decode_target(
+        &mut self,
+        target: (u32, u16),
+        dims: (u32, u32),
+        snap: &CodecDirSnapshot,
+        row_bytes: u64,
+        target_len: usize,
+        caps: CodecCaps,
+        raw_loc: Option<(u64, usize)>,
+        source: DecodeSource<'_>,
+        dst: &mut [u8],
+    ) -> TiffResult<usize> {
+        let (strile, sample) = target;
+        let (chunk_width, rows) = dims;
+        let chunk = ChunkInfo::from_snapshot(
+            u64::from(strile),
+            snap,
+            chunk_width,
+            rows,
+            row_bytes,
+            target_len,
+            0,
+        );
+        match source {
+            DecodeSource::Strile => self.read_encoded_chunk_validated(
+                strile,
+                sample,
+                snap,
+                &chunk,
+                caps,
+                raw_loc.expect("validated strile location"),
+                dst,
+            ),
+            DecodeSource::UserBuffer(inbuf) => {
+                self.decode_user_buffer_slice(target, snap, &chunk, caps, inbuf, dst)
+            }
+        }
+    }
+
+    fn decode_chunk_with_partial_fallback(
+        &mut self,
+        target: (u32, u16),
+        dims: (u32, u32),
+        ctx: (&CodecDirSnapshot, &UserChunkLayout, CodecCaps),
+        label: &str,
+        source: DecodeSource<'_>,
+        out: &mut [u8],
+    ) -> TiffResult<usize> {
+        let (strile, _) = target;
+        let (snap, layout, caps) = ctx;
+        let expected = layout.expected_decoded_bytes;
+        let plan = self.resolve_decode_plan(snap, layout, caps, label, out.len())?;
+
+        // Check bomb guard and strile bounds against the full `expected` chunk size before
+        // decoding or allocating scratch so compression bombs cannot bypass via small `out`.
+        let raw_loc = match &source {
+            DecodeSource::Strile => Some(self.validate_read_strile(strile, snap.is_tiled, expected)?),
+            DecodeSource::UserBuffer(inbuf) => {
+                self.guard.check_output(inbuf.len(), expected as u64)?;
+                None
+            }
+        };
+
+        match plan {
+            DecodePlan::Direct(target_len) => self.execute_decode_target(
+                target,
+                dims,
+                snap,
+                layout.row_bytes,
+                target_len,
+                caps,
+                raw_loc,
+                source,
+                out,
+            ),
+            DecodePlan::ScratchFull(full_len) => {
+                let mut full = self
+                    .doc
+                    .tracker_mut()
+                    .alloc_bytes(full_len as isize, PIPELINE_MODULE)?;
+                let res = self.execute_decode_target(
+                    target,
+                    dims,
+                    snap,
+                    layout.row_bytes,
+                    full_len,
+                    caps,
+                    raw_loc,
+                    source,
+                    &mut full[..full_len],
+                );
+                match res {
+                    Ok(decoded) => {
+                        let copy_len = out.len().min(decoded);
+                        out[..copy_len].copy_from_slice(&full[..copy_len]);
+                        self.doc.tracker_mut().free_vec_bytes(full);
+                        Ok(copy_len)
+                    }
+                    Err(err) => {
+                        self.doc.tracker_mut().free_vec_bytes(full);
+                        out.fill(0);
+                        Err(err)
+                    }
+                }
+            }
+        }
     }
 
     fn decode_too_small_err(scheme: u16, label: &str, got: usize, need: usize) -> TiffError {
@@ -1786,18 +1907,19 @@ impl TiffPipeline {
         decode_res
     }
 
-    fn read_encoded_chunk(
+    #[allow(clippy::too_many_arguments)]
+    fn read_encoded_chunk_validated(
         &mut self,
         strile: u32,
         sample: u16,
         snap: &CodecDirSnapshot,
         chunk: &ChunkInfo,
         caps: CodecCaps,
+        raw_loc: (u64, usize),
         out: &mut [u8],
     ) -> TiffResult<usize> {
         let target_len = chunk.expected_decoded_bytes;
-        let (offset, compressed_len) =
-            self.validate_read_strile(strile, chunk.is_tiled, target_len)?;
+        let (offset, compressed_len) = raw_loc;
 
         if self.is_direct_fast(caps, snap, chunk) {
             self.with_adapter_mut(snap.compression, &mut |adapter, _io_ctx| {

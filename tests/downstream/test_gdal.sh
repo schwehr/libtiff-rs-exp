@@ -66,7 +66,8 @@ echo "=== [GDAL] CLI checks (gdal_translate, gdalinfo -checksum, gdalwarp, -of C
 run_cli_ours_checked() {
     local desc="$1"
     shift
-    local err_log="$WORK/cli_err_${RANDOM}.log"
+    local err_log
+    err_log="$(mktemp "$WORK/cli_err.XXXXXX")"
     if ! run_ours "$@" >"$WORK/cli_out.log" 2>"$err_log"; then
         echo "ERROR: [$desc] exited non-zero:" >&2
         cat "$err_log" >&2
@@ -101,15 +102,46 @@ if run_cli_ours_checked "gdal_translate -of COG DEFLATE" \
     echo "PASS: [GDAL/CLI] gdal_translate -of COG clean"
 fi
 
-# Compare gdalinfo -checksum outputs on readable files (sys-written + ours-written if present)
-SYS_INFO="$WORK/sys_info_src.txt"
-OURS_INFO="$WORK/ours_info_src.txt"
-run_sys /usr/bin/gdalinfo -checksum "$WORK/sys_cli_lzw.tif" >"$SYS_INFO"
-if run_cli_ours_checked "gdalinfo -checksum (read sys)" /usr/bin/gdalinfo -checksum "$WORK/sys_cli_lzw.tif"; then
-    cp "$WORK/cli_out.log" "$OURS_INFO"
-    diff -u <(grep 'Checksum=' "$SYS_INFO") <(grep 'Checksum=' "$OURS_INFO") || record_fail "gdalinfo -checksum mismatch"
-    echo "PASS: [GDAL/CLI] gdalinfo -checksum matches system identically"
-fi
+# Compare gdalinfo -checksum outputs across ALL 3 CLI outputs (lzw, warp, cog) and cross-read both ways
+for cli_tag in lzw warp cog; do
+    sys_tif="$WORK/sys_cli_${cli_tag}.tif"
+    ours_tif="$WORK/ours_cli_${cli_tag}.tif"
+    sys_info="$WORK/sys_info_${cli_tag}.txt"
+    ours_info="$WORK/ours_info_${cli_tag}.txt"
+    sys_read_ours="$WORK/sys_read_ours_info_${cli_tag}.txt"
+    ours_read_sys="$WORK/ours_read_sys_info_${cli_tag}.txt"
+
+    run_sys /usr/bin/gdalinfo -checksum "$sys_tif" >"$sys_info"
+    if [ ! -f "$ours_tif" ]; then
+        record_fail "missing $ours_tif"
+        continue
+    fi
+    if ! run_cli_ours_checked "gdalinfo -checksum (ours ${cli_tag})" /usr/bin/gdalinfo -checksum "$ours_tif"; then
+        continue
+    fi
+    cp "$WORK/cli_out.log" "$ours_info"
+
+    run_sys /usr/bin/gdalinfo -checksum "$ours_tif" >"$sys_read_ours"
+    if ! run_cli_ours_checked "gdalinfo -checksum (read sys ${cli_tag})" /usr/bin/gdalinfo -checksum "$sys_tif"; then
+        continue
+    fi
+    cp "$WORK/cli_out.log" "$ours_read_sys"
+
+    grep 'Checksum=' "$sys_info" >"$WORK/cs_sys_${cli_tag}.txt" || true
+    grep 'Checksum=' "$ours_info" >"$WORK/cs_ours_${cli_tag}.txt" || true
+    grep 'Checksum=' "$sys_read_ours" >"$WORK/cs_sro_${cli_tag}.txt" || true
+    grep 'Checksum=' "$ours_read_sys" >"$WORK/cs_ors_${cli_tag}.txt" || true
+
+    if [ ! -s "$WORK/cs_sys_${cli_tag}.txt" ] || [ ! -s "$WORK/cs_ours_${cli_tag}.txt" ]; then
+        record_fail "gdalinfo -checksum produced no Checksum= lines for ${cli_tag}"
+    elif diff -u "$WORK/cs_sys_${cli_tag}.txt" "$WORK/cs_ours_${cli_tag}.txt" \
+        && diff -u "$WORK/cs_sys_${cli_tag}.txt" "$WORK/cs_sro_${cli_tag}.txt" \
+        && diff -u "$WORK/cs_sys_${cli_tag}.txt" "$WORK/cs_ors_${cli_tag}.txt"; then
+        echo "PASS: [GDAL/CLI] gdalinfo -checksum (${cli_tag}) matches system identically (self + cross-read)"
+    else
+        record_fail "gdalinfo -checksum mismatch on ${cli_tag}"
+    fi
+done
 
 echo "=== [GDAL] Python osgeo.gdal matrix (codecs, dtypes, GA_Update, overviews, COG, FlushCache) ==="
 run_gdal_py_suite() {
@@ -153,6 +185,19 @@ u32 = (xx * 100000 + yy * 123).astype(np.uint32)[None, :, :]
 flt = (xx * 0.25 + yy * 0.125).astype(np.float32)[None, :, :]
 f64 = (xx * 0.25 + yy * 0.125).astype(np.float64)[None, :, :]
 bit1 = ((xx // 4 + yy // 4) % 2).astype(np.uint8)[None, :, :]
+
+yy_nm, xx_nm = np.indices((203, 300))
+rgb_nm = np.stack([
+    ((xx_nm * 2 + yy_nm) % 256).astype(np.uint8),
+    ((xx_nm + yy_nm * 3) % 256).astype(np.uint8),
+    ((xx_nm * 5 + yy_nm * 7) % 256).astype(np.uint8),
+])
+rgb_smooth_nm = np.stack([
+    np.clip((xx_nm * 255) // 299, 0, 255).astype(np.uint8),
+    np.clip((yy_nm * 255) // 202, 0, 255).astype(np.uint8),
+    np.clip(((xx_nm + yy_nm) * 255) // 501, 0, 255).astype(np.uint8),
+])
+flt_nm = (xx_nm * 0.25 + yy_nm * 0.125).astype(np.float32)[None, :, :]
 
 results = {"cases": {}, "errors": []}
 
@@ -207,6 +252,12 @@ matrix_cases = [
     ("JPEG_YCBCR", gdal.GDT_Byte, rgb_smooth, ["COMPRESS=JPEG", "PHOTOMETRIC=YCBCR", "TILED=YES", "BLOCKXSIZE=64", "BLOCKYSIZE=64"]),
     ("PACKBITS", gdal.GDT_Byte, rgb, ["COMPRESS=PACKBITS"]),
     ("CCITTFAX4_NBITS1", gdal.GDT_Byte, bit1, ["COMPRESS=CCITTFAX4", "NBITS=1"]),
+    ("TILED_300x203_DEFLATE", gdal.GDT_Byte, rgb_nm, ["TILED=YES", "BLOCKXSIZE=256", "BLOCKYSIZE=256", "COMPRESS=DEFLATE"]),
+    ("TILED_300x203_ZSTD", gdal.GDT_Byte, rgb_nm, ["TILED=YES", "BLOCKXSIZE=256", "BLOCKYSIZE=256", "COMPRESS=ZSTD"]),
+    ("TILED_300x203_LZMA", gdal.GDT_Byte, rgb_nm, ["TILED=YES", "BLOCKXSIZE=256", "BLOCKYSIZE=256", "COMPRESS=LZMA"]),
+    ("TILED_300x203_JPEG", gdal.GDT_Byte, rgb_smooth_nm, ["TILED=YES", "BLOCKXSIZE=256", "BLOCKYSIZE=256", "COMPRESS=JPEG", "PHOTOMETRIC=YCBCR"]),
+    ("TILED_300x203_LERC", gdal.GDT_Float32, flt_nm, ["TILED=YES", "BLOCKXSIZE=256", "BLOCKYSIZE=256", "COMPRESS=LERC"]),
+    ("TILED_300x203_LZW", gdal.GDT_Byte, rgb_nm, ["TILED=YES", "BLOCKXSIZE=256", "BLOCKYSIZE=256", "COMPRESS=LZW"]),
 ]
 
 rpc_md = {
@@ -221,7 +272,7 @@ rpc_md = {
 for name, dt, arr, opts in matrix_cases:
     def do_matrix(n=name, d=dt, a=arr, o=opts):
         p = f"{w}/{side}_{n}.tif"
-        ds = drv.Create(p, 128, 128, a.shape[0], d, options=o)
+        ds = drv.Create(p, int(a.shape[2]), int(a.shape[1]), int(a.shape[0]), d, options=o)
         ds.SetGeoTransform((500000.0, 10.0, 0.0, 4200000.0, 0.0, -10.0))
         ds.SetProjection(srs_utm.ExportToWkt())
         ds.SetMetadataItem("GDAL_TEST_TAG", f"val_{n}")
@@ -306,11 +357,69 @@ for comp in ["NONE", "LZW", "DEFLATE", "ZSTD", "WEBP", "JPEG"]:
         rds = gdal.Open(cp)
         cs = [rds.GetRasterBand(b + 1).Checksum() for b in range(3)]
         ovr = rds.GetRasterBand(1).GetOverviewCount()
+        assert ovr >= 1, f"Expected >= 1 overview for COG_{c}, got {ovr}"
+        ovr_cs = [
+            rds.GetRasterBand(b + 1).GetOverview(i).Checksum()
+            for i in range(ovr)
+            for b in range(3)
+        ]
+        out_arr = np.stack([rds.GetRasterBand(b + 1).ReadAsArray() for b in range(3)])
         rds = None
-        return {"path": cp, "checksums": cs, "overviews": ovr}
+        if c in ("WEBP", "JPEG"):
+            rmse = float(np.sqrt(np.mean((out_arr.astype(np.float64) - rgb256.astype(np.float64)) ** 2)))
+            assert rmse < 25.0, f"COG_{c} pixel RMSE too high ({rmse})"
+        else:
+            assert np.array_equal(out_arr, rgb256), f"COG_{c} lossless pixel mismatch"
+        return {"path": cp, "checksums": cs, "overviews": ovr, "ovr_checksums": ovr_cs}
     run_case(f"COG_{comp}", do_cog)
 
 cog_src = None
+
+# Default BLOCKSIZE=512 non-multiple COG checks (600x530 with ovr >= 1, and 300x203 single partial 512 tile)
+yy_big, xx_big = np.indices((530, 600))
+rgb_600x530 = np.stack([
+    ((xx_big * 2 + yy_big) % 256).astype(np.uint8),
+    ((xx_big + yy_big * 3) % 256).astype(np.uint8),
+    ((xx_big * 5 + yy_big * 7) % 256).astype(np.uint8),
+])
+for label, src_arr, comp, min_ovr in [
+    ("COG_600x530_DEFLATE_DEFAULT512", rgb_600x530, "DEFLATE", 1),
+    ("COG_600x530_JPEG_DEFAULT512", rgb_600x530, "JPEG", 1),
+    ("COG_300x203_DEFLATE_DEFAULT512", rgb_nm, "DEFLATE", 0),
+]:
+    def do_cog_default512(lbl=label, arr=src_arr, c=comp, mo=min_ovr):
+        sp = f"{w}/{side}_{lbl}_src.tif"
+        cp = f"{w}/{side}_{lbl}.tif"
+        sds = drv.Create(sp, int(arr.shape[2]), int(arr.shape[1]), 3, gdal.GDT_Byte)
+        sds.SetGeoTransform((500000.0, 10.0, 0.0, 4200000.0, 0.0, -10.0))
+        sds.SetProjection(srs_utm.ExportToWkt())
+        for b in range(3):
+            sds.GetRasterBand(b + 1).WriteArray(arr[b])
+        cds = cog_drv.CreateCopy(cp, sds, options=[f"COMPRESS={c}"])
+        cds.Close()
+        sds = None
+        errs, warns, _ = vcog.validate(cp, full_check=True)
+        assert not errs, f"{lbl} validation errors: {errs}"
+        rds = gdal.Open(cp)
+        blk = rds.GetRasterBand(1).GetBlockSize()
+        assert blk == [512, 512], f"Expected default [512, 512] blocksize for {lbl}, got {blk}"
+        cs = [rds.GetRasterBand(b + 1).Checksum() for b in range(3)]
+        ovr = rds.GetRasterBand(1).GetOverviewCount()
+        assert ovr >= mo, f"Expected >= {mo} overviews for {lbl}, got {ovr}"
+        ovr_cs = [
+            rds.GetRasterBand(b + 1).GetOverview(i).Checksum()
+            for i in range(ovr)
+            for b in range(3)
+        ]
+        out_arr = np.stack([rds.GetRasterBand(b + 1).ReadAsArray() for b in range(3)])
+        rds = None
+        if c == "JPEG":
+            rmse = float(np.sqrt(np.mean((out_arr.astype(np.float64) - arr.astype(np.float64)) ** 2)))
+            assert rmse < 25.0, f"{lbl} pixel RMSE too high ({rmse})"
+        else:
+            assert np.array_equal(out_arr, arr), f"{lbl} lossless pixel mismatch"
+        return {"path": cp, "checksums": cs, "overviews": ovr, "ovr_checksums": ovr_cs}
+    run_case(label, do_cog_default512)
 
 # 5) Unknown-tag warning suppression via CPLPushErrorHandler
 def test_unknown_tag_suppression():
@@ -326,7 +435,7 @@ def test_unknown_tag_suppression():
     finally:
         gdal.PopErrorHandler()
     assert captured == [], f"Unexpected warning/error on unknown tag 65001: {captured}"
-    return {"checksum": cs}
+    return {"checksums": [cs]}
 
 run_case("CPLPushErrorHandler_UnknownTagSuppression", test_unknown_tag_suppression)
 
@@ -360,7 +469,11 @@ for name, sys_data in sys_res["cases"].items():
         mismatch = True
         continue
     our_data = ours_res["cases"][name]
-    if "LOSSY" not in name and "JPEG" not in name and "WEBP_LOSSY" not in name:
+    if sys_data.get("overviews") != our_data.get("overviews"):
+        print(f"OVERVIEW COUNT MISMATCH on {name}: sys={sys_data.get('overviews')} ours={our_data.get('overviews')}", file=sys.stderr)
+        mismatch = True
+    is_lossy = ("LOSSY" in name or "JPEG" in name or name == "COG_WEBP")
+    if not is_lossy:
         if sys_data.get("checksums") != our_data.get("checksums"):
             print(f"CHECKSUM MISMATCH on {name}: sys={sys_data.get('checksums')} ours={our_data.get('checksums')}", file=sys.stderr)
             mismatch = True

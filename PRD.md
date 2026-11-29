@@ -62,14 +62,14 @@
    - **GDAL Format-String Compatibility**: Rust errors/warnings emit structured `(module, upstream_fmt_template, args)` through `c_shim/variadic_shim.c` so C handlers receive upstream-compatible `fmt` strings (e.g. `"Unknown field..."`, `"Maximum TIFF file size exceeded"`) rather than `fmt = "%s"`.
    - **Allocator Contract**: `_TIFFmalloc`, `_TIFFcalloc`, `_TIFFrealloc`, `_TIFFfree` delegate to `libc` `malloc`/`calloc`/`realloc`/`free` (`_TIFFmalloc(0)` returns `NULL`); library buffers handed to callers (`TIFFGetConfiguredCODECs`) are `libc`-allocated.
 3. **Version Identification**:
-   - `TIFFGetVersion()` keeps line 1 identical to `TIFFLIB_VERSION_STR` (`"LIBTIFF, Version 4.7.2\nCopyright (c) 1988-1996 Sam Leffler\nCopyright (c) 1991-1996 Silicon Graphics, Inc.\nImplementation: libtiff-rs"`) so strict version parsers (including Pillow's `version.split("\n")[0]`) see `"4.7.2"` while identifying `libtiff-rs`.
+   - `TIFFGetVersion()` matches upstream `TIFFLIB_VERSION_STR` (`"LIBTIFF, Version 4.7.2\nCopyright (c) 1988-1996 Sam Leffler\nCopyright (c) 1991-1996 Silicon Graphics, Inc."`) with exact 3-line parity so strict version parsers (including Pillow's `version.split("\n")[0]`) see `"4.7.2"` while drop-in replacement is verified directly via `LD_DEBUG=libs,bindings`.
 
 ## 6. Downstream Consumer Compatibility Requirements
 Must work cleanly as a drop-in replacement for all 7 target consumers:
 1. **ImageMagick 7.1.2** (`magick`/`convert`/`identify`/`compare`, `coders/tiff.so`, 45 versioned imports): Verified directly via `LD_LIBRARY_PATH` / `LD_PRELOAD` and `LD_DEBUG=libs`.
 2. **libgeotiff 1.7.4** (`libgeotiff.so.5`, 16 versioned imports): Verified by compiling & running a C suite linked against `-lgeotiff` and our `libtiff.so.6`.
 3. **GDAL 3.13.2** (`gdalinfo`, `gdal_translate`, `python3 -m osgeo.gdal`, `libgdal.so.39`, 65 versioned imports): Verified directly via `LD_LIBRARY_PATH` / `LD_PRELOAD` (including GTiff, BigTIFF, COG, GeoKeys, `GDAL_METADATA`, `GDAL_NODATA`, warning suppression, and all codecs/predictors).
-4. **Pillow 13.0.0** (`PIL._imaging`, 34 versioned imports): Verified directly via Python 3 with `LD_PRELOAD`, asserting `Image.core.libtiff_version == "4.7.2"` and `TIFFGetVersion()` identifies `libtiff-rs`.
+4. **Pillow 13.0.0** (`PIL._imaging`, 34 versioned imports): Verified directly via Python 3 with `LD_PRELOAD` and `LD_DEBUG=libs,bindings`, asserting `PIL.features.version("libtiff") == "4.7.2"` and exact 3-line `TIFFLIB_VERSION_STR` (`Image.core.libtiff_version`) parity.
 5. **OpenCV (`grfmt_tiff.cpp`)**: Verified via a faithful C++ consumer harness exercising `TiffDecoder`/`TiffEncoder` symbols and workflows against our `libtiff.so.6`.
 6. **VisionWorkbench (`DiskImageResourceTIFF.cc`)**: Verified via a faithful C++ consumer harness exercising tile/strip block random-access I/O, chunky/separate, predictors 1–3, float32/64, BigTIFF, and scoped error handlers.
 7. **Leptonica (`src/tiffio.c`)**: Verified via a faithful C consumer harness exercising `FILE*` and memory-stream `TIFFClientOpen`, CCITT G3/G4/RLE, 1/2/4/8/24/32 bpp, multi-page append, `TIFFReadRGBAImageOriented`, and resolution tags.

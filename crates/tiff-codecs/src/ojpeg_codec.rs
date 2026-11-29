@@ -516,10 +516,11 @@ impl OjpegCodec {
 
         if let Some(if_off) = self.if_offset {
             if if_off > 0 {
-                let has_strile0 = matches!(
-                    (io.strile_offset(0), io.strile_byte_count(0)),
-                    (Ok(off), Ok(cnt)) if off > 0 && cnt > 0
-                );
+                let has_strile0 = io.strile_count() > 0
+                    && matches!(
+                        (io.strile_offset(0), io.strile_byte_count(0)),
+                        (Ok(off), Ok(cnt)) if off > 0 && cnt > 0
+                    );
                 let need_preamble = self.interchange_preamble.is_none();
                 let need_stream = !has_strile0 && self.interchange_stream.is_none();
                 if need_preamble || need_stream {
@@ -930,27 +931,29 @@ impl CompressionCodec for OjpegCodec {
         let mut probe_from_preamble = false;
         if self.interchange_preamble.is_some() {
             probe_from_preamble = true;
-        } else if let (Ok(off), Ok(cnt)) = (io.strile_offset(0), io.strile_byte_count(0)) {
-            if off > 0 && cnt > 0 {
-                let len = (cnt.min(MAX_INTERCHANGE_PROBE)) as usize;
-                let mut buf = Vec::new();
-                let tracked = io.tracker().try_reserve_vec(&mut buf, len, "OJPEG")?;
-                buf.resize(len, 0);
-                match io.read_raw_at(off, &mut buf) {
-                    Ok(n) => {
-                        buf.truncate(n);
-                        if buf.starts_with(&[0xFF, 0xD8]) {
-                            owned_probe = Some(buf);
-                            tracked_probe = tracked;
-                        } else {
+        } else if io.strile_count() > 0 {
+            if let (Ok(off), Ok(cnt)) = (io.strile_offset(0), io.strile_byte_count(0)) {
+                if off > 0 && cnt > 0 {
+                    let len = (cnt.min(MAX_INTERCHANGE_PROBE)) as usize;
+                    let mut buf = Vec::new();
+                    let tracked = io.tracker().try_reserve_vec(&mut buf, len, "OJPEG")?;
+                    buf.resize(len, 0);
+                    match io.read_raw_at(off, &mut buf) {
+                        Ok(n) => {
+                            buf.truncate(n);
+                            if buf.starts_with(&[0xFF, 0xD8]) {
+                                owned_probe = Some(buf);
+                                tracked_probe = tracked;
+                            } else {
+                                drop(buf);
+                                io.tracker().record_free(tracked);
+                            }
+                        }
+                        Err(e) => {
                             drop(buf);
                             io.tracker().record_free(tracked);
+                            return Err(e);
                         }
-                    }
-                    Err(e) => {
-                        drop(buf);
-                        io.tracker().record_free(tracked);
-                        return Err(e);
                     }
                 }
             }
