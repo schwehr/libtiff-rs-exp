@@ -34,12 +34,12 @@
 - [x] Pass Stage 3 4-model code review and close all findings in `BUGS.md`
 
 ## Stage 4: `tiff-codecs` (Part 2 — System C Library Codecs, tests in `*_tests.rs`)
-- [ ] Implement `deflate` (`libdeflate` + `zlib`), `zstd_codec` (`libzstd` + `ZSTD_d_windowLogMax`), and `lzma_codec` (`liblzma` + memlimit)
-- [ ] Implement `c_shim/jpeg_bridge.c` (`setjmp`/`longjmp` + `src`/`dest`/`error` managers strictly in C, `jpeg_mem_mgr.max_memory_to_use`) + `jpeg_codec` (TechNote #2, 8-bit, `JPEGTables`, `JPEGCOLORMODE` upsampling, subsampling peek) + `ojpeg_codec` (decode compat with synthetic OJPEG fixtures)
-- [ ] Implement `webp_codec` (`libwebp`), `lerc_codec` (`libLerc`), and feature-gated `jbig_codec` (`libjbig` + `jbg_dec_maxsize`)
-- [ ] Verify round-trip, BigTIFF >4 GiB, cross-endian `II`/`MM`, memory limits, and cross-compatibility vs system `tiffinfo` / `tiffcp`
-- [ ] Pass `cargo test --workspace`, `./scripts/check_hygiene.sh`, and >= 98% coverage across Stage 1–4 crates & `c_shim`
-- [ ] Pass Stage 4 4-model code review and close all findings in `BUGS.md`
+- [x] Implement `deflate` (`libdeflate` + `zlib`), `zstd_codec` (`libzstd` + `ZSTD_d_windowLogMax`), and `lzma_codec` (`liblzma` + memlimit)
+- [x] Implement `c_shim/jpeg_bridge.c` (`setjmp`/`longjmp` + `src`/`dest`/`error` managers strictly in C, `jpeg_mem_mgr.max_memory_to_use`) + `jpeg_codec` (TechNote #2, 8-bit, `JPEGTables`, `JPEGCOLORMODE` upsampling, subsampling peek) + `ojpeg_codec` (decode compat with synthetic OJPEG fixtures)
+- [x] Implement `webp_codec` (`libwebp`), `lerc_codec` (`libLerc`), and feature-gated `jbig_codec` (`libjbig` + `jbg_dec_maxsize`)
+- [x] Verify round-trip, BigTIFF >4 GiB, cross-endian `II`/`MM`, memory limits, and cross-compatibility vs system `tiffinfo` / `tiffcp`
+- [x] Pass `cargo test --workspace`, `./scripts/check_hygiene.sh`, and >= 98% coverage across Stage 1–4 crates & `c_shim`
+- [x] Pass Stage 4 4-model code review and close all findings in `BUGS.md`
 
 ## Stage 5: `tiff-rgba` (`#![forbid(unsafe_code)]`) & `tiff-rust` (`#![forbid(unsafe_code)]`)
 - [ ] Implement full `tiff-rgba` pipeline (all photometrics, bit depths, planar configs, all 8 orientations, associated/unassociated alpha, YCbCr/CIELab/LogLuv, custom `put` hook adapter)
