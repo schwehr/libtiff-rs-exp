@@ -27,14 +27,43 @@
 //! TIFF I/O streams, headers, IFD parsing/writing, geometry, and extensible tag registry.
 
 pub mod codec_hooks;
+pub mod directory;
 pub mod field;
 pub mod geometry;
 pub mod header;
+pub mod ifd;
 pub mod stream;
 pub mod tag_value;
 
 #[cfg(test)]
+pub(crate) static GLOBAL_EXTENDER_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod lib_tests;
+
+pub use codec_hooks::{
+    CodecDirSnapshot, CodecFactory, CodecFieldVal, CodecHooks, CodecInfo, NoopCodecFactory,
+    NoopCodecHooks,
+};
+pub use directory::{SubIfdWriteState, TiffDirectory, TiffDocument, TIFF_NON_EXISTENT_DIR_NUMBER};
+pub use field::{
+    core_tiff_fields, exif_fields, format_directory_fields, geotiff_gdal_fields,
+    get_tag_extender, gps_fields, invoke_tag_extender, print_directory_tags, set_tag_extender,
+    standard_fields, FieldCount, FieldDescriptor, FieldInfo, FieldRegistry, SetGetFieldType,
+    TagExtender, TiffSetGetFieldType,
+};
+pub use geometry::{ChoppedStripLayout, ImageGeometry};
+pub use header::{Endian, TiffFormat, TiffHeader};
+pub use ifd::{
+    CycleTracker, DeferredStrilePatch, ParsedIfd, RawIfdEntry, StrileArrayLocation, WrittenIfd,
+    TIFF_MAX_DIR_COUNT,
+};
+pub use stream::{
+    ClientCallbackIo, ClientIoOps, ClosureClientIo, DiagnosticHandler, FdIo, FileIo,
+    FnDiagnosticHandler, MemoryIo, ModeEndianOverride, ModeFillOrder, ModeFormatOverride,
+    NoopDiagnosticHandler, OpenAccess, OpenMode, SeekOrigin, TiffIo, VecDiagnosticHandler,
+};
+pub use tag_value::TagValue;
 
 /// Smoke check confirming linkage with `tiff-core`.
 pub fn io_version() -> &'static str {

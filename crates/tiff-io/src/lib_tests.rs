@@ -23,8 +23,21 @@
  */
 
 use super::*;
+use tiff_core::tags::{TIFFTAG_IMAGELENGTH, TIFFTAG_IMAGEWIDTH};
 
 #[test]
-fn test_io_version() {
+fn test_io_version_and_public_reexports() {
     assert_eq!(io_version(), "4.7.2");
+    assert_eq!(TIFF_MAX_DIR_COUNT, 1_048_576);
+    assert_eq!(TIFF_NON_EXISTENT_DIR_NUMBER, u32::MAX);
+
+    let io = Box::new(MemoryIo::new("lib_smoke"));
+    let mut doc = TiffDocument::open(io, "w").unwrap();
+    doc.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8]))
+        .unwrap();
+    doc.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![8]))
+        .unwrap();
+    assert_eq!(doc.geometry().unwrap().width, 8);
+    doc.write_directory().unwrap();
+    assert_eq!(doc.number_of_directories().unwrap(), 1);
 }

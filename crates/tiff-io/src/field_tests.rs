@@ -22,11 +22,8 @@
  * OF THIS SOFTWARE.
  */
 
-use std::sync::Mutex;
-
 use super::*;
-
-static GLOBAL_EXTENDER_TEST_MUTEX: Mutex<()> = Mutex::new(());
+use crate::GLOBAL_EXTENDER_TEST_MUTEX;
 
 #[test]
 fn test_field_count_conversions_and_matching() {
