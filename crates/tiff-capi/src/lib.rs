@@ -25,19 +25,19 @@
 //! Drop-in C ABI implementation for `libtiff.so.6` / `libtiff.a`.
 
 pub mod alloc_ffi;
+pub mod codec_ffi;
 pub mod color_ffi;
+pub mod dir_ffi;
 pub mod error_ffi;
 pub mod handle;
+pub mod io_ffi;
 pub mod options_ffi;
 pub mod swab_ffi;
 
 use std::ffi::c_char;
-use std::ptr::null_mut;
 
-use handle::{
-    TIFFCloseProc, TIFFMapFileProc, TIFFReadWriteProc, TIFFSeekProc, TIFFSizeProc,
-    TIFFUnmapFileProc, ThandleT, TiffHandle,
-};
+#[allow(unused_imports)]
+pub use io_ffi::TIFFClientOpen;
 
 #[cfg(test)]
 pub(crate) static DIAG_HANDLER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -62,25 +62,4 @@ pub fn variadic_shim_ready() -> bool {
     }
     // SAFETY: Pure C marker function taking no pointers and returning an int.
     unsafe { libtiff_rs_variadic_shim_abi_marker() == 1 }
-}
-
-// Stage 6 Wave 6B replaces via io_ffi
-///
-/// # Safety
-///
-/// Placeholder C ABI entry point taking nullable C strings and callback pointers.
-#[no_mangle]
-pub unsafe extern "C" fn TIFFClientOpen(
-    _name: *const c_char,
-    _mode: *const c_char,
-    _clientdata: ThandleT,
-    _readproc: TIFFReadWriteProc,
-    _writeproc: TIFFReadWriteProc,
-    _seekproc: TIFFSeekProc,
-    _closeproc: TIFFCloseProc,
-    _sizeproc: TIFFSizeProc,
-    _mapproc: TIFFMapFileProc,
-    _unmapproc: TIFFUnmapFileProc,
-) -> *mut TiffHandle {
-    null_mut()
 }
