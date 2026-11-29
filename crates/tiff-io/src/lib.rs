@@ -26,6 +26,9 @@
 
 //! TIFF I/O streams, headers, IFD parsing/writing, geometry, and extensible tag registry.
 
+pub mod field;
+pub mod tag_value;
+
 #[cfg(test)]
 mod lib_tests;
 
