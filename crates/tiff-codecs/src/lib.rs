@@ -27,6 +27,8 @@
 pub mod ccitt;
 pub mod codec;
 pub mod dump;
+pub mod jbig_codec;
+pub mod lerc_codec;
 pub mod logluv;
 pub mod lzw;
 pub mod next;
@@ -36,12 +38,15 @@ pub mod pixarlog;
 pub mod predictor;
 pub mod registry;
 pub mod thunderscan;
+pub mod webp_codec;
 pub mod zlib_raw;
 
 pub use codec::{
     ChunkInfo, CodecHooksAdapter, CompressionBombGuard, CompressionCodec, UserChunkLayout,
 };
 pub use dump::DumpCodec;
+pub use jbig_codec::JbigCodec;
+pub use lerc_codec::LercCodec;
 pub use lzw::LzwCodec;
 pub use packbits::PackBitsCodec;
 pub use pipeline::TiffPipeline;
@@ -49,6 +54,7 @@ pub use predictor::{PredictorContext, PredictorKind};
 pub use registry::{
     CcittCodec, CodecRegistry, NextCodec, PixarLogCodec, RegistryRef, SgiLogCodec, ThunderScanCodec,
 };
+pub use webp_codec::WebpCodec;
 
 #[cfg(test)]
 mod lib_tests;
