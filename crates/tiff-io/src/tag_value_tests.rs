@@ -23,7 +23,9 @@
  */
 
 use super::*;
+use crate::stream::VecDiagnosticHandler;
 use tiff_core::alloc::OpenOptions;
+use tiff_core::error::DiagArg;
 
 fn unlimited_tracker() -> AllocTracker {
     AllocTracker::new(&OpenOptions::new())
@@ -271,6 +273,12 @@ fn test_scalar_and_slice_extractors() {
     assert_eq!(TagValue::Long(vec![1]).as_u64_slice(), None);
 
     assert_eq!(
+        TagValue::Float(vec![1.0, 2.0]).as_f32_slice(),
+        Some(&[1.0f32, 2.0][..])
+    );
+    assert_eq!(TagValue::Double(vec![1.0]).as_f32_slice(), None);
+
+    assert_eq!(
         TagValue::Double(vec![1.0, 2.0]).as_f64_slice(),
         Some(&[1.0f64, 2.0][..])
     );
@@ -377,4 +385,146 @@ fn test_decode_encode_validation_and_alloc_limits() {
             ..
         })
     ));
+}
+
+#[test]
+fn test_decode_bytes_with_diag_ascii_nul_warnings() {
+    let mut tracker = unlimited_tracker();
+    let diag = VecDiagnosticHandler::new();
+
+    // Empty and valid single-NUL ASCII emit zero warnings.
+    let v_empty = TagValue::decode_bytes_with_diag(
+        TiffDataType::Ascii,
+        b"",
+        false,
+        &mut tracker,
+        "ImageDescription",
+        false,
+        Some(&diag),
+    )
+    .unwrap();
+    assert_eq!(v_empty, TagValue::Ascii(Vec::new()));
+
+    let v_ok = TagValue::decode_bytes_with_diag(
+        TiffDataType::Ascii,
+        b"ok\0",
+        false,
+        &mut tracker,
+        "ImageDescription",
+        false,
+        Some(&diag),
+    )
+    .unwrap();
+    assert_eq!(v_ok, TagValue::Ascii(b"ok\0".to_vec()));
+
+    let v_just_nul = TagValue::decode_bytes_with_diag(
+        TiffDataType::Ascii,
+        b"\0",
+        false,
+        &mut tracker,
+        "ImageDescription",
+        false,
+        Some(&diag),
+    )
+    .unwrap();
+    assert_eq!(v_just_nul, TagValue::Ascii(b"\0".to_vec()));
+    assert!(diag.is_empty());
+
+    // Non-empty lacking trailing NUL emits no-NUL warning and appends trailing NUL.
+    let v_no_nul = TagValue::decode_bytes_with_diag(
+        TiffDataType::Ascii,
+        b"GDAL",
+        false,
+        &mut tracker,
+        "ImageDescription",
+        false,
+        Some(&diag),
+    )
+    .unwrap();
+    assert_eq!(v_no_nul, TagValue::Ascii(b"GDAL\0".to_vec()));
+    let w1 = diag.take_all();
+    assert_eq!(w1.len(), 1);
+    assert!(w1[0].is_warning);
+    assert_eq!(w1[0].module, "TIFFReadDirectory");
+    assert_eq!(
+        w1[0].fmt,
+        "ASCII value for tag \"%s\" does not end in null byte. Forcing it to be null"
+    );
+    assert_eq!(w1[0].args, vec![DiagArg::Str("ImageDescription".to_owned())]);
+
+    // Single-string tag with embedded NUL (and trailing NUL) emits embedded-NUL warning.
+    let v_embedded = TagValue::decode_bytes_with_diag(
+        TiffDataType::Ascii,
+        b"a\0b\0",
+        false,
+        &mut tracker,
+        "Make",
+        false,
+        Some(&diag),
+    )
+    .unwrap();
+    assert_eq!(v_embedded, TagValue::Ascii(b"a\0b\0".to_vec()));
+    assert_eq!(v_embedded.as_str(), Some("a"));
+    let w2 = diag.take_all();
+    assert_eq!(w2.len(), 1);
+    assert!(w2[0].is_warning);
+    assert_eq!(w2[0].module, "TIFFReadDirectory");
+    assert_eq!(
+        w2[0].fmt,
+        "ASCII value for tag \"%s\" contains null byte in value; value incorrectly truncated during reading due to implementation limitations"
+    );
+    assert_eq!(w2[0].args, vec![DiagArg::Str("Make".to_owned())]);
+
+    // Single-string tag with embedded NUL AND missing trailing NUL emits both warnings.
+    let v_both = TagValue::decode_bytes_with_diag(
+        TiffDataType::Ascii,
+        b"a\0b",
+        false,
+        &mut tracker,
+        "Artist",
+        false,
+        Some(&diag),
+    )
+    .unwrap();
+    assert_eq!(v_both, TagValue::Ascii(b"a\0b\0".to_vec()));
+    assert_eq!(diag.take_all().len(), 2);
+
+    // Multi-string ASCII tag (C0Ascii / C16Ascii / C32Ascii) preserves internal NULs without warning.
+    let v_multi_ok = TagValue::decode_bytes_with_diag(
+        TiffDataType::Ascii,
+        b"Cyan\0Magenta\0",
+        false,
+        &mut tracker,
+        "InkNames",
+        true,
+        Some(&diag),
+    )
+    .unwrap();
+    assert_eq!(
+        v_multi_ok.as_str_list(),
+        Some(vec!["Cyan", "Magenta"])
+    );
+    assert!(diag.is_empty());
+
+    // Multi-string ASCII tag missing trailing NUL still emits only the trailing-NUL warning.
+    let v_multi_no_nul = TagValue::decode_bytes_with_diag(
+        TiffDataType::Ascii,
+        b"Cyan\0Magenta",
+        false,
+        &mut tracker,
+        "InkNames",
+        true,
+        Some(&diag),
+    )
+    .unwrap();
+    assert_eq!(
+        v_multi_no_nul.as_str_list(),
+        Some(vec!["Cyan", "Magenta"])
+    );
+    let w3 = diag.take_all();
+    assert_eq!(w3.len(), 1);
+    assert_eq!(
+        w3[0].fmt,
+        "ASCII value for tag \"%s\" does not end in null byte. Forcing it to be null"
+    );
 }

@@ -42,15 +42,16 @@ pub(crate) static GLOBAL_EXTENDER_TEST_MUTEX: std::sync::Mutex<()> = std::sync::
 mod lib_tests;
 
 pub use codec_hooks::{
-    CodecDirSnapshot, CodecFactory, CodecFieldVal, CodecHooks, CodecInfo, NoopCodecFactory,
-    NoopCodecHooks,
+    CodecDirSnapshot, CodecFactory, CodecFieldVal, CodecHooks, CodecInfo, CodecIoContext,
+    NoopCodecFactory, NoopCodecHooks, NoopCodecIoContext, NotConfiguredCodecHooks,
 };
 pub use directory::{SubIfdWriteState, TiffDirectory, TiffDocument, TIFF_NON_EXISTENT_DIR_NUMBER};
 pub use field::{
-    core_tiff_fields, exif_fields, format_directory_fields, geotiff_gdal_fields,
-    get_tag_extender, gps_fields, invoke_tag_extender, print_directory_tags, set_tag_extender,
-    standard_fields, FieldCount, FieldDescriptor, FieldInfo, FieldRegistry, SetGetFieldType,
-    TagExtender, TiffSetGetFieldType,
+    codec_fields_for_scheme, core_tiff_fields, exif_fields, format_directory_fields,
+    geotiff_and_gdal_fields, geotiff_gdal_fields, get_tag_extender, gps_fields,
+    invoke_tag_extender, print_directory_tags, set_tag_extender, standard_fields, FieldCount,
+    FieldDescriptor, FieldInfo, FieldRegistry, SetGetFieldType, TagExtender, TiffSetGetFieldType,
+    FIELD_IGNORE,
 };
 pub use geometry::{ChoppedStripLayout, ImageGeometry};
 pub use header::{Endian, TiffFormat, TiffHeader};

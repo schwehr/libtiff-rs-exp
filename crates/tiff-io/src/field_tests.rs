@@ -138,10 +138,78 @@ fn test_built_in_tables_counts_and_subfields() {
 
     let geo = geotiff_gdal_fields();
     assert_eq!(geo.len(), 10);
+    assert_eq!(geotiff_and_gdal_fields().len(), 10);
 
     let reg = FieldRegistry::standard();
+    let ext = FieldRegistry::with_extensions();
     assert!(!reg.is_empty());
+    assert_eq!(reg.len(), ext.len());
     assert!(reg.len() > core.len() + geo.len());
+    // Built-in descriptors borrow static names (`Cow::Borrowed`), avoiding heap allocations.
+    assert!(core.iter().all(|d| matches!(d.name, Cow::Borrowed(_))));
+    // `core_tiff()` contains strictly the 153 upstream core fields (no GeoTIFF/GDAL/codec-only tags).
+    let core_reg = FieldRegistry::core_tiff();
+    assert_eq!(core_reg.len(), 153);
+    assert!(core_reg.field_with_tag(TIFFTAG_GEO_PIXEL_SCALE).is_none());
+    assert!(core_reg.field_with_tag(tags::TIFFTAG_GDAL_METADATA).is_none());
+    assert!(core_reg.field_with_tag(tags::TIFFTAG_GDAL_NODATA).is_none());
+    assert!(core_reg.field_with_tag(tags::TIFFTAG_PREDICTOR).is_none());
+    assert!(core_reg.field_with_tag(tags::TIFFTAG_JPEGTABLES).is_none());
+    assert!(core_reg.field_with_tag(tags::TIFFTAG_JPEGQUALITY).is_none());
+    assert!(core_reg.field_with_tag(tags::TIFFTAG_LERC_PARAMETERS).is_none());
+    assert!(core_reg.field_with_tag(tags::TIFFTAG_ZSTD_LEVEL).is_none());
+    assert!(core_reg.field_with_tag(tags::TIFFTAG_OSUBFILETYPE).unwrap().is_ignored());
+    assert!(!core_reg.field_with_tag(tags::TIFFTAG_IMAGEWIDTH).unwrap().is_ignored());
+    assert_eq!(FIELD_IGNORE, 0);
+
+    // Codec fields per scheme match LibTIFF 4.7.2.
+    assert!(codec_fields_for_scheme(COMPRESSION_NONE).is_empty());
+    assert!(codec_fields_for_scheme(COMPRESSION_LZW)
+        .iter()
+        .any(|d| d.tag == tags::TIFFTAG_PREDICTOR));
+    assert!(codec_fields_for_scheme(COMPRESSION_ADOBE_DEFLATE)
+        .iter()
+        .any(|d| d.tag == tags::TIFFTAG_ZIPQUALITY));
+    assert!(codec_fields_for_scheme(COMPRESSION_DEFLATE)
+        .iter()
+        .any(|d| d.tag == tags::TIFFTAG_DEFLATE_SUBCODEC));
+    assert!(codec_fields_for_scheme(COMPRESSION_JPEG)
+        .iter()
+        .any(|d| d.tag == tags::TIFFTAG_JPEGTABLES));
+    assert!(codec_fields_for_scheme(COMPRESSION_OJPEG)
+        .iter()
+        .any(|d| d.tag == tags::TIFFTAG_JPEGQTABLES));
+    assert!(codec_fields_for_scheme(COMPRESSION_CCITTRLE)
+        .iter()
+        .any(|d| d.tag == tags::TIFFTAG_FAXMODE));
+    assert!(codec_fields_for_scheme(COMPRESSION_CCITTFAX3)
+        .iter()
+        .any(|d| d.tag == tags::TIFFTAG_GROUP3OPTIONS));
+    assert!(codec_fields_for_scheme(COMPRESSION_CCITTFAX4)
+        .iter()
+        .any(|d| d.tag == tags::TIFFTAG_GROUP4OPTIONS));
+    assert!(codec_fields_for_scheme(COMPRESSION_PIXARLOG)
+        .iter()
+        .any(|d| d.tag == tags::TIFFTAG_PIXARLOGDATAFMT));
+    assert!(codec_fields_for_scheme(COMPRESSION_SGILOG)
+        .iter()
+        .any(|d| d.tag == tags::TIFFTAG_SGILOGDATAFMT));
+    assert!(codec_fields_for_scheme(COMPRESSION_SGILOG24)
+        .iter()
+        .any(|d| d.tag == tags::TIFFTAG_SGILOGENCODE));
+    assert!(codec_fields_for_scheme(COMPRESSION_LERC)
+        .iter()
+        .any(|d| d.tag == tags::TIFFTAG_LERC_PARAMETERS));
+    assert!(codec_fields_for_scheme(COMPRESSION_LZMA)
+        .iter()
+        .any(|d| d.tag == tags::TIFFTAG_LZMAPRESET));
+    assert!(codec_fields_for_scheme(COMPRESSION_ZSTD)
+        .iter()
+        .any(|d| d.tag == tags::TIFFTAG_ZSTD_LEVEL));
+    assert!(codec_fields_for_scheme(COMPRESSION_WEBP)
+        .iter()
+        .any(|d| d.tag == tags::TIFFTAG_WEBP_LEVEL));
+    assert!(codec_fields_for_scheme(65432).is_empty());
 
     // Subfields wired for EXIF and GPS
     let exif_ifd = reg
@@ -211,8 +279,19 @@ fn test_built_in_tables_counts_and_subfields() {
     }
 
     // Core, EXIF, GPS registries
-    let core_reg = FieldRegistry::core_tiff();
+    let mut core_reg = FieldRegistry::core_tiff();
     assert_eq!(core_reg.len(), 153);
+    assert_eq!(
+        core_reg.merge_descriptors(codec_fields_for_scheme(COMPRESSION_LZW)),
+        1
+    );
+    assert!(core_reg.field_with_tag(tags::TIFFTAG_PREDICTOR).is_some());
+    assert_eq!(core_reg.merge_descriptors(&[]), 0);
+    assert_eq!(
+        core_reg.merge_descriptors(geotiff_and_gdal_fields()),
+        10
+    );
+    assert!(core_reg.field_with_tag(TIFFTAG_GEO_PIXEL_SCALE).is_some());
     let exif_reg = FieldRegistry::exif();
     assert_eq!(exif_reg.len(), 81);
     assert_eq!(
@@ -288,8 +367,11 @@ fn test_registry_find_merge_and_anonymous() {
         .is_some());
     assert!(reg.find_field(61999, TiffDataType::Notype).is_none());
 
-    // Atomic rejection on TIFF_NOTYPE inside merge_field_info
-    let bad = [
+    // Upstream TIFFMergeFieldInfo validation:
+    // - read_count / write_count < -3 rejected atomically
+    // - read_count / write_count == 0 rejected unless field_bit == FIELD_IGNORE (0)
+    // - TIFF_NOTYPE accepted (maps to SetGetFieldType::Undefined)
+    let bad_neg4 = [
         FieldInfo {
             tag: 60000,
             read_count: 1,
@@ -302,17 +384,60 @@ fn test_registry_find_merge_and_anonymous() {
         },
         FieldInfo {
             tag: 60001,
+            read_count: -4,
+            write_count: 1,
+            field_type: TiffDataType::Short,
+            field_bit: FIELD_CUSTOM,
+            ok_to_change: true,
+            pass_count: false,
+            name: "InvalidCount".to_owned(),
+        },
+    ];
+    assert!(reg.merge_field_info(&bad_neg4).is_err());
+    assert!(reg.field_with_tag(60000).is_none());
+
+    let bad_zero = [FieldInfo {
+        tag: 60002,
+        read_count: 0,
+        write_count: 1,
+        field_type: TiffDataType::Short,
+        field_bit: FIELD_CUSTOM,
+        ok_to_change: true,
+        pass_count: false,
+        name: "InvalidZeroNonIgnore".to_owned(),
+    }];
+    assert!(reg.merge_field_info(&bad_zero).is_err());
+    assert!(reg.field_with_tag(60002).is_none());
+
+    // TIFF_NOTYPE and field_bit == FIELD_IGNORE with 0 counts are accepted per LibTIFF 4.7.2.
+    let notype_and_ignored = [
+        FieldInfo {
+            tag: 60003,
             read_count: 1,
             write_count: 1,
             field_type: TiffDataType::Notype,
             field_bit: FIELD_CUSTOM,
             ok_to_change: true,
             pass_count: false,
-            name: "InvalidSecond".to_owned(),
+            name: "ValidNoType".to_owned(),
+        },
+        FieldInfo {
+            tag: 60004,
+            read_count: 0,
+            write_count: 0,
+            field_type: TiffDataType::Notype,
+            field_bit: FIELD_IGNORE,
+            ok_to_change: false,
+            pass_count: false,
+            name: "IgnoredTag".to_owned(),
         },
     ];
-    assert!(reg.merge_field_info(&bad).is_err());
-    assert!(reg.field_with_tag(60000).is_none());
+    assert_eq!(reg.merge_field_info(&notype_and_ignored).unwrap(), 2);
+    let nt_desc = reg.field_with_tag(60003).unwrap();
+    assert_eq!(nt_desc.set_get_type, SetGetFieldType::Undefined);
+    assert_eq!(nt_desc.set_get_size(), 1);
+    assert_eq!(nt_desc.set_get_count_size(), 0);
+    assert!(reg.field_with_tag(60004).unwrap().is_ignored());
 
     // Merge all types across scalar / C0 / C16 / C32 / Ascii / fallback
     let custom = [
@@ -557,11 +682,29 @@ fn test_registry_find_merge_and_anonymous() {
     let anon_again = reg.register_anonymous(61234, TiffDataType::Short).clone();
     assert_eq!(anon_again, anon);
 
+    // Regression: registering a second type for the same tag twice must NOT insert duplicates!
+    let anon_long1 = reg.register_anonymous(61234, TiffDataType::Long).clone();
+    let anon_long2 = reg.register_anonymous(61234, TiffDataType::Long).clone();
+    assert_eq!(anon_long1, anon_long2);
+    let count_61234 = reg.fields().iter().filter(|f| f.tag == 61234).count();
+    assert_eq!(count_61234, 2);
+    assert_eq!(
+        reg.find_field(61234, TiffDataType::Long),
+        Some(&anon_long1)
+    );
+
     // Registering anonymous with Notype yields Undefined set_get_type cleanly
     let anon_nt = reg
         .register_anonymous(61235, TiffDataType::Notype)
         .clone();
     assert_eq!(anon_nt.set_get_type, SetGetFieldType::Undefined);
+
+    // clear_anonymous_fields removes synthesized entries and is a no-op when already clean.
+    reg.clear_anonymous_fields();
+    assert!(reg.field_with_tag(61234).is_none());
+    assert!(reg.field_with_tag(61235).is_none());
+    assert!(reg.field_with_tag(tags::TIFFTAG_IMAGEWIDTH).is_some());
+    reg.clear_anonymous_fields();
 }
 
 #[test]
@@ -644,7 +787,7 @@ fn test_format_directory_fields_and_flags() {
     add(tags::TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8, 8, 8]));
     add(
         tags::TIFFTAG_SAMPLEFORMAT,
-        TagValue::Short(vec![SAMPLEFORMAT_UINT]),
+        TagValue::Short(vec![SAMPLEFORMAT_UINT, SAMPLEFORMAT_UINT, SAMPLEFORMAT_UINT]),
     );
     add(
         tags::TIFFTAG_COMPRESSION,
@@ -654,6 +797,11 @@ fn test_format_directory_fields_and_flags() {
         tags::TIFFTAG_PHOTOMETRIC,
         TagValue::Short(vec![PHOTOMETRIC_RGB]),
     );
+    add(
+        tags::TIFFTAG_INKNAMES,
+        TagValue::from_str_list(["Cyan", "Magenta"]),
+    );
+    add(tags::TIFFTAG_NUMBEROFINKS, TagValue::Short(vec![2]));
     add(
         tags::TIFFTAG_THRESHHOLDING,
         TagValue::Short(vec![THRESHHOLD_HALFTONE]),
@@ -668,6 +816,10 @@ fn test_format_directory_fields_and_flags() {
     );
     add(tags::TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![3]));
     add(tags::TIFFTAG_ROWSPERSTRIP, TagValue::Long(vec![16]));
+    add(tags::TIFFTAG_MINSAMPLEVALUE, TagValue::Short(vec![1, 1, 1]));
+    add(tags::TIFFTAG_MAXSAMPLEVALUE, TagValue::Short(vec![254, 254, 254]));
+    add(tags::TIFFTAG_SMINSAMPLEVALUE, TagValue::Double(vec![0.25]));
+    add(tags::TIFFTAG_SMAXSAMPLEVALUE, TagValue::Double(vec![0.75]));
     add(
         tags::TIFFTAG_PLANARCONFIG,
         TagValue::Short(vec![PLANARCONFIG_CONTIG]),
@@ -691,8 +843,13 @@ fn test_format_directory_fields_and_flags() {
         tags::TIFFTAG_COLORMAP,
         TagValue::Short(vec![0, 65535, 10, 20, 30, 40]),
     );
+    add(
+        tags::TIFFTAG_REFERENCEBLACKWHITE,
+        TagValue::Rational(vec![(0, 1), (255, 1), (0, 1), (255, 1), (0, 1), (255, 1)]),
+    );
     add(tags::TIFFTAG_TRANSFERFUNCTION, TagValue::Short(vec![1, 2]));
     add(tags::TIFFTAG_GRAYRESPONSECURVE, TagValue::Short(vec![3, 4]));
+    add(tags::TIFFTAG_SUBIFD, TagValue::Ifd8(vec![1024, 2048]));
     add(tags::TIFFTAG_STRIPOFFSETS, TagValue::Long8(vec![100, 200]));
     add(tags::TIFFTAG_STRIPBYTECOUNTS, TagValue::Long8(vec![50, 60]));
     add(tags::TIFFTAG_TILEOFFSETS, TagValue::Long(vec![300]));
@@ -701,6 +858,16 @@ fn test_format_directory_fields_and_flags() {
     add(tags::TIFFTAG_JPEGDCTABLES, TagValue::Long8(vec![600]));
     add(tags::TIFFTAG_JPEGACTABLES, TagValue::Long8(vec![700]));
     add(tags::TIFFTAG_DOCUMENTNAME, TagValue::from_str("img.tif"));
+    add(
+        tags::TIFFTAG_WHITEPOINT,
+        TagValue::Rational(vec![(3127, 10000), (329, 1000)]),
+    );
+    add(tags::TIFFTAG_DOTRANGE, TagValue::Short(vec![0, 255]));
+    add(tags::TIFFTAG_XMLPACKET, TagValue::Byte(b"<xmp/>\0".to_vec()));
+    add(tags::TIFFTAG_RICHTIFFIPTC, TagValue::Undefined(vec![1, 2, 3, 4]));
+    add(tags::TIFFTAG_PHOTOSHOP, TagValue::Byte(vec![5, 6, 7]));
+    add(tags::TIFFTAG_ICCPROFILE, TagValue::Undefined(vec![0; 16]));
+    add(tags::TIFFTAG_STONITS, TagValue::Double(vec![12.5]));
 
     // Custom tags covering all remaining TagValue variants
     let custom_vals = [
@@ -755,12 +922,37 @@ fn test_format_directory_fields_and_flags() {
     assert!(out_none.contains("Tile Width: 8 Tile Length: 8 Tile Depth: 1"));
     assert!(out_none.contains("Resolution: 300, 300 pixels/inch"));
     assert!(out_none.contains("Position: 0.5, 1.5"));
+    assert!(out_none.contains("Bits/Sample: 8\n"));
+    assert!(out_none.contains("Sample Format: unsigned integer\n"));
+    assert!(out_none.contains("Ink Names: Cyan, Magenta\n"));
+    assert!(out_none.contains("NumberOfInks: 2\n"));
+    assert!(out_none.contains("Min Sample Value: 1\n"));
+    assert!(out_none.contains("Max Sample Value: 254\n"));
+    assert!(out_none.contains("SMin Sample Value: 0.25\n"));
+    assert!(out_none.contains("SMax Sample Value: 0.75\n"));
     assert!(out_none.contains("Color Map: (present)"));
+    assert!(out_none.contains("Reference Black/White:\n     0:     0   255"));
     assert!(out_none.contains("Transfer Function: (present)"));
     assert!(out_none.contains("Gray Response Curve: (present)"));
+    assert!(out_none.contains("SubIFD Offsets:  1024  2048\n"));
+    assert!(out_none.contains("White Point: 0.3127-0.329\n"));
+    assert!(out_none.contains("Dot Range: 0-255\n"));
+    assert!(out_none.contains("XMLPacket (XMP Metadata):\n<xmp/>\n"));
+    assert!(out_none.contains("RichTIFFIPTC Data: <present>, 4 bytes\n"));
+    assert!(out_none.contains("Photoshop Data: <present>, 3 bytes\n"));
+    assert!(out_none.contains("ICC Profile: <present>, 16 bytes\n"));
+    assert!(out_none.contains("Sample to Nits conversion factor: 12.5\n"));
     assert!(!out_none.contains("Strips:"));
     assert!(!out_none.contains("Tiles:"));
     assert!(!out_none.contains("JpegQTables:"));
+
+    // Verify fixed LibTIFF 4.7.2 section order: core dims/bits/compression -> custom/metadata -> strips at END.
+    let p_img = out_none.find("Image Width:").unwrap();
+    let p_bps = out_none.find("Bits/Sample:").unwrap();
+    let p_cmp = out_none.find("Compression Scheme:").unwrap();
+    let p_doc = out_none.find("DocumentName:").unwrap();
+    let p_tag = out_none.find("Tag 61001:").unwrap();
+    assert!(p_img < p_bps && p_bps < p_cmp && p_cmp < p_doc && p_doc < p_tag);
 
     // With all TIFFPRINT_* flags
     let mut out_all = String::new();
@@ -770,9 +962,9 @@ fn test_format_directory_fields_and_flags() {
         | TIFFPRINT_JPEGQTABLES
         | TIFFPRINT_JPEGACTABLES) as u32;
     print_directory_tags(&mut out_all, refs, all_flags).expect("fmt all");
-    assert!(out_all.contains("Color Map:\n      0:     0    10    30"));
-    assert!(out_all.contains("Transfer Function:\n      0:     1"));
-    assert!(out_all.contains("Gray Response Curve:\n      0:     3"));
+    assert!(out_all.contains("Color Map:\n       0:     0    10    30"));
+    assert!(out_all.contains("Transfer Function:\n     0:     1"));
+    assert!(out_all.contains("Gray Response Curve:\n     0:     3"));
     assert!(out_all.contains("2 Strips:"));
     assert!(out_all.contains("1 Tiles:"));
     assert!(out_all.contains("JpegQTables: 500"));
@@ -784,9 +976,11 @@ fn test_format_directory_fields_and_flags() {
     assert!(out_all.contains("Tag 61013: 0.750000,0.000000"));
     assert!(out_all.contains("Tag 61014: -0.750000,0.000000"));
     assert!(out_all.contains("Tag 61015: <2 invalid UTF-8 bytes>"));
+    assert!(out_all.find("Tag 61015:").unwrap() < out_all.find("2 Strips:").unwrap());
 
-    // Cover fallback branches (SubfileType=0, unknown compression, short/wrong types,
-    // missing companion tags, Ifd/Ifd8 strile offsets)
+    // Cover fallback branches (SubfileType=0, unknown compression, unknown resolution unit,
+    // mixed/scalar/empty BitsPerSample/SampleFormat, infinite RowsPerStrip, non-UTF8 XMLPacket,
+    // Float/Double WhitePoint/RBW, short/wrong types, missing companion tags, Ifd/Ifd8 strile offsets)
     let fallback_pairs = [
         (
             reg.field_with_tag(tags::TIFFTAG_SUBFILETYPE)
@@ -805,6 +999,36 @@ fn test_format_directory_fields_and_flags() {
                 .unwrap()
                 .clone(),
             TagValue::Long(vec![16]),
+        ),
+        (
+            reg.field_with_tag(tags::TIFFTAG_XRESOLUTION)
+                .unwrap()
+                .clone(),
+            TagValue::Float(vec![72.0]),
+        ),
+        (
+            reg.field_with_tag(tags::TIFFTAG_RESOLUTIONUNIT)
+                .unwrap()
+                .clone(),
+            TagValue::Short(vec![99]),
+        ),
+        (
+            reg.field_with_tag(tags::TIFFTAG_BITSPERSAMPLE)
+                .unwrap()
+                .clone(),
+            TagValue::Short(vec![5, 6, 5]),
+        ),
+        (
+            reg.field_with_tag(tags::TIFFTAG_SAMPLEFORMAT)
+                .unwrap()
+                .clone(),
+            TagValue::Short(vec![SAMPLEFORMAT_UINT, 99]),
+        ),
+        (
+            reg.field_with_tag(tags::TIFFTAG_ROWSPERSTRIP)
+                .unwrap()
+                .clone(),
+            TagValue::Long(vec![u32::MAX]),
         ),
         (
             reg.field_with_tag(tags::TIFFTAG_COMPRESSION)
@@ -831,6 +1055,36 @@ fn test_format_directory_fields_and_flags() {
             TagValue::Short(vec![1]),
         ),
         (
+            reg.field_with_tag(tags::TIFFTAG_WHITEPOINT)
+                .unwrap()
+                .clone(),
+            TagValue::Float(vec![0.5, 0.5]),
+        ),
+        (
+            reg.field_with_tag(tags::TIFFTAG_REFERENCEBLACKWHITE)
+                .unwrap()
+                .clone(),
+            TagValue::Double(vec![0.0, 1.0]),
+        ),
+        (
+            reg.field_with_tag(tags::TIFFTAG_XMLPACKET)
+                .unwrap()
+                .clone(),
+            TagValue::Byte(vec![0xff, 0xfe, 0x00]),
+        ),
+        (
+            reg.field_with_tag(tags::TIFFTAG_PREDICTOR)
+                .unwrap()
+                .clone(),
+            TagValue::Short(vec![99]),
+        ),
+        (
+            reg.field_with_tag(tags::TIFFTAG_SUBIFD)
+                .unwrap()
+                .clone(),
+            TagValue::Ifd8(Vec::new()),
+        ),
+        (
             reg.field_with_tag(tags::TIFFTAG_STRIPOFFSETS)
                 .unwrap()
                 .clone(),
@@ -853,39 +1107,93 @@ fn test_format_directory_fields_and_flags() {
     let fb_refs: Vec<(&FieldDescriptor, &TagValue)> =
         fallback_pairs.iter().map(|(d, v)| (d, v)).collect();
     format_directory_fields(&mut out_fb, fb_refs, TIFFPRINT_STRIPS as u32).expect("fb");
-    assert!(out_fb.contains("Subfile Type: 0 (0x0)"));
+    assert!(out_fb.contains("Subfile Type: (0 = 0x0)"));
     assert!(out_fb.contains("Image Width: 32\n"));
     assert!(out_fb.contains("Tile Width: 16\n"));
+    assert!(out_fb.contains("Resolution: 72, 0 (unit 99 = 0x63)"));
+    assert!(out_fb.contains("Bits/Sample: 5,6,5"));
+    assert!(out_fb.contains("Sample Format: unsigned integer,99 (0x63)"));
+    assert!(out_fb.contains("Rows/Strip: (infinite)"));
+    assert!(out_fb.contains("White Point: 0.5-0.5"));
+    assert!(out_fb.contains("XMLPacket (XMP Metadata): <present>, 3 bytes"));
+    assert!(out_fb.contains("Predictor: unknown 99 (0x63)"));
     assert!(out_fb.contains("Compression Scheme: 65000 (0xfde8)"));
     assert!(out_fb.contains("0 Strips:"));
     assert!(out_fb.contains("1 Tiles:"));
 
-    // Mismatched TagValue type on special-formatted tags skips gracefully
+    // Additional scalar/empty/short edge branches
+    let scalar_edge_pairs = [
+        (
+            reg.field_with_tag(tags::TIFFTAG_BITSPERSAMPLE).unwrap().clone(),
+            TagValue::Byte(vec![8]),
+        ),
+        (
+            reg.field_with_tag(tags::TIFFTAG_SAMPLEFORMAT).unwrap().clone(),
+            TagValue::Byte(vec![u8::try_from(SAMPLEFORMAT_INT).unwrap()]),
+        ),
+        (
+            reg.field_with_tag(tags::TIFFTAG_XRESOLUTION).unwrap().clone(),
+            TagValue::Rational(vec![(72, 1)]),
+        ),
+        (
+            reg.field_with_tag(tags::TIFFTAG_WHITEPOINT).unwrap().clone(),
+            TagValue::Double(vec![0.3]),
+        ),
+        (
+            reg.field_with_tag(tags::TIFFTAG_REFERENCEBLACKWHITE).unwrap().clone(),
+            TagValue::Double(vec![0.0]),
+        ),
+    ];
+    let mut out_se = String::new();
+    let se_refs: Vec<(&FieldDescriptor, &TagValue)> =
+        scalar_edge_pairs.iter().map(|(d, v)| (d, v)).collect();
+    format_directory_fields(&mut out_se, se_refs, 0).expect("se");
+    assert!(out_se.contains("Bits/Sample: 8\n"));
+    assert!(out_se.contains("Sample Format: signed integer\n"));
+    assert!(out_se.contains("Resolution: 72, 0\n"));
+
+    // Mismatched / empty TagValue type on special-formatted tags skips gracefully
     let mismatch_tags = [
         tags::TIFFTAG_SUBFILETYPE,
         tags::TIFFTAG_IMAGEWIDTH,
         tags::TIFFTAG_TILEWIDTH,
         tags::TIFFTAG_XRESOLUTION,
         tags::TIFFTAG_XPOSITION,
+        tags::TIFFTAG_BITSPERSAMPLE,
         tags::TIFFTAG_SAMPLEFORMAT,
         tags::TIFFTAG_COMPRESSION,
         tags::TIFFTAG_PHOTOMETRIC,
+        tags::TIFFTAG_EXTRASAMPLES,
+        tags::TIFFTAG_INKNAMES,
+        tags::TIFFTAG_NUMBEROFINKS,
         tags::TIFFTAG_THRESHHOLDING,
         tags::TIFFTAG_FILLORDER,
-        tags::TIFFTAG_ORIENTATION,
-        tags::TIFFTAG_SAMPLESPERPIXEL,
-        tags::TIFFTAG_ROWSPERSTRIP,
-        tags::TIFFTAG_PLANARCONFIG,
-        tags::TIFFTAG_PAGENUMBER,
         tags::TIFFTAG_HALFTONEHINTS,
         tags::TIFFTAG_YCBCRSUBSAMPLING,
         tags::TIFFTAG_YCBCRPOSITIONING,
-        tags::TIFFTAG_EXTRASAMPLES,
-        tags::TIFFTAG_PREDICTOR,
+        tags::TIFFTAG_ORIENTATION,
+        tags::TIFFTAG_SAMPLESPERPIXEL,
+        tags::TIFFTAG_ROWSPERSTRIP,
+        tags::TIFFTAG_MINSAMPLEVALUE,
+        tags::TIFFTAG_MAXSAMPLEVALUE,
+        tags::TIFFTAG_SMINSAMPLEVALUE,
+        tags::TIFFTAG_SMAXSAMPLEVALUE,
+        tags::TIFFTAG_PLANARCONFIG,
+        tags::TIFFTAG_PAGENUMBER,
         tags::TIFFTAG_COLORMAP,
+        tags::TIFFTAG_REFERENCEBLACKWHITE,
         tags::TIFFTAG_TRANSFERFUNCTION,
+        tags::TIFFTAG_GRAYRESPONSECURVE,
+        tags::TIFFTAG_WHITEPOINT,
+        tags::TIFFTAG_DOTRANGE,
+        tags::TIFFTAG_XMLPACKET,
+        tags::TIFFTAG_RICHTIFFIPTC,
+        tags::TIFFTAG_PHOTOSHOP,
+        tags::TIFFTAG_ICCPROFILE,
+        tags::TIFFTAG_STONITS,
+        tags::TIFFTAG_PREDICTOR,
     ];
-    let wrong_val = TagValue::Undefined(vec![1]);
+    let wrong_val = TagValue::SRational(vec![(1, 0)]);
     let mismatch_pairs: Vec<(FieldDescriptor, &TagValue)> = mismatch_tags
         .iter()
         .map(|&t| (reg.field_with_tag(t).unwrap().clone(), &wrong_val))
@@ -895,6 +1203,26 @@ fn test_format_directory_fields_and_flags() {
         mismatch_pairs.iter().map(|(d, v)| (d, *v)).collect();
     format_directory_fields(&mut out_mm, mm_refs, all_flags).expect("mismatch ok");
     assert!(out_mm.is_empty());
+
+    let empty_shorts = [
+        (
+            reg.field_with_tag(tags::TIFFTAG_BITSPERSAMPLE).unwrap().clone(),
+            TagValue::Short(Vec::new()),
+        ),
+        (
+            reg.field_with_tag(tags::TIFFTAG_SAMPLEFORMAT).unwrap().clone(),
+            TagValue::Short(Vec::new()),
+        ),
+        (
+            reg.field_with_tag(tags::TIFFTAG_XMLPACKET).unwrap().clone(),
+            TagValue::Byte(vec![0, 0]),
+        ),
+    ];
+    let mut out_es = String::new();
+    let es_refs: Vec<(&FieldDescriptor, &TagValue)> =
+        empty_shorts.iter().map(|(d, v)| (d, v)).collect();
+    format_directory_fields(&mut out_es, es_refs, 0).expect("es");
+    assert!(out_es.contains("XMLPacket (XMP Metadata):\n\n"));
 }
 
 struct FailAfterWriter {
@@ -931,11 +1259,17 @@ fn test_format_directory_fields_write_error_propagation() {
         (tags::TIFFTAG_SAMPLEFORMAT, TagValue::Short(vec![SAMPLEFORMAT_UINT])),
         (tags::TIFFTAG_COMPRESSION, TagValue::Short(vec![COMPRESSION_NONE])),
         (tags::TIFFTAG_PHOTOMETRIC, TagValue::Short(vec![PHOTOMETRIC_RGB])),
+        (tags::TIFFTAG_INKNAMES, TagValue::from_str_list(["A", "B"])),
+        (tags::TIFFTAG_NUMBEROFINKS, TagValue::Short(vec![2])),
         (tags::TIFFTAG_THRESHHOLDING, TagValue::Short(vec![THRESHHOLD_BILEVEL])),
         (tags::TIFFTAG_FILLORDER, TagValue::Short(vec![FILLORDER_MSB2LSB])),
         (tags::TIFFTAG_ORIENTATION, TagValue::Short(vec![ORIENTATION_TOPLEFT])),
         (tags::TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![3])),
         (tags::TIFFTAG_ROWSPERSTRIP, TagValue::Long(vec![16])),
+        (tags::TIFFTAG_MINSAMPLEVALUE, TagValue::Short(vec![0])),
+        (tags::TIFFTAG_MAXSAMPLEVALUE, TagValue::Short(vec![255])),
+        (tags::TIFFTAG_SMINSAMPLEVALUE, TagValue::Double(vec![0.0])),
+        (tags::TIFFTAG_SMAXSAMPLEVALUE, TagValue::Double(vec![1.0])),
         (tags::TIFFTAG_PLANARCONFIG, TagValue::Short(vec![PLANARCONFIG_CONTIG])),
         (tags::TIFFTAG_PAGENUMBER, TagValue::Short(vec![1, 2])),
         (tags::TIFFTAG_HALFTONEHINTS, TagValue::Short(vec![0, 255])),
@@ -944,8 +1278,17 @@ fn test_format_directory_fields_write_error_propagation() {
         (tags::TIFFTAG_EXTRASAMPLES, TagValue::Short(vec![EXTRASAMPLE_UNSPECIFIED])),
         (tags::TIFFTAG_PREDICTOR, TagValue::Short(vec![PREDICTOR_NONE])),
         (tags::TIFFTAG_COLORMAP, TagValue::Short(vec![1, 2, 3])),
+        (tags::TIFFTAG_REFERENCEBLACKWHITE, TagValue::Rational(vec![(0, 1), (1, 1)])),
         (tags::TIFFTAG_TRANSFERFUNCTION, TagValue::Short(vec![1, 2])),
         (tags::TIFFTAG_GRAYRESPONSECURVE, TagValue::Short(vec![3, 4])),
+        (tags::TIFFTAG_SUBIFD, TagValue::Ifd(vec![500])),
+        (tags::TIFFTAG_WHITEPOINT, TagValue::Rational(vec![(1, 3), (1, 3)])),
+        (tags::TIFFTAG_DOTRANGE, TagValue::Short(vec![0, 255])),
+        (tags::TIFFTAG_XMLPACKET, TagValue::Byte(b"<x/>\0".to_vec())),
+        (tags::TIFFTAG_RICHTIFFIPTC, TagValue::Undefined(vec![1])),
+        (tags::TIFFTAG_PHOTOSHOP, TagValue::Byte(vec![2])),
+        (tags::TIFFTAG_ICCPROFILE, TagValue::Undefined(vec![3])),
+        (tags::TIFFTAG_STONITS, TagValue::Double(vec![1.0])),
         (tags::TIFFTAG_STRIPOFFSETS, TagValue::Long(vec![100])),
         (tags::TIFFTAG_STRIPBYTECOUNTS, TagValue::Long(vec![50])),
         (tags::TIFFTAG_TILEOFFSETS, TagValue::Long(vec![200])),
@@ -967,11 +1310,47 @@ fn test_format_directory_fields_write_error_propagation() {
         | TIFFPRINT_JPEGACTABLES) as u32;
 
     for flags in [0u32, all_flags] {
+        let mut succeeded = false;
         for limit in 0..2000 {
             let mut w = FailAfterWriter { remaining: limit };
             if format_directory_fields(&mut w, refs.iter().copied(), flags).is_ok() {
+                succeeded = true;
                 break;
             }
         }
+        assert!(succeeded);
     }
+
+    // Exercise infinite RowsPerStrip and non-UTF8 XMLPacket write error propagation too.
+    let extra_err = [
+        (
+            reg.field_with_tag(tags::TIFFTAG_ROWSPERSTRIP).unwrap().clone(),
+            TagValue::Long(vec![u32::MAX]),
+        ),
+        (
+            reg.field_with_tag(tags::TIFFTAG_XMLPACKET).unwrap().clone(),
+            TagValue::Byte(vec![0xff, 0xfe]),
+        ),
+        (
+            reg.field_with_tag(tags::TIFFTAG_BITSPERSAMPLE).unwrap().clone(),
+            TagValue::Short(vec![5, 6]),
+        ),
+        (
+            reg.field_with_tag(tags::TIFFTAG_SAMPLEFORMAT).unwrap().clone(),
+            TagValue::Short(vec![SAMPLEFORMAT_UINT, SAMPLEFORMAT_INT]),
+        ),
+    ];
+    let extra_refs: Vec<(&FieldDescriptor, &TagValue)> =
+        extra_err.iter().map(|(d, v)| (d, v)).collect();
+    let mut w0 = FailAfterWriter { remaining: 0 };
+    assert!(format_directory_fields(&mut w0, extra_refs.iter().copied(), 0).is_err());
+    let mut succeeded = false;
+    for limit in 0..100 {
+        let mut w = FailAfterWriter { remaining: limit };
+        if format_directory_fields(&mut w, extra_refs.iter().copied(), 0).is_ok() {
+            succeeded = true;
+            break;
+        }
+    }
+    assert!(succeeded);
 }
