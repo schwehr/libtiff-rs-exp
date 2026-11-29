@@ -37,22 +37,21 @@ for p in sorted((root / "c_shim").glob("*")):
     if p.suffix in (".c", ".cpp", ".h"):
         targets.append(p)
 
-required = [
-    "Copyright (c) 1988-1997 Sam Leffler",
-    "Copyright (c) 1991-1997 Silicon Graphics, Inc.",
-    "Permission to use, copy, modify, distribute, and sell this software",
-    "THE SOFTWARE IS PROVIDED \"AS-IS\" AND WITHOUT WARRANTY OF ANY KIND",
-    "IN NO EVENT SHALL SAM LEFFLER OR SILICON GRAPHICS BE LIABLE",
-]
+license_norm = " ".join((root / "LICENSE").read_text(encoding="utf-8").split())
 
 failed = False
 for p in targets:
-    text = p.read_text(encoding="utf-8")
-    for req in required:
-        if req not in text:
-            print(f"ERROR: Missing full 3-paragraph license header in {p.relative_to(root)} (missing: {req})", file=sys.stderr)
-            failed = True
-            break
+    header_lines = []
+    for line in p.read_text(encoding="utf-8").splitlines()[:40]:
+        stripped = line.lstrip()
+        if stripped.startswith(("/*", "*/", "*", "//")):
+            stripped = stripped.lstrip("/*").rstrip("*/").strip()
+        if stripped:
+            header_lines.append(stripped)
+    header_norm = " ".join(" ".join(header_lines).split())
+    if license_norm not in header_norm:
+        print(f"ERROR: Missing exact full 3-paragraph license header in {p.relative_to(root)}", file=sys.stderr)
+        failed = True
 
 if failed:
     sys.exit(1)
