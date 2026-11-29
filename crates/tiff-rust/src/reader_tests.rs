@@ -27,14 +27,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use tiff_core::alloc::OpenOptions;
 use tiff_core::error::TiffError;
 use tiff_core::tags;
 use tiff_io::field::{FieldInfo, FieldRegistry, FIELD_CUSTOM};
 use tiff_io::header::Endian;
 use tiff_io::stream::{MemoryIo, VecDiagnosticHandler};
 use tiff_io::tag_value::TagValue;
-use tiff_rgba::{rgba_get_b, rgba_get_g, rgba_get_r, Orientation, RgbaDecodeMode};
+use tiff_rgba::{rgba_get_a, rgba_get_b, rgba_get_g, rgba_get_r, Orientation, RgbaDecodeMode};
 
 use super::*;
 use crate::writer::TiffWriter;
@@ -109,9 +108,9 @@ fn test_open_constructors_and_basic_accessors() {
     assert_eq!(r_file.samples_per_pixel(), 3);
     assert_eq!(r_file.compression(), Compression::Lzw);
     assert_eq!(r_file.photometric().unwrap(), Photometric::Rgb);
-    assert_eq!(r_file.planar_config().unwrap(), PlanarConfig::Contig);
+    assert_eq!(r_file.planar_config(), PlanarConfig::Contig);
     assert_eq!(r_file.sample_format(), SampleFormat::Uint);
-    assert_eq!(r_file.predictor().unwrap(), Predictor::Horizontal);
+    assert_eq!(r_file.predictor(), Predictor::Horizontal);
     assert_eq!(r_file.orientation().unwrap(), Orientation::TopLeft);
     assert!(!r_file.is_tiled());
     assert_eq!(r_file.tile_size(), None);
@@ -122,6 +121,13 @@ fn test_open_constructors_and_basic_accessors() {
     assert!(r_file.geometry().is_ok());
     assert!(r_file.directory_info().is_ok());
     assert!(r_file.geotiff_tags().is_empty());
+    assert_eq!(
+        r_file
+            .tag_defaulted(tags::TIFFTAG_ORIENTATION)
+            .unwrap()
+            .as_u16(),
+        Some(tags::ORIENTATION_TOPLEFT)
+    );
 
     let mut r_file_with =
         TiffReader::open_with(tmp.path(), TiffOpenConfig::new().with_lazy_striles(true)).unwrap();
@@ -347,23 +353,56 @@ fn test_rgba_modes_orientations_stop_on_error_and_limits() {
     let mut rt = TiffReader::from_vec(tiled_bytes.clone()).unwrap();
     assert!(rt.read_rgba_strip(0).is_err());
 
-    // 4. Memory allocation limit and compression bomb limit
-    let r_mem_limit = TiffReader::from_bytes_with(
+    // 4. Memory allocation limit and compression bomb limit (unconditional!)
+    let mut r_mem_limit = TiffReader::from_bytes_with(
         &tiled_bytes,
-        TiffOpenConfig::new().with_max_single_mem_alloc(64),
-    );
-    if let Ok(mut reader) = r_mem_limit {
-        assert!(matches!(
-            reader.read_image_bytes(),
-            Err(TiffError::AllocationLimitExceeded { .. })
-        ));
-        assert!(matches!(
-            reader.read_rgba(),
-            Err(TiffError::AllocationLimitExceeded { .. })
-        ));
-    }
+        TiffOpenConfig::new().with_max_single_mem_alloc(512),
+    )
+    .unwrap();
+    assert!(matches!(
+        r_mem_limit.read_image_bytes(),
+        Err(TiffError::AllocationLimitExceeded { .. })
+    ));
+    assert!(matches!(
+        r_mem_limit.read_rgba(),
+        Err(TiffError::AllocationLimitExceeded { .. })
+    ));
 
-    // 5. Missing tags & invalid orientation error paths
+    // Cumulative allocation tracking across out + tile_buf + internal pipe buffers
+    let mut r_cum_tight = TiffReader::from_bytes_with(
+        &tiled_bytes,
+        TiffOpenConfig::new().with_max_cumulated_mem_alloc(1024),
+    )
+    .unwrap();
+    assert!(matches!(
+        r_cum_tight.read_image_bytes(),
+        Err(TiffError::AllocationLimitExceeded { .. })
+    ));
+    let mut r_cum_ok = TiffReader::from_bytes_with(
+        &tiled_bytes,
+        TiffOpenConfig::new().with_max_cumulated_mem_alloc(2560),
+    )
+    .unwrap();
+    assert_eq!(r_cum_ok.read_image_bytes().unwrap().len(), 16 * 16 * 3);
+    // Tracker rolls back after read completes so repeating under exact budget still succeeds.
+    assert_eq!(r_cum_ok.read_image_bytes().unwrap().len(), 16 * 16 * 3);
+    let mut r_rgba_cum = TiffReader::from_bytes_with(
+        &tiled_bytes,
+        TiffOpenConfig::new().with_max_cumulated_mem_alloc(1200),
+    )
+    .unwrap();
+    assert!(matches!(
+        r_rgba_cum.read_rgba(),
+        Err(TiffError::AllocationLimitExceeded { .. })
+    ));
+
+    // 5. Missing tags, Unknown PlanarConfig/Predictor, BigTiff format(), invalid orientation
+    let mut w_big = TiffWriter::to_memory_bigtiff().unwrap();
+    w_big.configure_image(2, 2, 8, 1).unwrap();
+    w_big.write_image_bytes(&[1, 2, 3, 4]).unwrap();
+    let r_big = TiffReader::from_vec(w_big.finish_into_bytes().unwrap()).unwrap();
+    assert_eq!(r_big.format(), TiffFormat::BigTiff);
+
     let empty_pipe = tiff_codecs::TiffPipeline::from_document(
         tiff_io::TiffDocument::open(Box::new(MemoryIo::new("empty")), "w").unwrap(),
         tiff_codecs::CodecRegistry::new(),
@@ -372,6 +411,8 @@ fn test_rgba_modes_orientations_stop_on_error_and_limits() {
         pipe: empty_pipe,
         stop_on_error: true,
     };
+    assert!(r_empty.read_image_bytes().is_err());
+    assert!(checked_i32_coord(u32::MAX, "test").is_err());
     assert!(matches!(r_empty.width(), Err(TiffError::MissingTag { .. })));
     assert!(matches!(
         r_empty.height(),
@@ -381,6 +422,23 @@ fn test_rgba_modes_orientations_stop_on_error_and_limits() {
         r_empty.photometric(),
         Err(TiffError::MissingTag { .. })
     ));
+    r_empty
+        .pipe
+        .set_field(tags::TIFFTAG_PLANARCONFIG, TagValue::Short(vec![9]))
+        .unwrap();
+    assert_eq!(r_empty.planar_config(), PlanarConfig::Unknown(9));
+    r_empty
+        .pipe
+        .set_field(
+            tags::TIFFTAG_COMPRESSION,
+            TagValue::Short(vec![tags::COMPRESSION_LZW]),
+        )
+        .unwrap();
+    r_empty
+        .pipe
+        .set_field(tags::TIFFTAG_PREDICTOR, TagValue::Short(vec![34892]))
+        .unwrap();
+    assert_eq!(r_empty.predictor(), Predictor::Unknown(34892));
     r_empty
         .pipe
         .set_field(tags::TIFFTAG_ORIENTATION, TagValue::Short(vec![77]))
@@ -393,26 +451,113 @@ fn test_rgba_modes_orientations_stop_on_error_and_limits() {
         })
     ));
 
-    // 6. alloc_tracked_bytes & alloc_u32_raster overflow/OOM checks
-    assert!(matches!(
-        alloc_tracked_bytes(&OpenOptions::default(), usize::MAX, "test"),
-        Err(TiffError::IntegerOverflow { .. })
-    ));
-    assert!(matches!(
-        alloc_u32_raster(&OpenOptions::default(), u32::MAX, u32::MAX, "test"),
-        Err(TiffError::IntegerOverflow { .. })
-    ));
-    assert!(matches!(
-        alloc_u32_raster(&OpenOptions::default(), 1_000_000, 1_000_000, "test"),
-        Err(TiffError::OutOfMemory { .. })
-    ));
-
-    // 7. Read RGBA oriented BotLeft on RGB sample
+    // 6. Read RGBA oriented BotLeft on RGB sample + fields check
     let rgb_bytes = make_sample_rgb_bytes();
     let mut r_rgb = TiffReader::from_vec(rgb_bytes).unwrap();
     let bot_left = r_rgb.read_rgba_oriented(Orientation::BotLeft).unwrap();
+    assert_eq!(bot_left.orientation, Orientation::BotLeft);
+    assert_eq!(bot_left.valid_width, 4);
+    assert_eq!(bot_left.valid_height, 4);
+    assert!(bot_left.clean);
     assert_eq!(rgba_get_b(bot_left.pixels[0]), 128);
     assert_eq!(rgba_get_r(bot_left.pixels[0]), 10);
+
+    // 7. Edge-cropped TopLeft read_rgba_strip & read_rgba_tile + bounds checked before alloc
+    let mut w_edge_strip = TiffWriter::to_memory().unwrap();
+    w_edge_strip
+        .configure_image(5, 5, 8, 3)
+        .unwrap()
+        .set_rows_per_strip(3)
+        .unwrap();
+    let mut edge_strip_rgb = Vec::with_capacity(5 * 5 * 3);
+    for y in 0..5u8 {
+        for x in 0..5u8 {
+            edge_strip_rgb.extend_from_slice(&[x * 40 + 10, y * 40 + 20, x + y]);
+        }
+    }
+    w_edge_strip.write_image_bytes(&edge_strip_rgb).unwrap();
+    let edge_strip_bytes = w_edge_strip.finish_into_bytes().unwrap();
+
+    let mut r_es = TiffReader::from_bytes(&edge_strip_bytes).unwrap();
+    let es_tail = r_es.read_rgba_strip(3).unwrap();
+    assert_eq!(es_tail.width, 5);
+    assert_eq!(es_tail.height, 2);
+    assert_eq!(es_tail.valid_width, 5);
+    assert_eq!(es_tail.valid_height, 2);
+    assert_eq!(es_tail.orientation, Orientation::TopLeft);
+    assert!(es_tail.clean);
+    // Row 3 col 0 -> (10, 140, 3), Row 4 col 4 -> (170, 180, 8)
+    assert_eq!(rgba_get_r(es_tail.pixels[0]), 10);
+    assert_eq!(rgba_get_g(es_tail.pixels[0]), 140);
+    assert_eq!(rgba_get_a(es_tail.pixels[0]), 255);
+    assert_eq!(rgba_get_r(es_tail.pixels[9]), 170);
+    assert_eq!(rgba_get_g(es_tail.pixels[9]), 180);
+
+    let es_bl = r_es
+        .read_rgba_strip_oriented(3, Orientation::BotLeft)
+        .unwrap();
+    assert_eq!(es_bl.orientation, Orientation::BotLeft);
+    assert_eq!(rgba_get_g(es_bl.pixels[0]), 180);
+
+    // Non-square edge-clipped tiled image (20x18 RGB with 16x16 tiles) + read_rgba_tile TopLeft crop
+    let mut w_ns_tile = TiffWriter::to_memory().unwrap();
+    w_ns_tile
+        .configure_image(20, 18, 8, 3)
+        .unwrap()
+        .set_tile_dimensions(16, 16)
+        .unwrap();
+    let mut ns_tile_rgb = Vec::with_capacity(20 * 18 * 3);
+    for y in 0..18u8 {
+        for x in 0..20u8 {
+            ns_tile_rgb.extend_from_slice(&[x * 10 + 1, y * 10 + 2, x ^ y]);
+        }
+    }
+    w_ns_tile.write_image_bytes(&ns_tile_rgb).unwrap();
+    let ns_tile_bytes = w_ns_tile.finish_into_bytes().unwrap();
+
+    let mut r_ns = TiffReader::from_bytes(&ns_tile_bytes).unwrap();
+    assert_eq!(r_ns.read_image_bytes().unwrap(), ns_tile_rgb);
+    let corner_tile = r_ns.read_rgba_tile(16, 16).unwrap();
+    assert_eq!(corner_tile.width, 4);
+    assert_eq!(corner_tile.height, 2);
+    assert_eq!(corner_tile.valid_width, 4);
+    assert_eq!(corner_tile.valid_height, 2);
+    assert_eq!(corner_tile.orientation, Orientation::TopLeft);
+    assert_eq!(corner_tile.pixels.len(), 8);
+    // (16, 16) -> (161, 162, 0), (19, 17) -> (191, 172, 2)
+    assert_eq!(rgba_get_r(corner_tile.pixels[0]), 161);
+    assert_eq!(rgba_get_g(corner_tile.pixels[0]), 162);
+    assert_eq!(rgba_get_r(corner_tile.pixels[7]), 191);
+    assert_eq!(rgba_get_g(corner_tile.pixels[7]), 172);
+    let corner_bl = r_ns
+        .read_rgba_tile_oriented(16, 16, Orientation::BotLeft)
+        .unwrap();
+    assert_eq!(rgba_get_g(corner_bl.pixels[0]), 172);
+    assert_eq!(rgba_get_r(corner_bl.pixels[0]), 161);
+
+    // Corrupt strip with stop_on_error = false propagates clean = false to read_rgba_strip
+    let mut r_corrupt_strip = TiffReader::from_bytes_with(
+        &corrupt_bytes,
+        TiffOpenConfig::new().with_stop_on_error(false),
+    )
+    .unwrap();
+    let bad_strip_rgba = r_corrupt_strip.read_rgba_strip(2).unwrap();
+    assert!(!bad_strip_rgba.clean);
+
+    // Invalid bounds/alignment must fail with InvalidArgument BEFORE raster allocation limit
+    let mut r_precheck = TiffReader::from_bytes_with(
+        &ns_tile_bytes,
+        TiffOpenConfig::new().with_max_single_mem_alloc(512),
+    )
+    .unwrap();
+    assert!(matches!(
+        r_precheck.read_rgba_tile(1, 0),
+        Err(TiffError::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        r_precheck.read_rgba_tile(0, 0),
+        Err(TiffError::AllocationLimitExceeded { .. })
+    ));
 
     // 8. Additional open/header/rgba/tiled error paths
     let missing_path = TempTiffPath::new("does_not_exist");
@@ -484,6 +629,10 @@ fn test_rgba_modes_orientations_stop_on_error_and_limits() {
     let mask_bytes = w_mask.finish_into_bytes().unwrap();
     let mut r_mask = TiffReader::from_vec(mask_bytes).unwrap();
     assert!(matches!(r_mask.read_rgba(), Err(TiffError::Unsupported(_))));
+    assert!(matches!(
+        r_mask.read_rgba_status(Orientation::TopLeft),
+        Err(TiffError::Unsupported(_))
+    ));
 
     // read_image_bytes fails on corrupt tiled chunk and separate multi-plane
     let mut w_bad_tile = TiffWriter::to_memory().unwrap();
@@ -544,19 +693,54 @@ fn test_rgba_modes_orientations_stop_on_error_and_limits() {
         .read_custom_directory(999_999, &FieldRegistry::empty())
         .is_err());
 
-    // Corrupt second IFD link fails directory_count / read_image_bytes
+    // Separate multi-plane strip & tiled roundtrips + sub-byte non-square tiled + short strip err
     let mut w_sep = TiffWriter::to_memory().unwrap();
     w_sep
-        .configure_image(4, 2, 8, 3)
+        .configure_image(5, 3, 8, 3)
         .unwrap()
         .set_planar_config(PlanarConfig::Separate)
+        .unwrap()
+        .set_rows_per_strip(2)
         .unwrap();
-    w_sep.write_strip(0, &[1u8; 8]).unwrap();
-    w_sep.write_strip(1, &[2u8; 8]).unwrap();
-    w_sep.write_strip(2, &[3u8; 8]).unwrap();
+    let sep_strip_data: Vec<u8> = (0u8..45).collect();
+    w_sep.write_image_bytes(&sep_strip_data).unwrap();
     let mut r_sep = TiffReader::from_vec(w_sep.finish_into_bytes().unwrap()).unwrap();
-    assert!(matches!(
-        r_sep.read_image_bytes(),
-        Err(TiffError::Unsupported(_))
-    ));
+    assert_eq!(r_sep.read_image_bytes().unwrap(), sep_strip_data);
+
+    let mut w_sep_tile = TiffWriter::to_memory().unwrap();
+    w_sep_tile
+        .configure_image(20, 18, 8, 3)
+        .unwrap()
+        .set_planar_config(PlanarConfig::Separate)
+        .unwrap()
+        .set_tile_dimensions(16, 16)
+        .unwrap();
+    let sep_tile_data: Vec<u8> = (0..(20 * 18 * 3)).map(|i| (i % 251) as u8).collect();
+    w_sep_tile.write_image_bytes(&sep_tile_data).unwrap();
+    let mut r_sep_tile = TiffReader::from_vec(w_sep_tile.finish_into_bytes().unwrap()).unwrap();
+    assert_eq!(r_sep_tile.read_image_bytes().unwrap(), sep_tile_data);
+
+    // Sub-byte 4-bit edge-clipped non-square tiled roundtrip (21x19, tiles 16x16 -> row_bytes = 11)
+    let mut w_sub4 = TiffWriter::to_memory().unwrap();
+    w_sub4
+        .configure_image(21, 19, 4, 1)
+        .unwrap()
+        .set_tile_dimensions(16, 16)
+        .unwrap();
+    let sub4_data: Vec<u8> = (0..(19 * 11)).map(|i| (i * 17) as u8).collect();
+    w_sub4.write_image_bytes(&sub4_data).unwrap();
+    let mut r_sub4 = TiffReader::from_vec(w_sub4.finish_into_bytes().unwrap()).unwrap();
+    assert_eq!(r_sub4.read_image_bytes().unwrap(), sub4_data);
+
+    // Unexpected short strip cleanly fails instead of shifting subsequent rows
+    let mut w_short = TiffWriter::to_memory().unwrap();
+    w_short
+        .configure_image(4, 4, 8, 1)
+        .unwrap()
+        .set_rows_per_strip(2)
+        .unwrap();
+    w_short.write_raw_strip(0, &[1, 2, 3]).unwrap();
+    w_short.write_raw_strip(1, &[9; 8]).unwrap();
+    let mut r_short = TiffReader::from_vec(w_short.finish_into_bytes().unwrap()).unwrap();
+    assert!(r_short.read_image_bytes().is_err());
 }

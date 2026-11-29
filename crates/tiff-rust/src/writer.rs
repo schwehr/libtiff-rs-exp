@@ -37,10 +37,10 @@ use tiff_io::stream::{FileIo, MemoryIo, OpenAccess, TiffIo};
 use tiff_io::tag_value::TagValue;
 use tiff_rgba::Orientation;
 
-use crate::metadata::{ContigImageLayout, GeoTiffTags};
+use crate::metadata::{decode_samples_per_pixel, GeoTiffTags, ImageByteLayout};
 use crate::types::{
-    open_pipeline, Compression, Photometric, PlanarConfig, Predictor, SampleFormat, TiffFormat,
-    TiffOpenConfig,
+    open_pipeline, with_tracked_scratch, Compression, Photometric, PlanarConfig, Predictor,
+    SampleFormat, TiffFormat, TiffOpenConfig,
 };
 
 #[cfg(test)]
@@ -93,6 +93,12 @@ impl TiffIo for SharedMemoryIo {
 
 /// Ergonomic safe writer for TIFF, BigTIFF, COG, and GeoTIFF files and streams.
 ///
+/// For Cloud Optimized GeoTIFF (COG) layouts where tile/strip offset and byte-count arrays are
+/// placed immediately after the IFD header ahead of image chunks, call
+/// [`Self::defer_strile_array_writing`] before [`Self::checkpoint_directory`], write image chunks
+/// (and any child overview `SubIFD`s via [`Self::create_subifds`]), and finalize the deferred
+/// placeholders with [`Self::force_strile_array_writing`].
+///
 /// # Example
 ///
 /// ```rust
@@ -112,6 +118,25 @@ impl TiffIo for SharedMemoryIo {
 pub struct TiffWriter {
     pipe: TiffPipeline,
     memory_sink: Option<Arc<Mutex<MemoryIo>>>,
+    auto_extra_samples: bool,
+}
+
+const fn default_color_channels(photometric: Photometric) -> Option<u16> {
+    match photometric {
+        Photometric::MinIsWhite
+        | Photometric::MinIsBlack
+        | Photometric::Palette
+        | Photometric::Mask
+        | Photometric::LogL => Some(1),
+        Photometric::Rgb
+        | Photometric::YCbCr
+        | Photometric::CieLab
+        | Photometric::IccLab
+        | Photometric::ItuLab
+        | Photometric::LogLuv => Some(3),
+        Photometric::Separated => Some(4),
+        Photometric::Custom(_) => None,
+    }
 }
 
 /// Alias for [`TiffWriter`].
@@ -167,6 +192,7 @@ impl TiffWriter {
         Ok(Self {
             pipe,
             memory_sink: None,
+            auto_extra_samples: false,
         })
     }
 
@@ -194,6 +220,7 @@ impl TiffWriter {
         Ok(Self {
             pipe,
             memory_sink: Some(sink),
+            auto_extra_samples: false,
         })
     }
 
@@ -222,6 +249,7 @@ impl TiffWriter {
         Ok(Self {
             pipe,
             memory_sink: None,
+            auto_extra_samples: false,
         })
     }
 
@@ -244,7 +272,9 @@ impl TiffWriter {
     }
 
     /// Configures core image dimensions, sample bit depth, sample count, and default
-    /// [`Photometric`] (`MinIsBlack` for 1 channel, `Rgb` for 3+ channels) + [`PlanarConfig::Contig`].
+    /// [`Photometric`] (`MinIsBlack` for 1-2 channels, `Rgb` for 3+ channels),
+    /// [`PlanarConfig::Contig`], and default `ExtraSamples` (`EXTRASAMPLE_UNASSALPHA`) when
+    /// `samples_per_pixel` exceeds the photometric's color channel count and `ExtraSamples` is unset.
     pub fn configure_image(
         &mut self,
         width: u32,
@@ -255,7 +285,7 @@ impl TiffWriter {
         if width == 0 || height == 0 || bits_per_sample == 0 || samples_per_pixel == 0 {
             return Err(TiffError::invalid_argument(
                 "TiffWriter::configure_image",
-                "Image dimensions, bit depth, and samples per pixel must be non-zero in %s",
+                "Image dimensions, bit depth, and samples per pixel must be non-zero",
             ));
         }
         self.set_fields([
@@ -279,6 +309,9 @@ impl TiffWriter {
         } else {
             Photometric::MinIsBlack
         };
+        if self.tag(tags::TIFFTAG_EXTRASAMPLES).is_none() {
+            self.auto_extra_samples = true;
+        }
         self.set_photometric(default_photo)
     }
 
@@ -298,6 +331,22 @@ impl TiffWriter {
             tags::TIFFTAG_PHOTOMETRIC,
             TagValue::Short(vec![photometric.as_u16()]),
         )?;
+        if self.auto_extra_samples || self.tag(tags::TIFFTAG_EXTRASAMPLES).is_none() {
+            let spp = decode_samples_per_pixel(&self.pipe);
+            let extra = default_color_channels(photometric)
+                .map(|channels| spp.saturating_sub(channels))
+                .unwrap_or(0);
+            if extra > 0 {
+                let mut vals = vec![tags::EXTRASAMPLE_UNSPECIFIED; usize::from(extra)];
+                vals[0] = tags::EXTRASAMPLE_UNASSALPHA;
+                self.pipe
+                    .set_field(tags::TIFFTAG_EXTRASAMPLES, TagValue::Short(vals))?;
+                self.auto_extra_samples = true;
+            } else if self.auto_extra_samples {
+                let _ = self.pipe.unset_field(tags::TIFFTAG_EXTRASAMPLES);
+                self.auto_extra_samples = false;
+            }
+        }
         Ok(self)
     }
 
@@ -329,12 +378,29 @@ impl TiffWriter {
         Ok(self)
     }
 
+    /// Explicitly sets `ExtraSamples` (`TIFFTAG_EXTRASAMPLES`), disabling automatic defaults for
+    /// the current directory.
+    pub fn set_extra_samples(&mut self, samples: &[u16]) -> TiffResult<&mut Self> {
+        if samples.is_empty() {
+            return Err(TiffError::invalid_argument(
+                "TiffWriter::set_extra_samples",
+                "ExtraSamples list must be non-empty",
+            ));
+        }
+        self.pipe.set_field(
+            tags::TIFFTAG_EXTRASAMPLES,
+            TagValue::Short(samples.to_vec()),
+        )?;
+        self.auto_extra_samples = false;
+        Ok(self)
+    }
+
     /// Sets `RowsPerStrip` (`TIFFTAG_ROWSPERSTRIP`), clearing any prior tile dimensions.
     pub fn set_rows_per_strip(&mut self, rows: u32) -> TiffResult<&mut Self> {
         if rows == 0 {
             return Err(TiffError::invalid_argument(
                 "TiffWriter::set_rows_per_strip",
-                "RowsPerStrip must be non-zero in %s",
+                "RowsPerStrip must be non-zero",
             ));
         }
         let _ = self.pipe.unset_field(tags::TIFFTAG_TILEWIDTH);
@@ -349,7 +415,7 @@ impl TiffWriter {
         if width == 0 || length == 0 {
             return Err(TiffError::invalid_argument(
                 "TiffWriter::set_tile_dimensions",
-                "Tile dimensions must be non-zero in %s",
+                "Tile dimensions must be non-zero",
             ));
         }
         let _ = self.pipe.unset_field(tags::TIFFTAG_ROWSPERSTRIP);
@@ -380,11 +446,17 @@ impl TiffWriter {
     /// Sets an arbitrary TIFF tag or codec pseudo-tag on the current directory.
     pub fn set_tag(&mut self, tag: u32, val: TagValue) -> TiffResult<&mut Self> {
         self.pipe.set_field(tag, val)?;
+        if tag == tags::TIFFTAG_EXTRASAMPLES {
+            self.auto_extra_samples = false;
+        }
         Ok(self)
     }
 
     /// Removes `tag` from the current directory, returning `true` if it was present.
     pub fn unset_tag(&mut self, tag: u32) -> bool {
+        if tag == tags::TIFFTAG_EXTRASAMPLES {
+            self.auto_extra_samples = false;
+        }
         self.pipe.unset_field(tag)
     }
 
@@ -397,7 +469,7 @@ impl TiffWriter {
         if count == 0 {
             return Err(TiffError::invalid_argument(
                 "TiffWriter::create_subifds",
-                "SubIFD count must be non-zero in %s",
+                "SubIFD count must be non-zero",
             ));
         }
         self.pipe.set_field(
@@ -419,7 +491,9 @@ impl TiffWriter {
 
     /// Flushes data and writes the active IFD (`TIFFWriteDirectory`), resetting state for the next IFD.
     pub fn write_directory(&mut self) -> TiffResult<()> {
-        self.pipe.write_directory()
+        self.pipe.write_directory()?;
+        self.auto_extra_samples = false;
+        Ok(())
     }
 
     /// Flushes data and writes/updates the active IFD without clearing it (`TIFFCheckpointDirectory`).
@@ -429,7 +503,9 @@ impl TiffWriter {
 
     /// Flushes data and rewrites the active main-chain IFD (`TIFFRewriteDirectory`).
     pub fn rewrite_directory(&mut self) -> TiffResult<()> {
-        self.pipe.rewrite_directory()
+        self.pipe.rewrite_directory()?;
+        self.auto_extra_samples = false;
+        Ok(())
     }
 
     /// Rewrites a single existing tag on disk for the current directory (`_TIFFRewriteField`).
@@ -448,6 +524,7 @@ impl TiffWriter {
     ) -> TiffResult<&mut Self> {
         let doc = self.pipe.doc_mut()?;
         f(doc)?;
+        self.auto_extra_samples = false;
         Ok(self)
     }
 
@@ -476,29 +553,38 @@ impl TiffWriter {
         self.pipe.doc_mut()?.write_custom_directory()
     }
 
-    /// Enables COG deferred strile placeholder writing on the current directory.
+    /// Enables COG deferred strile offset/byte-count placeholder writing on the current
+    /// directory (`TIFFDeferStrileArrayWriting`).
+    ///
+    /// Call before checkpointing (`checkpoint_directory`) or writing the IFD so that strile array
+    /// space is reserved right after the IFD, then call [`Self::force_strile_array_writing`] after
+    /// chunk data is written to patch the deferred strile arrays in place.
     pub fn defer_strile_array_writing(&mut self) -> TiffResult<&mut Self> {
         self.pipe.defer_strile_array_writing()?;
         Ok(self)
     }
 
-    /// Flushes buffered data and writes/patches deferred strile arrays onto disk.
+    /// Flushes buffered data and writes/patches deferred strile arrays onto disk
+    /// (`TIFFForceStrileArrayWriting`).
     pub fn force_strile_array_writing(&mut self) -> TiffResult<()> {
         self.pipe.force_strile_array_writing()
     }
 
     /// Jumps to zero-based main-chain directory `idx` (useful in `"r+"` read-write mode).
     pub fn seek_directory(&mut self, idx: u32) -> TiffResult<bool> {
+        self.auto_extra_samples = false;
         self.pipe.set_directory(idx)
     }
 
     /// Advances to the next directory in `"r+"` read-write mode.
     pub fn next_directory(&mut self) -> TiffResult<bool> {
+        self.auto_extra_samples = false;
         self.pipe.read_directory()
     }
 
     /// Loads an arbitrary IFD or `SubIFD` at `offset` in `"r+"` mode.
     pub fn set_sub_directory(&mut self, offset: u64) -> TiffResult<()> {
+        self.auto_extra_samples = false;
         self.pipe.set_sub_directory(offset)
     }
 
@@ -568,11 +654,17 @@ impl TiffWriter {
         self.pipe.write_raw_tile(tile, data)
     }
 
-    /// Splits a contiguous or single-plane row-major image buffer `buf` into strips or tiles and
-    /// writes every chunk for the current directory.
+    /// Writes a row-major byte buffer into strips or tiles for the current directory.
+    ///
+    /// For [`PlanarConfig::Contig`] images, `buf` must have tightly packed `row_bytes * height`
+    /// bytes. For [`PlanarConfig::Separate`] images, `buf` must supply concatenated plane-major
+    /// slices (`plane0 | plane1 | ...`).
+    ///
+    /// When writing strips and `RowsPerStrip` is not explicitly set, `RowsPerStrip` defaults to
+    /// [`TiffPipeline::default_strip_size`](tiff_codecs::TiffPipeline::default_strip_size)`(0)`.
     pub fn write_image_bytes(&mut self, buf: &[u8]) -> TiffResult<()> {
         const MOD: &str = "TiffWriter::write_image_bytes";
-        let layout = ContigImageLayout::from_pipeline(&self.pipe, MOD)?;
+        let mut layout = ImageByteLayout::from_pipeline(&self.pipe, MOD)?;
         if buf.len() != layout.total_bytes {
             return Err(TiffError::Diagnostic(Diagnostic::error(
                 MOD,
@@ -585,39 +677,53 @@ impl TiffWriter {
         }
 
         if !layout.is_tiled {
-            let n_strips = self.pipe.number_of_strips()?;
-            let mut pos = 0usize;
-            for strip in 0..n_strips {
-                let start_row = strip.saturating_mul(layout.rows_per_strip);
-                let rows = layout
-                    .height
-                    .saturating_sub(start_row)
-                    .min(layout.rows_per_strip);
-                let chunk_len = (rows as usize) * layout.row_bytes;
+            if self.pipe.get_field(tags::TIFFTAG_ROWSPERSTRIP).is_none() {
+                let rps = self.pipe.default_strip_size(0)?;
                 self.pipe
-                    .write_encoded_strip(strip, &buf[pos..pos + chunk_len])?;
-                pos += chunk_len;
+                    .set_field(tags::TIFFTAG_ROWSPERSTRIP, TagValue::Long(vec![rps]))?;
+                layout = ImageByteLayout::from_pipeline(&self.pipe, MOD)?;
+            }
+            for plane in 0..layout.planes {
+                for strip_in_plane in 0..layout.strips_per_plane {
+                    let (strip, pos, chunk_len) = layout.strip_params(plane, strip_in_plane);
+                    self.pipe
+                        .write_encoded_strip(strip, &buf[pos..pos + chunk_len])?;
+                }
             }
             return Ok(());
         }
 
-        let (tiles_across, tiles_down) = layout.tile_grid();
-        let mut tile_buf = vec![0u8; layout.tile_total_bytes];
-        for ty in 0..tiles_down {
-            for tx in 0..tiles_across {
-                let tile = ty * tiles_across + tx;
-                tile_buf.fill(0);
-                let (img_col_byte, valid_row_bytes, y0, valid_h) = layout.tile_copy_bounds(tx, ty);
-                for r in 0..valid_h {
-                    let src_off = (y0 + r) * layout.row_bytes + img_col_byte;
-                    let dst_off = r * layout.tile_row_bytes;
-                    tile_buf[dst_off..dst_off + valid_row_bytes]
-                        .copy_from_slice(&buf[src_off..src_off + valid_row_bytes]);
+        with_tracked_scratch(
+            &mut self.pipe,
+            layout.tile_total_bytes,
+            MOD,
+            |pipe, tile_buf| {
+                for plane in 0..layout.planes {
+                    let plane_off = layout.plane_offset(plane);
+                    for ty in 0..layout.tiles_down {
+                        for tx in 0..layout.tiles_across {
+                            let tile = layout.tile_index(plane, tx, ty);
+                            let bounds = layout.tile_copy_bounds(tx, ty);
+                            if bounds.is_edge {
+                                tile_buf.fill(0);
+                            }
+                            for r in 0..bounds.valid_h {
+                                let src_off = plane_off
+                                    + (bounds.y0 + r) * layout.row_bytes
+                                    + bounds.img_col_byte;
+                                let dst_off = r * layout.tile_row_bytes;
+                                tile_buf[dst_off..dst_off + bounds.valid_row_bytes]
+                                    .copy_from_slice(
+                                        &buf[src_off..src_off + bounds.valid_row_bytes],
+                                    );
+                            }
+                            pipe.write_encoded_tile(tile, tile_buf)?;
+                        }
+                    }
                 }
-                self.pipe.write_encoded_tile(tile, &tile_buf)?;
-            }
-        }
-        Ok(())
+                Ok(())
+            },
+        )
     }
 
     /// Flushes any dirty directory metadata and underlying I/O buffers and finishes writing.
@@ -632,7 +738,7 @@ impl TiffWriter {
         let Some(sink) = self.memory_sink.take() else {
             return Err(TiffError::invalid_argument(
                 "TiffWriter::finish_into_bytes",
-                "Writer was not created with TiffWriter::to_memory in %s",
+                "Writer was not created with TiffWriter::to_memory",
             ));
         };
         self.pipe.flush()?;

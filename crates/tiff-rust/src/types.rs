@@ -28,13 +28,13 @@ use std::fmt;
 use std::sync::Arc;
 
 use tiff_codecs::{CodecRegistry, CompressionBombGuard, TiffPipeline};
-use tiff_core::alloc::OpenOptions;
+use tiff_core::alloc::{AllocTracker, OpenOptions};
 use tiff_core::error::{TiffError, TiffResult};
 use tiff_core::tags;
 use tiff_io::directory::TiffDocument;
 use tiff_io::header::Endian;
 use tiff_io::stream::{DiagnosticHandler, NoopDiagnosticHandler, TiffIo};
-use tiff_rgba::{rgba_get_a, rgba_get_b, rgba_get_g, rgba_get_r};
+use tiff_rgba::Orientation;
 
 #[cfg(test)]
 #[path = "types_tests.rs"]
@@ -249,42 +249,42 @@ impl From<Photometric> for u16 {
 }
 
 /// Planar sample storage configuration (`TIFFTAG_PLANARCONFIG`, tag 284).
-#[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PlanarConfig {
     /// Interleaved pixel samples in a single plane (`PLANARCONFIG_CONTIG`, 1).
     #[default]
-    Contig = tags::PLANARCONFIG_CONTIG,
+    Contig,
     /// Separate planes per color component (`PLANARCONFIG_SEPARATE`, 2).
-    Separate = tags::PLANARCONFIG_SEPARATE,
+    Separate,
+    /// Any other numeric planar configuration value.
+    Unknown(u16),
 }
 
 impl PlanarConfig {
-    /// Converts a raw `PlanarConfiguration` tag value (`1` or `2`).
+    /// Converts a raw `PlanarConfiguration` tag value into [`PlanarConfig`].
     #[must_use]
-    pub const fn from_u16(value: u16) -> Option<Self> {
+    pub const fn from_u16(value: u16) -> Self {
         match value {
-            tags::PLANARCONFIG_CONTIG => Some(Self::Contig),
-            tags::PLANARCONFIG_SEPARATE => Some(Self::Separate),
-            _ => None,
+            tags::PLANARCONFIG_CONTIG => Self::Contig,
+            tags::PLANARCONFIG_SEPARATE => Self::Separate,
+            other => Self::Unknown(other),
         }
     }
 
     /// Returns the raw 16-bit TIFF planar configuration code.
     #[must_use]
     pub const fn as_u16(self) -> u16 {
-        self as u16
+        match self {
+            Self::Contig => tags::PLANARCONFIG_CONTIG,
+            Self::Separate => tags::PLANARCONFIG_SEPARATE,
+            Self::Unknown(v) => v,
+        }
     }
 }
 
-impl TryFrom<u16> for PlanarConfig {
-    type Error = TiffError;
-
-    fn try_from(value: u16) -> Result<Self, Self::Error> {
-        Self::from_u16(value).ok_or_else(|| TiffError::InvalidTagValue {
-            tag: tags::TIFFTAG_PLANARCONFIG,
-            message: format!("Invalid PlanarConfiguration {value}"),
-        })
+impl From<u16> for PlanarConfig {
+    fn from(value: u16) -> Self {
+        Self::from_u16(value)
     }
 }
 
@@ -295,45 +295,46 @@ impl From<PlanarConfig> for u16 {
 }
 
 /// Compression predictor scheme (`TIFFTAG_PREDICTOR`, tag 317).
-#[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Predictor {
     /// No prediction scheme (`PREDICTOR_NONE`, 1).
     #[default]
-    None = tags::PREDICTOR_NONE,
+    None,
     /// Horizontal integer differencing (`PREDICTOR_HORIZONTAL`, 2).
-    Horizontal = tags::PREDICTOR_HORIZONTAL,
+    Horizontal,
     /// Floating-point byte shuffling predictor (`PREDICTOR_FLOATINGPOINT`, 3).
-    FloatingPoint = tags::PREDICTOR_FLOATINGPOINT,
+    FloatingPoint,
+    /// Any other numeric predictor code (such as DNG predictors `34892..=34894`).
+    Unknown(u16),
 }
 
 impl Predictor {
-    /// Converts a raw `Predictor` tag value (`1`, `2`, or `3`).
+    /// Converts a raw `Predictor` tag value into [`Predictor`].
     #[must_use]
-    pub const fn from_u16(value: u16) -> Option<Self> {
+    pub const fn from_u16(value: u16) -> Self {
         match value {
-            tags::PREDICTOR_NONE => Some(Self::None),
-            tags::PREDICTOR_HORIZONTAL => Some(Self::Horizontal),
-            tags::PREDICTOR_FLOATINGPOINT => Some(Self::FloatingPoint),
-            _ => None,
+            tags::PREDICTOR_NONE => Self::None,
+            tags::PREDICTOR_HORIZONTAL => Self::Horizontal,
+            tags::PREDICTOR_FLOATINGPOINT => Self::FloatingPoint,
+            other => Self::Unknown(other),
         }
     }
 
     /// Returns the raw 16-bit TIFF predictor code.
     #[must_use]
     pub const fn as_u16(self) -> u16 {
-        self as u16
+        match self {
+            Self::None => tags::PREDICTOR_NONE,
+            Self::Horizontal => tags::PREDICTOR_HORIZONTAL,
+            Self::FloatingPoint => tags::PREDICTOR_FLOATINGPOINT,
+            Self::Unknown(v) => v,
+        }
     }
 }
 
-impl TryFrom<u16> for Predictor {
-    type Error = TiffError;
-
-    fn try_from(value: u16) -> Result<Self, Self::Error> {
-        Self::from_u16(value).ok_or_else(|| TiffError::InvalidTagValue {
-            tag: tags::TIFFTAG_PREDICTOR,
-            message: format!("Invalid Predictor {value}"),
-        })
+impl From<u16> for Predictor {
+    fn from(value: u16) -> Self {
+        Self::from_u16(value)
     }
 }
 
@@ -659,6 +660,13 @@ impl TiffOpenConfig {
     }
 
     /// Builds a canonical LibTIFF mode string for the given base access (`"r"`, `"r+"`, `"w"`, `"a"`).
+    ///
+    /// Note on `'O'` (`lazy_striles`) vs `'D'` (`defer_striles`):
+    /// - For read-only `"r"`, `'O'` already implies deferred strile array loading (`defer_strile_load`)
+    ///   in `OpenMode::parse`, so when both `lazy_striles` and `defer_striles` are set, `'O'`
+    ///   supersedes `'D'`.
+    /// - For writable modes (`"r+"`, `"w"`, `"a"`), `'O'` does not apply (`lazy_striles` is ignored)
+    ///   and `'D'` enables deferred strile placeholder writing when `defer_striles` is set.
     #[must_use]
     pub fn mode_string(&self, base_access: &str) -> String {
         let mut mode = String::from(base_access);
@@ -679,6 +687,7 @@ impl TiffOpenConfig {
                 mode.push('c');
             }
             if self.lazy_striles {
+                // `'O'` already implies deferred strile loading (`'D'`).
                 mode.push('O');
             } else if self.defer_striles {
                 mode.push('D');
@@ -729,30 +738,96 @@ pub(crate) fn checked_usize(val: u64, module: &str) -> TiffResult<usize> {
     Ok(val as usize)
 }
 
+pub(crate) struct TrackedBuf<T> {
+    pub buf: Vec<T>,
+    pub tracked: usize,
+}
+
+impl<T: Default + Clone> TrackedBuf<T> {
+    pub(crate) fn alloc_zeroed(
+        tracker: &mut AllocTracker,
+        len: usize,
+        module: &str,
+    ) -> TiffResult<Self> {
+        let mut buf = Vec::new();
+        let tracked = tracker.try_reserve_vec(&mut buf, len, module)?;
+        buf.resize(len, T::default());
+        Ok(Self { buf, tracked })
+    }
+
+    pub(crate) fn release(self, tracker: &mut AllocTracker) {
+        tracker.record_free(self.tracked);
+    }
+
+    pub(crate) fn into_vec(self, tracker: &mut AllocTracker) -> Vec<T> {
+        tracker.record_free(self.tracked);
+        self.buf
+    }
+}
+
+pub(crate) fn with_tracked_buf<T: Default + Clone, R>(
+    pipe: &mut TiffPipeline,
+    len: usize,
+    module: &str,
+    f: impl FnOnce(&mut TiffPipeline, &mut [T]) -> TiffResult<R>,
+) -> TiffResult<(Vec<T>, R)> {
+    let mut tb = TrackedBuf::<T>::alloc_zeroed(pipe.tracker_mut(), len, module)?;
+    let res = f(pipe, &mut tb.buf);
+    match res {
+        Ok(val) => Ok((tb.into_vec(pipe.tracker_mut()), val)),
+        Err(err) => {
+            tb.release(pipe.tracker_mut());
+            Err(err)
+        }
+    }
+}
+
+pub(crate) fn with_tracked_scratch<T: Default + Clone, R>(
+    pipe: &mut TiffPipeline,
+    len: usize,
+    module: &str,
+    f: impl FnOnce(&mut TiffPipeline, &mut [T]) -> TiffResult<R>,
+) -> TiffResult<R> {
+    with_tracked_buf(pipe, len, module, f).map(|(_, val)| val)
+}
+
 /// Decoded RGBA image buffer storing packed ABGR `u32` pixels (matching LibTIFF `rgba_pack`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RgbaBuffer {
-    /// Image or region width in pixels.
+    /// Image or region buffer width in pixels.
     pub width: u32,
-    /// Image or region height in pixels.
+    /// Image or region buffer height in pixels.
     pub height: u32,
+    /// Valid decoded pixel width (`<= width`, trimmed on partial edge tiles).
+    pub valid_width: u32,
+    /// Valid decoded pixel height (`<= height`, trimmed on partial edge strips/tiles).
+    pub valid_height: u32,
+    /// Pixel orientation of `pixels` (e.g., [`Orientation::TopLeft`]).
+    pub orientation: Orientation,
+    /// `true` when decoding completed without non-fatal chunk errors (`stop_on_error = false`).
+    pub clean: bool,
     /// Packed ABGR `u32` pixels (`r | (g << 8) | (b << 16) | (a << 24)`).
     pub pixels: Vec<u32>,
+}
+
+impl Default for RgbaBuffer {
+    fn default() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            valid_width: 0,
+            valid_height: 0,
+            orientation: Orientation::TopLeft,
+            clean: true,
+            pixels: Vec::new(),
+        }
+    }
 }
 
 impl RgbaBuffer {
     /// Converts packed ABGR `u32` pixels into `[R, G, B, A]` byte order safely without `unsafe`.
     #[must_use]
-    pub fn as_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.pixels.len().saturating_mul(4));
-        for &px in &self.pixels {
-            out.extend_from_slice(&[
-                rgba_get_r(px),
-                rgba_get_g(px),
-                rgba_get_b(px),
-                rgba_get_a(px),
-            ]);
-        }
-        out
+    pub fn to_rgba8(&self) -> Vec<u8> {
+        self.pixels.iter().flat_map(|p| p.to_le_bytes()).collect()
     }
 }

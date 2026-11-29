@@ -64,7 +64,9 @@
 //! assert_eq!(rgba_get_r(rgba.pixels[0]), 255);
 //! assert_eq!(rgba_get_g(rgba.pixels[1]), 255);
 //! assert_eq!(rgba_get_b(rgba.pixels[2]), 255);
-//! assert_eq!(rgba.as_bytes().len(), 16);
+//! assert_eq!(rgba.to_rgba8().len(), 16);
+//! assert_eq!(rgba.orientation, Orientation::TopLeft);
+//! assert!(rgba.clean);
 //!
 //! let bot_left = reader.read_rgba_oriented(Orientation::BotLeft)?;
 //! assert_eq!(rgba_get_b(bot_left.pixels[0]), 255);
@@ -94,6 +96,11 @@
 //! let reader = TiffReader::from_vec(tiff_bytes)?;
 //! let parsed = reader.geotiff_tags();
 //! assert_eq!(parsed.pixel_scale(), Some(&[10.0, 10.0, 0.0][..]));
+//! assert_eq!(
+//!     parsed.geo_transform(),
+//!     Some([500_000.0, 10.0, 0.0, 4_500_000.0, 0.0, -10.0])
+//! );
+//! assert_eq!(parsed.geo_keys().count(), 1);
 //! assert_eq!(parsed.gdal_nodata(), Some("-9999"));
 //! assert_eq!(parsed.geo_ascii_params(), Some("WGS 84|"));
 //! # Ok::<(), tiff_rust::TiffError>(())
@@ -108,7 +115,7 @@ pub mod writer;
 #[path = "lib_tests.rs"]
 mod lib_tests;
 
-pub use metadata::{DirectoryInfo, GeoTiffTags};
+pub use metadata::{DirectoryInfo, GeoKey, GeoTiffTags};
 pub use reader::{TiffDecoder, TiffReader};
 pub use types::{
     Compression, Photometric, PlanarConfig, Predictor, RgbaBuffer, SampleFormat, TiffFormat,

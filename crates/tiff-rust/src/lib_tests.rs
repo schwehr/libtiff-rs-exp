@@ -80,9 +80,10 @@ fn test_all_compression_codecs_roundtrip_and_decode() {
     let bilevel_pixels = vec![0b1010_0101u8, 0b1100_0011, 0b1111_0000, 0b0000_1111]; // 16x2 1-bit
     let reg = CodecRegistry::new();
     for scheme in bilevel_schemes {
-        if !reg
-            .find_codec(scheme.as_u16())
-            .is_some_and(|c| c.is_configured)
+        if scheme == Compression::Jbig
+            && !reg
+                .find_codec(scheme.as_u16())
+                .is_some_and(|c| c.is_configured)
         {
             continue;
         }
@@ -186,7 +187,7 @@ fn test_all_compression_codecs_roundtrip_and_decode() {
     // 5. SGILog (LogL) & SGILog24 (LogLuv) encoded with SGILOGDATAFMT_FLOAT, decoded to RGBA
     let mut w_logl = TiffWriter::to_memory().unwrap();
     w_logl
-        .configure_image(4, 4, 32, 1)
+        .configure_image(2, 1, 32, 1)
         .unwrap()
         .set_photometric(Photometric::LogL)
         .unwrap()
@@ -197,17 +198,27 @@ fn test_all_compression_codecs_roundtrip_and_decode() {
             TagValue::SLong(vec![tags::SGILOGDATAFMT_FLOAT]),
         )
         .unwrap();
-    let logl_floats: Vec<u8> = [0.5_f32; 16].iter().flat_map(|f| f.to_ne_bytes()).collect();
+    let logl_floats: Vec<u8> = [0.05_f32, 0.8_f32]
+        .iter()
+        .flat_map(|f| f.to_ne_bytes())
+        .collect();
     w_logl.write_image_bytes(&logl_floats).unwrap();
     let logl_bytes = w_logl.finish_into_bytes().unwrap();
     let mut r_logl = TiffReader::from_vec(logl_bytes).unwrap();
     assert_eq!(r_logl.compression(), Compression::SgiLog);
     assert_eq!(r_logl.photometric().unwrap(), Photometric::LogL);
-    assert_eq!(r_logl.read_rgba().unwrap().pixels.len(), 16);
+    let logl_rgba = r_logl.read_rgba().unwrap();
+    assert_eq!(logl_rgba.pixels.len(), 2);
+    assert_eq!(rgba_get_a(logl_rgba.pixels[0]), 255);
+    assert_eq!(
+        rgba_get_r(logl_rgba.pixels[0]),
+        rgba_get_g(logl_rgba.pixels[0])
+    );
+    assert!(rgba_get_r(logl_rgba.pixels[1]) > rgba_get_r(logl_rgba.pixels[0]));
 
     let mut w_logluv = TiffWriter::to_memory().unwrap();
     w_logluv
-        .configure_image(4, 4, 32, 3)
+        .configure_image(2, 1, 32, 3)
         .unwrap()
         .set_photometric(Photometric::LogLuv)
         .unwrap()
@@ -218,8 +229,7 @@ fn test_all_compression_codecs_roundtrip_and_decode() {
             TagValue::SLong(vec![tags::SGILOGDATAFMT_FLOAT]),
         )
         .unwrap();
-    let logluv_floats: Vec<u8> = [0.4_f32, 0.5, 0.4]
-        .repeat(16)
+    let logluv_floats: Vec<u8> = [0.05_f32, 0.05, 0.05, 0.4_f32, 0.5, 0.4]
         .iter()
         .flat_map(|f| f.to_ne_bytes())
         .collect();
@@ -228,7 +238,10 @@ fn test_all_compression_codecs_roundtrip_and_decode() {
     let mut r_logluv = TiffReader::from_vec(logluv_bytes).unwrap();
     assert_eq!(r_logluv.compression(), Compression::SgiLog24);
     assert_eq!(r_logluv.photometric().unwrap(), Photometric::LogLuv);
-    assert_eq!(r_logluv.read_rgba().unwrap().pixels.len(), 16);
+    let logluv_rgba = r_logluv.read_rgba().unwrap();
+    assert_eq!(logluv_rgba.pixels.len(), 2);
+    assert_eq!(rgba_get_a(logluv_rgba.pixels[1]), 255);
+    assert!(rgba_get_g(logluv_rgba.pixels[1]) > rgba_get_g(logluv_rgba.pixels[0]));
 
     // 6. Decode-only legacy schemes (NeXT 2-bit & ThunderScan 4-bit) via raw strip write
     let mut w_next = TiffWriter::to_memory().unwrap();
@@ -315,30 +328,46 @@ fn test_all_photometrics_and_rgba_orientations() {
     let rgba_y = ry.read_rgba().unwrap();
     assert!(rgba_get_r(rgba_y.pixels[0]) >= 230);
 
-    // CIELab, ICCLab, ITULab
-    for (photo, mode) in [
-        (Photometric::CieLab, RgbaDecodeMode::LibTiff),
-        (Photometric::IccLab, RgbaDecodeMode::Extended),
-        (Photometric::ItuLab, RgbaDecodeMode::Extended),
+    // CIELab, ICCLab, ITULab with explicit dark/bright luminance + alpha checks
+    for (photo, mode, dark_px, bright_px) in [
+        (
+            Photometric::CieLab,
+            RgbaDecodeMode::LibTiff,
+            [40u8, 0, 0],
+            [200u8, 0, 0],
+        ),
+        (
+            Photometric::IccLab,
+            RgbaDecodeMode::Extended,
+            [40u8, 128, 128],
+            [200u8, 128, 128],
+        ),
+        (
+            Photometric::ItuLab,
+            RgbaDecodeMode::Extended,
+            [40u8, 128, 128],
+            [200u8, 128, 128],
+        ),
     ] {
         let mut wl = TiffWriter::to_memory().unwrap();
         wl.configure_image(2, 1, 8, 3)
             .unwrap()
             .set_photometric(photo)
             .unwrap();
-        wl.write_image_bytes(&[200, 0, 0, 200, 0, 0]).unwrap();
+        let mut lab_bytes = Vec::with_capacity(6);
+        lab_bytes.extend_from_slice(&dark_px);
+        lab_bytes.extend_from_slice(&bright_px);
+        wl.write_image_bytes(&lab_bytes).unwrap();
         let mut rl = TiffReader::from_vec(wl.finish_into_bytes().unwrap()).unwrap();
         assert_eq!(rl.photometric().unwrap(), photo);
-        assert_eq!(
-            rl.read_rgba_with_mode(Orientation::TopLeft, mode)
-                .unwrap()
-                .pixels
-                .len(),
-            2
-        );
+        let lab_rgba = rl.read_rgba_with_mode(Orientation::TopLeft, mode).unwrap();
+        assert_eq!(lab_rgba.pixels.len(), 2);
+        assert_eq!(rgba_get_a(lab_rgba.pixels[0]), 255);
+        assert_eq!(rgba_get_a(lab_rgba.pixels[1]), 255);
+        assert!(rgba_get_g(lab_rgba.pixels[1]) > rgba_get_g(lab_rgba.pixels[0]));
     }
 
-    // All 8 orientations + RGBA unassociated alpha
+    // All 8 orientations + RGBA unassociated alpha with corner pixel assertions
     let mut wo = TiffWriter::to_memory().unwrap();
     wo.configure_image(2, 2, 8, 4)
         .unwrap()
@@ -350,23 +379,60 @@ fn test_all_photometrics_and_rgba_orientations() {
         )
         .unwrap();
     wo.write_image_bytes(&[
-        255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 255, 255, 255, 255,
+        255, 0, 0, 255, // TL: Red
+        0, 255, 0, 128, // TR: Green (a=128)
+        0, 0, 255, 255, // BL: Blue
+        255, 255, 255, 255, // BR: White
     ])
     .unwrap();
     let mut ro = TiffReader::from_vec(wo.finish_into_bytes().unwrap()).unwrap();
-    for orient in [
-        Orientation::TopLeft,
-        Orientation::TopRight,
-        Orientation::BotRight,
-        Orientation::BotLeft,
-        Orientation::LeftTop,
-        Orientation::RightTop,
-        Orientation::RightBot,
-        Orientation::LeftBot,
+    let red = rgba_pack(255, 0, 0, 255);
+    let green = rgba_pack(0, 128, 0, 128); // unassociated alpha premultiplied in RGBA output
+    let blue = rgba_pack(0, 0, 255, 255);
+    let white = rgba_pack(255, 255, 255, 255);
+    for (orient, expected_corners) in [
+        (Orientation::TopLeft, [red, green, blue, white]),
+        (Orientation::TopRight, [green, red, white, blue]),
+        (Orientation::BotRight, [white, blue, green, red]),
+        (Orientation::BotLeft, [blue, white, red, green]),
+        (Orientation::LeftTop, [red, green, blue, white]),
+        (Orientation::RightTop, [green, red, white, blue]),
+        (Orientation::RightBot, [white, blue, green, red]),
+        (Orientation::LeftBot, [blue, white, red, green]),
     ] {
         let buf = ro.read_rgba_oriented(orient).unwrap();
-        assert_eq!(buf.as_bytes().len(), 16);
+        assert_eq!(buf.orientation, orient);
+        assert_eq!(buf.to_rgba8().len(), 16);
+        assert_eq!(buf.pixels, expected_corners, "orientation {orient:?}");
     }
+
+    // Non-TopLeft source orientation normalized back to visual TopLeft via read_rgba()
+    let mut w_rot = TiffWriter::to_memory().unwrap();
+    w_rot
+        .configure_image(2, 2, 8, 3)
+        .unwrap()
+        .set_orientation(Orientation::BotRight)
+        .unwrap();
+    w_rot
+        .write_image_bytes(&[
+            255, 255, 255, // stored TL == visual BR (white)
+            0, 0, 255, // stored TR == visual BL (blue)
+            0, 255, 0, // stored BL == visual TR (green)
+            255, 0, 0, // stored BR == visual TL (red)
+        ])
+        .unwrap();
+    let mut r_rot = TiffReader::from_vec(w_rot.finish_into_bytes().unwrap()).unwrap();
+    let rot_rgba = r_rot.read_rgba().unwrap();
+    assert_eq!(rot_rgba.orientation, Orientation::TopLeft);
+    assert_eq!(
+        rot_rgba.pixels,
+        [
+            rgba_pack(255, 0, 0, 255),
+            rgba_pack(0, 255, 0, 255),
+            rgba_pack(0, 0, 255, 255),
+            white,
+        ]
+    );
 }
 
 #[test]
@@ -423,7 +489,7 @@ fn test_floating_point_predictor_cog_file_and_unknown_tag_warning() {
     .unwrap();
     assert!(r.is_big_tiff());
     assert!(r.is_big_endian());
-    assert_eq!(r.predictor().unwrap(), Predictor::FloatingPoint);
+    assert_eq!(r.predictor(), Predictor::FloatingPoint);
     assert_eq!(r.sample_format(), SampleFormat::IeeeFp);
     assert_eq!(r.geotiff_tags(), geo);
     assert_eq!(r.read_image_bytes().unwrap(), fp_buf);

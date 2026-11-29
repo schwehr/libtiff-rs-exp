@@ -157,7 +157,7 @@ fn test_writer_scanline_strip_tile_raw_cog_and_errors() {
     }
     let bytes = w.finish_into_bytes().unwrap();
     let mut r = TiffReader::from_vec(bytes).unwrap();
-    assert_eq!(r.planar_config().unwrap(), PlanarConfig::Separate);
+    assert_eq!(r.planar_config(), PlanarConfig::Separate);
     let mut sl = vec![0u8; 4];
     r.read_scanline(1, 2, &mut sl).unwrap();
     assert_eq!(sl, vec![12; 4]);
@@ -361,7 +361,7 @@ fn test_writer_scanline_strip_tile_raw_cog_and_errors() {
     assert!(w_ro.write_custom_directory().is_err());
     drop(ro_mem);
 
-    // Custom directory errors + OJPEG flush error on finish_into_bytes
+    // Custom directory errors across all setter helpers + OJPEG flush error
     let mut w_custom = TiffWriter::to_memory().unwrap();
     w_custom
         .create_custom_directory(&tiff_io::FieldRegistry::empty())
@@ -370,13 +370,22 @@ fn test_writer_scanline_strip_tile_raw_cog_and_errors() {
         .set_geotiff_tags(&GeoTiffTags::new().with_pixel_scale([1.0, 1.0, 0.0]))
         .is_err());
     assert!(w_custom.configure_image(2, 2, 8, 1).is_err());
+    assert!(w_custom.set_compression(Compression::None).is_err());
+    assert!(w_custom.set_photometric(Photometric::Rgb).is_err());
+    assert!(w_custom.set_planar_config(PlanarConfig::Contig).is_err());
     assert!(w_custom.set_predictor(Predictor::Horizontal).is_err());
+    assert!(w_custom.set_sample_format(SampleFormat::Uint).is_err());
+    assert!(w_custom
+        .set_extra_samples(&[tags::EXTRASAMPLE_UNASSALPHA])
+        .is_err());
+    assert!(w_custom.set_orientation(Orientation::TopLeft).is_err());
     assert!(w_custom.set_rows_per_strip(2).is_err());
     assert!(w_custom.set_tile_dimensions(16, 16).is_err());
     assert!(w_custom.create_subifds(1).is_err());
     w_custom.create_directory().unwrap();
+    assert!(w_custom.set_extra_samples(&[]).is_err());
 
-    // Separate-plane write_image_bytes rejected + OJPEG write_image_bytes fails on encode
+    // OJPEG write_image_bytes fails on encode
     let mut w_ojpeg = TiffWriter::to_memory().unwrap();
     w_ojpeg
         .configure_image(4, 2, 8, 1)
@@ -395,17 +404,122 @@ fn test_writer_scanline_strip_tile_raw_cog_and_errors() {
         .unwrap();
     assert!(w_tiled_ojpeg.write_image_bytes(&[0u8; 256]).is_err());
 
-    // finish_into_bytes propagates flush error when a read-only stream cannot flush dirty dir
-    let mut w_bad_finish = TiffWriter::to_memory().unwrap();
-    w_bad_finish
-        .configure_image(4, 2, 8, 1)
+    // Separate-plane write_image_bytes strip & tiled + ExtraSamples defaults + default RowsPerStrip
+    let mut w_sep = TiffWriter::to_memory().unwrap();
+    w_sep
+        .configure_image(4, 3, 8, 3)
         .unwrap()
         .set_planar_config(PlanarConfig::Separate)
+        .unwrap()
+        .set_rows_per_strip(2)
         .unwrap();
-    w_bad_finish
-        .set_tag(tags::TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![3]))
+    let sep_buf: Vec<u8> = (0u8..36).collect();
+    w_sep.write_image_bytes(&sep_buf).unwrap();
+    let mut r_sep = TiffReader::from_vec(w_sep.finish_into_bytes().unwrap()).unwrap();
+    assert_eq!(r_sep.read_image_bytes().unwrap(), sep_buf);
+
+    // Auto ExtraSamples on Gray+Alpha (spp=2) and RGB+Alpha (spp=4), cleared on CMYK (Separated)
+    let mut w_ga = TiffWriter::to_memory().unwrap();
+    w_ga.configure_image(2, 2, 8, 2).unwrap();
+    assert_eq!(
+        w_ga.tag(tags::TIFFTAG_EXTRASAMPLES).unwrap().as_u16_slice(),
+        Some(&[tags::EXTRASAMPLE_UNASSALPHA][..])
+    );
+    assert!(w_ga.unset_tag(tags::TIFFTAG_EXTRASAMPLES));
+    w_ga.set_extra_samples(&[tags::EXTRASAMPLE_UNASSALPHA])
         .unwrap();
-    assert!(w_bad_finish.write_image_bytes(&[0u8; 24]).is_err());
+    w_ga.write_image_bytes(&[100, 255].repeat(4)).unwrap();
+    let mut r_ga = TiffReader::from_vec(w_ga.finish_into_bytes().unwrap()).unwrap();
+    let rgba_ga = r_ga.read_rgba().unwrap();
+    assert_eq!(rgba_ga.width, 2);
+
+    let mut w_rgba_auto = TiffWriter::to_memory().unwrap();
+    w_rgba_auto.configure_image(2, 2, 8, 4).unwrap();
+    assert_eq!(
+        w_rgba_auto
+            .tag(tags::TIFFTAG_EXTRASAMPLES)
+            .unwrap()
+            .as_u16_slice(),
+        Some(&[tags::EXTRASAMPLE_UNASSALPHA][..])
+    );
+    // Switching to Separated (4 color channels) clears auto ExtraSamples, while explicit stays
+    w_rgba_auto.set_photometric(Photometric::Separated).unwrap();
+    assert!(w_rgba_auto.tag(tags::TIFFTAG_EXTRASAMPLES).is_none());
+    w_rgba_auto
+        .set_photometric(Photometric::Rgb)
+        .unwrap()
+        .set_extra_samples(&[tags::EXTRASAMPLE_ASSOCALPHA])
+        .unwrap()
+        .set_photometric(Photometric::Rgb)
+        .unwrap();
+    assert_eq!(
+        w_rgba_auto
+            .tag(tags::TIFFTAG_EXTRASAMPLES)
+            .unwrap()
+            .as_u16_slice(),
+        Some(&[tags::EXTRASAMPLE_ASSOCALPHA][..])
+    );
+
+    // Explicit ExtraSamples stays preserved even if configure_image is called again,
+    // while fresh dir with 5 channels sets two auto extra samples and Custom unsets them.
+    w_rgba_auto.configure_image(2, 2, 8, 5).unwrap();
+    assert_eq!(
+        w_rgba_auto
+            .tag(tags::TIFFTAG_EXTRASAMPLES)
+            .unwrap()
+            .as_u16_slice(),
+        Some(&[tags::EXTRASAMPLE_ASSOCALPHA][..])
+    );
+
+    let mut w_extra5 = TiffWriter::to_memory().unwrap();
+    w_extra5.configure_image(2, 2, 8, 5).unwrap();
+    assert_eq!(
+        w_extra5
+            .tag(tags::TIFFTAG_EXTRASAMPLES)
+            .unwrap()
+            .as_u16_slice(),
+        Some(&[tags::EXTRASAMPLE_UNASSALPHA, tags::EXTRASAMPLE_UNSPECIFIED][..])
+    );
+    w_extra5.set_photometric(Photometric::Custom(999)).unwrap();
+    assert!(w_extra5.tag(tags::TIFFTAG_EXTRASAMPLES).is_none());
+
+    // Default RowsPerStrip splits large (>8 KiB) stripped writes into multiple strips
+    let mut w_multi_strip = TiffWriter::to_memory().unwrap();
+    w_multi_strip.configure_image(256, 128, 8, 1).unwrap();
+    w_multi_strip
+        .write_image_bytes(&vec![7u8; 256 * 128])
+        .unwrap();
+    let r_multi = TiffReader::from_vec(w_multi_strip.finish_into_bytes().unwrap()).unwrap();
+    assert!(r_multi.rows_per_strip() < 128);
+    assert!(r_multi.number_of_strips().unwrap() > 1);
+
+    // Tiled write_image_bytes tracks tile scratch buffer in max_cumulated_mem_alloc
+    let mut w_tile_oom =
+        TiffWriter::to_memory_with(TiffOpenConfig::new().with_max_cumulated_mem_alloc(256))
+            .unwrap();
+    w_tile_oom
+        .configure_image(16, 16, 8, 3)
+        .unwrap()
+        .set_tile_dimensions(16, 16)
+        .unwrap();
+    assert!(matches!(
+        w_tile_oom.write_image_bytes(&vec![0u8; 768]),
+        Err(TiffError::AllocationLimitExceeded { .. })
+    ));
+
+    // Interior vs edge tiles on multi-tile Separate write_image_bytes
+    let mut w_sep_tiles = TiffWriter::to_memory().unwrap();
+    w_sep_tiles
+        .configure_image(20, 20, 8, 2)
+        .unwrap()
+        .set_planar_config(PlanarConfig::Separate)
+        .unwrap()
+        .set_tile_dimensions(16, 16)
+        .unwrap();
+    let sep_tile_bytes: Vec<u8> = (0..(20 * 20 * 2)).map(|i| (i % 251) as u8).collect();
+    w_sep_tiles.write_image_bytes(&sep_tile_bytes).unwrap();
+    let mut r_sep_tiles = TiffReader::from_vec(w_sep_tiles.finish_into_bytes().unwrap()).unwrap();
+    assert_eq!(r_sep_tiles.read_image_bytes().unwrap(), sep_tile_bytes);
 
     // Defer strile array writing error on read-only stream
     let mut w_ro2 = TiffWriter::from_io(
@@ -425,6 +539,11 @@ fn test_writer_scanline_strip_tile_raw_cog_and_errors() {
     assert!(w_ro2
         .set_tag(tags::TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![2]))
         .is_ok());
+    assert!(w_ro2.write_directory().is_err());
     assert!(w_ro2.rewrite_directory().is_err());
     assert!(w_ro2.directory_count().is_ok());
+
+    // Blank writer rejects write_image_bytes before configure_image
+    let mut w_unconfigured = TiffWriter::to_memory().unwrap();
+    assert!(w_unconfigured.write_image_bytes(&[]).is_err());
 }

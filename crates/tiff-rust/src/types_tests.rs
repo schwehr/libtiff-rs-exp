@@ -24,7 +24,7 @@
 
 use std::sync::Arc;
 
-use tiff_codecs::CodecRegistry;
+use tiff_codecs::{CodecRegistry, TiffPipeline};
 use tiff_core::alloc::OpenOptions;
 use tiff_core::error::TiffError;
 use tiff_core::tags;
@@ -104,40 +104,29 @@ fn test_planar_predictor_sample_format_and_tiff_format_roundtrip() {
     for (v, raw) in [
         (PlanarConfig::Contig, tags::PLANARCONFIG_CONTIG),
         (PlanarConfig::Separate, tags::PLANARCONFIG_SEPARATE),
+        (PlanarConfig::Unknown(99), 99),
     ] {
         assert_eq!(v.as_u16(), raw);
         assert_eq!(u16::from(v), raw);
-        assert_eq!(PlanarConfig::from_u16(raw), Some(v));
-        assert_eq!(PlanarConfig::try_from(raw).unwrap(), v);
+        assert_eq!(PlanarConfig::from_u16(raw), v);
+        assert_eq!(PlanarConfig::from(raw), v);
     }
-    assert_eq!(PlanarConfig::from_u16(99), None);
-    assert!(matches!(
-        PlanarConfig::try_from(99),
-        Err(TiffError::InvalidTagValue {
-            tag: tags::TIFFTAG_PLANARCONFIG,
-            ..
-        })
-    ));
 
     assert_eq!(Predictor::default(), Predictor::None);
     for (v, raw) in [
         (Predictor::None, tags::PREDICTOR_NONE),
         (Predictor::Horizontal, tags::PREDICTOR_HORIZONTAL),
         (Predictor::FloatingPoint, tags::PREDICTOR_FLOATINGPOINT),
+        (Predictor::Unknown(34892), 34892),
+        (Predictor::Unknown(34893), 34893),
+        (Predictor::Unknown(34894), 34894),
+        (Predictor::Unknown(7), 7),
     ] {
         assert_eq!(v.as_u16(), raw);
         assert_eq!(u16::from(v), raw);
-        assert_eq!(Predictor::from_u16(raw), Some(v));
-        assert_eq!(Predictor::try_from(raw).unwrap(), v);
+        assert_eq!(Predictor::from_u16(raw), v);
+        assert_eq!(Predictor::from(raw), v);
     }
-    assert_eq!(Predictor::from_u16(7), None);
-    assert!(matches!(
-        Predictor::try_from(7),
-        Err(TiffError::InvalidTagValue {
-            tag: tags::TIFFTAG_PREDICTOR,
-            ..
-        })
-    ));
 
     assert_eq!(SampleFormat::default(), SampleFormat::Uint);
     for (v, raw) in [
@@ -242,18 +231,58 @@ fn test_open_config_builder_and_mode_strings() {
 }
 
 #[test]
-fn test_rgba_buffer_and_checked_usize() {
+fn test_rgba_buffer_checked_usize_and_tracked_buf() {
     let buf = RgbaBuffer {
         width: 2,
         height: 1,
+        valid_width: 2,
+        valid_height: 1,
+        orientation: Orientation::TopLeft,
+        clean: true,
         pixels: vec![rgba_pack(10, 20, 30, 255), rgba_pack(40, 50, 60, 128)],
     };
-    assert_eq!(buf.as_bytes(), vec![10, 20, 30, 255, 40, 50, 60, 128]);
-    assert_eq!(RgbaBuffer::default().as_bytes(), Vec::<u8>::new());
+    assert_eq!(buf.to_rgba8(), vec![10, 20, 30, 255, 40, 50, 60, 128]);
+    let def = RgbaBuffer::default();
+    assert!(def.clean);
+    assert_eq!(def.orientation, Orientation::TopLeft);
+    assert_eq!(def.to_rgba8(), Vec::<u8>::new());
 
     assert_eq!(checked_usize(42, "test").unwrap(), 42);
     assert!(matches!(
         checked_usize(u64::MAX, "test"),
         Err(TiffError::IntegerOverflow { .. })
     ));
+
+    // Verify TrackedBuf accumulates against max_cumulated_mem_alloc and rolls back on error.
+    let mut pipe: TiffPipeline = open_pipeline(
+        Box::new(MemoryIo::new("tracked")),
+        "tracked",
+        "wl",
+        &TiffOpenConfig::new().with_max_cumulated_mem_alloc(64),
+    )
+    .unwrap();
+    let err: TiffResult<(Vec<u8>, ())> = with_tracked_buf(&mut pipe, 48, "test", |pipe, out| {
+        assert_eq!(out.len(), 48);
+        assert!(matches!(
+            with_tracked_scratch::<u8, ()>(pipe, 32, "test", |_, _| Ok(())),
+            Err(TiffError::AllocationLimitExceeded { .. })
+        ));
+        with_tracked_scratch(pipe, 16, "test", |_, scratch| {
+            scratch.fill(7);
+            out[..16].copy_from_slice(scratch);
+            Ok(())
+        })?;
+        Err(TiffError::Unsupported("force rollback".into()))
+    });
+    assert!(err.is_err());
+    assert_eq!(pipe.tracker().current_cumulated(), 0);
+
+    let (ok_vec, ()) = with_tracked_buf(&mut pipe, 64, "test", |_, out| {
+        out[0] = 99u8;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(ok_vec.len(), 64);
+    assert_eq!(ok_vec[0], 99);
+    assert_eq!(pipe.tracker().current_cumulated(), 0);
 }

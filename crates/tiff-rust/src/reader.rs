@@ -28,7 +28,6 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use tiff_codecs::TiffPipeline;
-use tiff_core::alloc::{AllocTracker, OpenOptions};
 use tiff_core::error::{TiffError, TiffResult};
 use tiff_core::tags;
 use tiff_io::field::FieldRegistry;
@@ -36,17 +35,18 @@ use tiff_io::geometry::ImageGeometry;
 use tiff_io::header::Endian;
 use tiff_io::stream::{FileIo, MemoryIo, OpenAccess, TiffIo};
 use tiff_io::tag_value::TagValue;
-use tiff_rgba::{
-    read_rgba_strip_ext, read_rgba_tile_ext, rgba_image_ok, rgba_image_ok_with_mode, Orientation,
-    RgbaDecodeMode, RgbaImage,
-};
+use tiff_rgba::{rgba_image_ok, rgba_image_ok_with_mode, Orientation, RgbaDecodeMode, RgbaImage};
 
 use crate::metadata::{
-    extract_subifd_offsets, first_u16_defaulted, ContigImageLayout, DirectoryInfo, GeoTiffTags,
+    decode_bits_per_sample, decode_compression, decode_exif_offset, decode_format,
+    decode_gps_offset, decode_height, decode_orientation, decode_photometric, decode_planar_config,
+    decode_predictor, decode_rows_per_strip, decode_sample_format, decode_samples_per_pixel,
+    decode_tile_size, decode_width, extract_subifd_offsets, DirectoryInfo, GeoTiffTags,
+    ImageByteLayout,
 };
 use crate::types::{
-    open_pipeline, Compression, Photometric, PlanarConfig, Predictor, RgbaBuffer, SampleFormat,
-    TiffFormat, TiffOpenConfig,
+    checked_usize, open_pipeline, with_tracked_buf, with_tracked_scratch, Compression, Photometric,
+    PlanarConfig, Predictor, RgbaBuffer, SampleFormat, TiffFormat, TiffOpenConfig,
 };
 
 #[cfg(test)]
@@ -77,29 +77,14 @@ pub struct TiffReader {
 /// Alias for [`TiffReader`].
 pub type TiffDecoder = TiffReader;
 
-fn alloc_tracked_bytes(options: &OpenOptions, len: usize, module: &str) -> TiffResult<Vec<u8>> {
-    let signed =
-        isize::try_from(len).map_err(|_| TiffError::integer_overflow(module.to_owned()))?;
-    let mut tracker = AllocTracker::new(options);
-    tracker.alloc_bytes(signed, module)
+enum RgbaRegion {
+    Full,
+    Strip { row: u32 },
+    Tile { col: u32, row: u32 },
 }
 
-fn alloc_u32_raster(
-    options: &OpenOptions,
-    width: u32,
-    height: u32,
-    module: &str,
-) -> TiffResult<Vec<u32>> {
-    let pixels = (width as usize) * (height as usize);
-    let byte_len = pixels
-        .checked_mul(std::mem::size_of::<u32>())
-        .ok_or_else(|| TiffError::integer_overflow(module.to_owned()))?;
-    let mut tracker = AllocTracker::new(options);
-    tracker.check_limit(byte_len, module)?;
-    let mut out = Vec::new();
-    tracker.try_reserve_vec(&mut out, pixels, module)?;
-    out.resize(pixels, 0);
-    Ok(out)
+fn checked_i32_coord(val: u32, module: &str) -> TiffResult<i32> {
+    i32::try_from(val).map_err(|_| TiffError::integer_overflow(module.to_owned()))
 }
 
 impl TiffReader {
@@ -206,11 +191,7 @@ impl TiffReader {
     /// Returns the container format ([`TiffFormat::Classic`] or [`TiffFormat::BigTiff`]).
     #[must_use]
     pub const fn format(&self) -> TiffFormat {
-        if self.pipe.doc().is_big_tiff() {
-            TiffFormat::BigTiff
-        } else {
-            TiffFormat::Classic
-        }
+        decode_format(&self.pipe)
     }
 
     /// Returns the stream byte order ([`Endian::Little`] or [`Endian::Big`]).
@@ -297,107 +278,78 @@ impl TiffReader {
     /// Returns the linked EXIF IFD offset (`TIFFTAG_EXIFIFD`), if present.
     #[must_use]
     pub fn exif_ifd_offset(&self) -> Option<u64> {
-        self.tag(tags::TIFFTAG_EXIFIFD).and_then(|v| v.as_u64())
+        decode_exif_offset(&self.pipe)
     }
 
     /// Returns the linked GPS IFD offset (`TIFFTAG_GPSIFD`), if present.
     #[must_use]
     pub fn gps_ifd_offset(&self) -> Option<u64> {
-        self.tag(tags::TIFFTAG_GPSIFD).and_then(|v| v.as_u64())
+        decode_gps_offset(&self.pipe)
     }
 
     /// Returns the image width in pixels (`ImageWidth`, tag 256).
     pub fn width(&self) -> TiffResult<u32> {
-        self.tag(tags::TIFFTAG_IMAGEWIDTH)
-            .and_then(|v| v.as_u32())
-            .ok_or(TiffError::MissingTag {
-                tag: tags::TIFFTAG_IMAGEWIDTH,
-                name: "ImageWidth".into(),
-            })
+        decode_width(&self.pipe).ok_or(TiffError::MissingTag {
+            tag: tags::TIFFTAG_IMAGEWIDTH,
+            name: "ImageWidth".into(),
+        })
     }
 
     /// Returns the image height in pixels (`ImageLength`, tag 257).
     pub fn height(&self) -> TiffResult<u32> {
-        self.tag(tags::TIFFTAG_IMAGELENGTH)
-            .and_then(|v| v.as_u32())
-            .ok_or(TiffError::MissingTag {
-                tag: tags::TIFFTAG_IMAGELENGTH,
-                name: "ImageLength".into(),
-            })
+        decode_height(&self.pipe).ok_or(TiffError::MissingTag {
+            tag: tags::TIFFTAG_IMAGELENGTH,
+            name: "ImageLength".into(),
+        })
     }
 
     /// Returns bits per sample (`BitsPerSample`, defaulting to `1`).
     #[must_use]
     pub fn bits_per_sample(&self) -> u16 {
-        first_u16_defaulted(&self.pipe, tags::TIFFTAG_BITSPERSAMPLE, 1)
+        decode_bits_per_sample(&self.pipe)
     }
 
     /// Returns samples per pixel (`SamplesPerPixel`, defaulting to `1`).
     #[must_use]
     pub fn samples_per_pixel(&self) -> u16 {
-        first_u16_defaulted(&self.pipe, tags::TIFFTAG_SAMPLESPERPIXEL, 1)
+        decode_samples_per_pixel(&self.pipe)
     }
 
     /// Returns the active [`Compression`] scheme (defaulting to [`Compression::None`]).
     #[must_use]
     pub fn compression(&self) -> Compression {
-        Compression::from_u16(first_u16_defaulted(
-            &self.pipe,
-            tags::TIFFTAG_COMPRESSION,
-            tags::COMPRESSION_NONE,
-        ))
+        decode_compression(&self.pipe)
     }
 
     /// Returns the [`Photometric`] interpretation (`PhotometricInterpretation`, tag 262).
     pub fn photometric(&self) -> TiffResult<Photometric> {
-        self.tag(tags::TIFFTAG_PHOTOMETRIC)
-            .and_then(|v| v.as_u16())
-            .map(Photometric::from_u16)
-            .ok_or(TiffError::MissingTag {
-                tag: tags::TIFFTAG_PHOTOMETRIC,
-                name: "PhotometricInterpretation".into(),
-            })
+        decode_photometric(&self.pipe).ok_or(TiffError::MissingTag {
+            tag: tags::TIFFTAG_PHOTOMETRIC,
+            name: "PhotometricInterpretation".into(),
+        })
     }
 
     /// Returns the [`PlanarConfig`] (defaulting to [`PlanarConfig::Contig`]).
-    pub fn planar_config(&self) -> TiffResult<PlanarConfig> {
-        PlanarConfig::try_from(first_u16_defaulted(
-            &self.pipe,
-            tags::TIFFTAG_PLANARCONFIG,
-            tags::PLANARCONFIG_CONTIG,
-        ))
+    #[must_use]
+    pub fn planar_config(&self) -> PlanarConfig {
+        decode_planar_config(&self.pipe)
     }
 
     /// Returns the [`SampleFormat`] (defaulting to [`SampleFormat::Uint`]).
     #[must_use]
     pub fn sample_format(&self) -> SampleFormat {
-        SampleFormat::from_u16(first_u16_defaulted(
-            &self.pipe,
-            tags::TIFFTAG_SAMPLEFORMAT,
-            tags::SAMPLEFORMAT_UINT,
-        ))
+        decode_sample_format(&self.pipe)
     }
 
     /// Returns the [`Predictor`] (defaulting to [`Predictor::None`]).
-    pub fn predictor(&self) -> TiffResult<Predictor> {
-        Predictor::try_from(first_u16_defaulted(
-            &self.pipe,
-            tags::TIFFTAG_PREDICTOR,
-            tags::PREDICTOR_NONE,
-        ))
+    #[must_use]
+    pub fn predictor(&self) -> Predictor {
+        decode_predictor(&self.pipe)
     }
 
     /// Returns the [`Orientation`] (defaulting to [`Orientation::TopLeft`]).
     pub fn orientation(&self) -> TiffResult<Orientation> {
-        let raw = first_u16_defaulted(
-            &self.pipe,
-            tags::TIFFTAG_ORIENTATION,
-            tags::ORIENTATION_TOPLEFT,
-        );
-        Orientation::from_u16(raw).ok_or_else(|| TiffError::InvalidTagValue {
-            tag: tags::TIFFTAG_ORIENTATION,
-            message: format!("Invalid Orientation {raw}"),
-        })
+        decode_orientation(&self.pipe)
     }
 
     /// Returns `true` if the current directory uses tiled storage.
@@ -409,24 +361,13 @@ impl TiffReader {
     /// Returns `(tile_width, tile_length)` if the current directory is tiled.
     #[must_use]
     pub fn tile_size(&self) -> Option<(u32, u32)> {
-        if !self.is_tiled() {
-            return None;
-        }
-        match (
-            self.tag(tags::TIFFTAG_TILEWIDTH).and_then(|v| v.as_u32()),
-            self.tag(tags::TIFFTAG_TILELENGTH).and_then(|v| v.as_u32()),
-        ) {
-            (Some(tw), Some(tl)) => Some((tw, tl)),
-            _ => None,
-        }
+        decode_tile_size(&self.pipe)
     }
 
     /// Returns `RowsPerStrip` (defaulting to `u32::MAX`).
     #[must_use]
     pub fn rows_per_strip(&self) -> u32 {
-        self.tag_defaulted(tags::TIFFTAG_ROWSPERSTRIP)
-            .and_then(|v| v.as_u32())
-            .unwrap_or(u32::MAX)
+        decode_rows_per_strip(&self.pipe)
     }
 
     /// Returns total strip count in the current directory.
@@ -519,39 +460,48 @@ impl TiffReader {
         self.pipe.read_raw_tile(tile, buf)
     }
 
-    /// Decodes the entire contiguous or single-plane image of the current directory into a tight
-    /// top-to-bottom row-major `Vec<u8>`.
+    /// Decodes the entire image of the current directory into a top-to-bottom row-major `Vec<u8>`.
+    ///
+    /// For [`PlanarConfig::Contig`] images, bytes are tightly packed in `row_bytes * height` order.
+    /// For [`PlanarConfig::Separate`] images, planes are concatenated in plane-major order
+    /// (`plane0 | plane1 | ...`).
     pub fn read_image_bytes(&mut self) -> TiffResult<Vec<u8>> {
         const MOD: &str = "TiffReader::read_image_bytes";
-        let layout = ContigImageLayout::from_pipeline(&self.pipe, MOD)?;
-        let opts = self.pipe.doc().options().clone();
-        let mut out = alloc_tracked_bytes(&opts, layout.total_bytes, MOD)?;
-
-        if !layout.is_tiled {
-            let n_strips = self.pipe.number_of_strips()?;
-            let mut pos = 0usize;
-            for strip in 0..n_strips {
-                let n = self.pipe.read_encoded_strip(strip, &mut out[pos..])?;
-                pos += n;
-            }
-            return Ok(out);
-        }
-
-        let (tiles_across, tiles_down) = layout.tile_grid();
-        let mut tile_buf = alloc_tracked_bytes(&opts, layout.tile_total_bytes, MOD)?;
-        for ty in 0..tiles_down {
-            for tx in 0..tiles_across {
-                let tile = ty * tiles_across + tx;
-                self.pipe.read_encoded_tile(tile, &mut tile_buf)?;
-                let (img_col_byte, valid_row_bytes, y0, valid_h) = layout.tile_copy_bounds(tx, ty);
-                for r in 0..valid_h {
-                    let src_off = r * layout.tile_row_bytes;
-                    let dst_off = (y0 + r) * layout.row_bytes + img_col_byte;
-                    out[dst_off..dst_off + valid_row_bytes]
-                        .copy_from_slice(&tile_buf[src_off..src_off + valid_row_bytes]);
+        let layout = ImageByteLayout::from_pipeline(&self.pipe, MOD)?;
+        let (out, ()) = with_tracked_buf(&mut self.pipe, layout.total_bytes, MOD, |pipe, out| {
+            if !layout.is_tiled {
+                for plane in 0..layout.planes {
+                    for strip_in_plane in 0..layout.strips_per_plane {
+                        let (strip, pos, chunk_len) = layout.strip_params(plane, strip_in_plane);
+                        pipe.read_encoded_strip(strip, &mut out[pos..pos + chunk_len])?;
+                    }
                 }
+                return Ok(());
             }
-        }
+
+            with_tracked_scratch(pipe, layout.tile_total_bytes, MOD, |pipe, tile_buf| {
+                for plane in 0..layout.planes {
+                    let plane_off = layout.plane_offset(plane);
+                    for ty in 0..layout.tiles_down {
+                        for tx in 0..layout.tiles_across {
+                            let tile = layout.tile_index(plane, tx, ty);
+                            pipe.read_encoded_tile(tile, tile_buf)?;
+                            let bounds = layout.tile_copy_bounds(tx, ty);
+                            for r in 0..bounds.valid_h {
+                                let src_off = r * layout.tile_row_bytes;
+                                let dst_off = plane_off
+                                    + (bounds.y0 + r) * layout.row_bytes
+                                    + bounds.img_col_byte;
+                                out[dst_off..dst_off + bounds.valid_row_bytes].copy_from_slice(
+                                    &tile_buf[src_off..src_off + bounds.valid_row_bytes],
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })
+        })?;
         Ok(out)
     }
 
@@ -565,39 +515,67 @@ impl TiffReader {
         rgba_image_ok_with_mode(&self.pipe, mode).map_err(TiffError::Unsupported)
     }
 
-    fn read_rgba_inner(
+    fn read_rgba_region(
         &mut self,
+        region: RgbaRegion,
         orientation: Orientation,
         mode: RgbaDecodeMode,
-    ) -> TiffResult<(RgbaBuffer, bool)> {
-        let mut img = RgbaImage::begin_with_mode(&mut self.pipe, self.stop_on_error, mode)?;
-        let width = img.meta().width;
-        let height = img.meta().height;
-        let mut pixels = match alloc_u32_raster(
-            self.pipe.doc().options(),
-            width,
-            height,
-            "TiffReader::read_rgba",
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                img.end(&mut self.pipe);
-                return Err(e);
+        module: &'static str,
+    ) -> TiffResult<RgbaBuffer> {
+        match region {
+            RgbaRegion::Strip { .. } if self.is_tiled() => {
+                return Err(TiffError::invalid_argument(
+                    module,
+                    "Can't use read_rgba_strip with a tiled file",
+                ));
             }
-        };
-        img.set_req_orientation(orientation);
-        let res = img.get(&mut self.pipe, &mut pixels, width, height);
-        let clean = !img.had_nonfatal_error();
-        img.end(&mut self.pipe);
-        res?;
-        Ok((
-            RgbaBuffer {
+            RgbaRegion::Tile { .. } if !self.is_tiled() => {
+                return Err(TiffError::invalid_argument(
+                    module,
+                    "Can't use read_rgba_tile with a stripped file",
+                ));
+            }
+            _ => {}
+        }
+
+        let mut img = RgbaImage::begin_with_mode(&mut self.pipe, self.stop_on_error, mode)?;
+        let res = (|| -> TiffResult<RgbaBuffer> {
+            let (col_off, row_off, width, height) = match region {
+                RgbaRegion::Full => (0i32, 0i32, img.meta().width, img.meta().height),
+                RgbaRegion::Strip { row } => {
+                    let rows = img.strip_rows(&self.pipe, row)?;
+                    (0, checked_i32_coord(row, module)?, img.meta().width, rows)
+                }
+                RgbaRegion::Tile { col, row } => {
+                    let (valid_w, valid_h) = img.tile_extent(&self.pipe, col, row)?;
+                    (
+                        checked_i32_coord(col, module)?,
+                        checked_i32_coord(row, module)?,
+                        valid_w,
+                        valid_h,
+                    )
+                }
+            };
+            let pixel_count = checked_usize(u64::from(width) * u64::from(height), module)?;
+            img.set_req_orientation(orientation);
+            img.set_col_offset(col_off);
+            img.set_row_offset(row_off);
+            let (pixels, _) =
+                with_tracked_buf(&mut self.pipe, pixel_count, module, |pipe, buf| {
+                    img.get(pipe, buf, width, height)
+                })?;
+            Ok(RgbaBuffer {
                 width,
                 height,
+                valid_width: width,
+                valid_height: height,
+                orientation,
+                clean: !img.had_nonfatal_error(),
                 pixels,
-            },
-            clean,
-        ))
+            })
+        })();
+        img.end(&mut self.pipe);
+        res
     }
 
     /// Decodes the current directory into an [`RgbaBuffer`] in [`Orientation::TopLeft`] visual
@@ -609,8 +587,12 @@ impl TiffReader {
     /// Decodes the current directory into an [`RgbaBuffer`] using the requested destination
     /// [`Orientation`], honoring [`Self::stop_on_error`].
     pub fn read_rgba_oriented(&mut self, orientation: Orientation) -> TiffResult<RgbaBuffer> {
-        self.read_rgba_inner(orientation, RgbaDecodeMode::LibTiff)
-            .map(|(buf, _)| buf)
+        self.read_rgba_region(
+            RgbaRegion::Full,
+            orientation,
+            RgbaDecodeMode::LibTiff,
+            "TiffReader::read_rgba_oriented",
+        )
     }
 
     /// Decodes the current directory into an [`RgbaBuffer`] using explicit [`Orientation`] and
@@ -620,58 +602,68 @@ impl TiffReader {
         orientation: Orientation,
         mode: RgbaDecodeMode,
     ) -> TiffResult<RgbaBuffer> {
-        self.read_rgba_inner(orientation, mode).map(|(buf, _)| buf)
+        self.read_rgba_region(
+            RgbaRegion::Full,
+            orientation,
+            mode,
+            "TiffReader::read_rgba_with_mode",
+        )
     }
 
     /// Decodes the current directory into `(RgbaBuffer, clean)` where `clean` is `false` if
     /// `stop_on_error == false` and a corrupt chunk warning occurred.
     pub fn read_rgba_status(&mut self, orientation: Orientation) -> TiffResult<(RgbaBuffer, bool)> {
-        self.read_rgba_inner(orientation, RgbaDecodeMode::LibTiff)
+        let buf = self.read_rgba_region(
+            RgbaRegion::Full,
+            orientation,
+            RgbaDecodeMode::LibTiff,
+            "TiffReader::read_rgba_status",
+        )?;
+        let clean = buf.clean;
+        Ok((buf, clean))
     }
 
-    /// Decodes the single RGBA strip starting at `row`, honoring [`Self::stop_on_error`].
+    /// Decodes the single RGBA strip starting at `row` in [`Orientation::TopLeft`] order,
+    /// cropped strictly to `(width x valid_rows)` on edge strips and honoring [`Self::stop_on_error`].
     pub fn read_rgba_strip(&mut self, row: u32) -> TiffResult<RgbaBuffer> {
-        const MOD: &str = "TiffReader::read_rgba_strip";
-        if self.is_tiled() {
-            return Err(TiffError::invalid_argument(
-                MOD,
-                "Can't use read_rgba_strip with tiled file in %s",
-            ));
-        }
-        let width = self.width()?;
-        let height = self.height()?;
-        if row >= height {
-            return Err(TiffError::invalid_argument(
-                MOD,
-                "Strip row out of range in %s",
-            ));
-        }
-        let rps = self.rows_per_strip().min(height).max(1);
-        let rows_to_read = rps.min(height - row);
-        let mut pixels = alloc_u32_raster(self.pipe.doc().options(), width, rows_to_read, MOD)?;
-        read_rgba_strip_ext(&mut self.pipe, row, &mut pixels, self.stop_on_error)?;
-        Ok(RgbaBuffer {
-            width,
-            height: rows_to_read,
-            pixels,
-        })
+        self.read_rgba_strip_oriented(row, Orientation::TopLeft)
     }
 
-    /// Decodes the single RGBA tile at pixel origin `(col, row)`, honoring [`Self::stop_on_error`].
+    /// Decodes the single RGBA strip starting at `row` with the requested target [`Orientation`],
+    /// cropped strictly to `(width x valid_rows)`.
+    pub fn read_rgba_strip_oriented(
+        &mut self,
+        row: u32,
+        orientation: Orientation,
+    ) -> TiffResult<RgbaBuffer> {
+        self.read_rgba_region(
+            RgbaRegion::Strip { row },
+            orientation,
+            RgbaDecodeMode::LibTiff,
+            "TiffReader::read_rgba_strip",
+        )
+    }
+
+    /// Decodes the single RGBA tile at pixel origin `(col, row)` in [`Orientation::TopLeft`]
+    /// order, cropped strictly to `(valid_w x valid_h)` on edge tiles and honoring
+    /// [`Self::stop_on_error`].
     pub fn read_rgba_tile(&mut self, col: u32, row: u32) -> TiffResult<RgbaBuffer> {
-        const MOD: &str = "TiffReader::read_rgba_tile";
-        let Some((tw, tl)) = self.tile_size() else {
-            return Err(TiffError::invalid_argument(
-                MOD,
-                "Can't use read_rgba_tile with stripped file in %s",
-            ));
-        };
-        let mut pixels = alloc_u32_raster(self.pipe.doc().options(), tw, tl, MOD)?;
-        read_rgba_tile_ext(&mut self.pipe, col, row, &mut pixels, self.stop_on_error)?;
-        Ok(RgbaBuffer {
-            width: tw,
-            height: tl,
-            pixels,
-        })
+        self.read_rgba_tile_oriented(col, row, Orientation::TopLeft)
+    }
+
+    /// Decodes the single RGBA tile at pixel origin `(col, row)` with the requested target
+    /// [`Orientation`], cropped strictly to `(valid_w x valid_h)`.
+    pub fn read_rgba_tile_oriented(
+        &mut self,
+        col: u32,
+        row: u32,
+        orientation: Orientation,
+    ) -> TiffResult<RgbaBuffer> {
+        self.read_rgba_region(
+            RgbaRegion::Tile { col, row },
+            orientation,
+            RgbaDecodeMode::LibTiff,
+            "TiffReader::read_rgba_tile",
+        )
     }
 }
