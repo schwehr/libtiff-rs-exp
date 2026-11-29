@@ -276,13 +276,13 @@ _, c = parse(sys.argv[2])
 
 print("")
 print("=== Codec Throughput Comparison: libtiff-rs vs system libtiff.so.6 ===")
-print(f"{'Codec':<24} | {'Rust Enc':>12} | {'C Enc':>12} | {'Enc Ratio':>9} | {'Rust Dec':>12} | {'C Dec':>12} | {'Dec Ratio':>9}")
-print("-" * 106)
+print(f"{'Codec':<24} | {'Rust Enc':>12} | {'C Enc':>12} | {'Enc Ratio':>9} | {'Rust Dec':>12} | {'C Dec':>12} | {'Dec Ratio':>9} | {'Rust Bytes':>11} | {'C Bytes':>11}")
+print("-" * 134)
 for label in order:
-    r_enc, r_dec, _ = rs[label]
-    c_enc, c_dec, _ = c[label]
+    r_enc, r_dec, r_sz = rs[label]
+    c_enc, c_dec, c_sz = c[label]
     enc_ratio = r_enc / c_enc if c_enc > 0 else 0.0
     dec_ratio = r_dec / c_dec if c_dec > 0 else 0.0
-    print(f"{label:<24} | {r_enc:7.1f} MB/s | {c_enc:7.1f} MB/s | {enc_ratio:8.2f}x | {r_dec:7.1f} MB/s | {c_dec:7.1f} MB/s | {dec_ratio:8.2f}x")
+    print(f"{label:<24} | {r_enc:7.1f} MB/s | {c_enc:7.1f} MB/s | {enc_ratio:8.2f}x | {r_dec:7.1f} MB/s | {c_dec:7.1f} MB/s | {dec_ratio:8.2f}x | {r_sz:11d} | {c_sz:11d}")
 print("")
 PY

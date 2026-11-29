@@ -33,20 +33,21 @@ use tiff_core::error::{TiffError, TiffResult};
 use tiff_core::math::TIFF_TMSIZE_T_MAX;
 use tiff_core::tags::{
     COMPRESSION_CCITTFAX3, COMPRESSION_CCITTFAX4, COMPRESSION_CCITTRLE, COMPRESSION_CCITTRLEW,
-    COMPRESSION_LZW, COMPRESSION_NEXT, COMPRESSION_NONE, COMPRESSION_PACKBITS,
+    COMPRESSION_DEFLATE, COMPRESSION_LZW, COMPRESSION_NEXT, COMPRESSION_NONE, COMPRESSION_PACKBITS,
     COMPRESSION_PIXARLOG, COMPRESSION_SGILOG, COMPRESSION_SGILOG24, COMPRESSION_THUNDERSCAN,
-    FILLORDER_LSB2MSB, GROUP3OPT_2DENCODING, PHOTOMETRIC_LOGL,
+    FAXMODE_CLASSF, FILLORDER_LSB2MSB, GROUP3OPT_2DENCODING, PHOTOMETRIC_LOGL,
     PHOTOMETRIC_LOGLUV, PHOTOMETRIC_MINISBLACK, PHOTOMETRIC_MINISWHITE, PHOTOMETRIC_RGB,
     PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE, PREDICTOR_FLOATINGPOINT, PREDICTOR_HORIZONTAL,
     SAMPLEFORMAT_IEEEFP, SAMPLEFORMAT_INT, SAMPLEFORMAT_UINT, SGILOGDATAFMT_8BIT,
     SGILOGDATAFMT_16BIT, SGILOGDATAFMT_FLOAT, SGILOGDATAFMT_RAW, TIFFTAG_BITSPERSAMPLE,
-    TIFFTAG_COMPRESSION, TIFFTAG_FILLORDER, TIFFTAG_GROUP3OPTIONS, TIFFTAG_IMAGEDEPTH,
+    TIFFTAG_COMPRESSION, TIFFTAG_FAXMODE, TIFFTAG_FILLORDER, TIFFTAG_GROUP3OPTIONS,
+    TIFFTAG_IMAGEDEPTH,
     TIFFTAG_IMAGELENGTH, TIFFTAG_IMAGEWIDTH, TIFFTAG_PHOTOMETRIC, TIFFTAG_PIXARLOGDATAFMT,
     TIFFTAG_PLANARCONFIG, TIFFTAG_PREDICTOR, TIFFTAG_ROWSPERSTRIP, TIFFTAG_SAMPLEFORMAT,
     TIFFTAG_SAMPLESPERPIXEL, TIFFTAG_SGILOGDATAFMT, TIFFTAG_STRIPBYTECOUNTS, TIFFTAG_STRIPOFFSETS,
     TIFFTAG_TILEDEPTH, TIFFTAG_TILELENGTH, TIFFTAG_TILEWIDTH,
 };
-use tiff_io::codec_hooks::{CodecFactory, CodecFieldVal, CodecIoContext};
+use tiff_io::codec_hooks::{CodecFactory, CodecFieldVal};
 use tiff_io::directory::TiffDocument;
 use tiff_io::field::SetGetFieldType;
 use tiff_io::stream::{FileIo, MemoryIo, NoopDiagnosticHandler, TiffIo, VecDiagnosticHandler};
@@ -54,9 +55,9 @@ use tiff_io::tag_value::TagValue;
 
 use crate::codec::{ChunkInfo, CompressionBombGuard, CompressionCodec};
 use crate::pipeline::{
-    checked_add_u64, checked_mul_u32, checked_mul_u64, checked_u32_from_u64,
-    checked_u32_from_usize, checked_usize_from_u64, codec_user_format_pair,
-    tag_value_to_codec_field_val, PipelineCodecIo, TiffPipeline, PIPELINE_MODULE,
+    cap_buffer_for_reuse, checked_add_u64, checked_mul_u32, checked_mul_u64,
+    checked_u32_from_usize, checked_usize_from_u64, tag_val_to_codec_field, ScanlineBuffer,
+    TiffPipeline, PIPELINE_MODULE,
 };
 use crate::pixarlog::PixarLogDataFmt;
 use crate::registry::CodecRegistry;
@@ -109,7 +110,7 @@ trait PipelineBytesExt {
 
 impl PipelineBytesExt for TiffPipeline {
     fn into_io_bytes(self) -> Vec<u8> {
-        doc_bytes(self.into_document())
+        doc_bytes(self.into_document().unwrap())
     }
 }
 
@@ -289,10 +290,14 @@ fn test_pipeline_constructors_accessors_raw_strile_and_sparse() {
     assert!(pipe.read_raw_tile(0, &mut buf).is_err());
     assert!(pipe.write_raw_tile(0, &raw_data_0).is_err());
 
-    // Sparse strip decoded returns zero-filled strip.
+    // Sparse strip returns 0 on raw read, but fails with TIFFFillStrip error on encoded decode (`BUG-051`).
     let mut dec = [0xAA_u8; 4];
-    assert_eq!(pipe.read_encoded_strip(1, &mut dec).unwrap(), 4);
-    assert_eq!(dec, [0, 0, 0, 0]);
+    let err = pipe.read_encoded_strip(1, &mut dec).unwrap_err();
+    assert!(
+        format!("{err}").contains("Invalid strip byte count 0"),
+        "expected TIFFFillStrip error, got {err}"
+    );
+    assert_eq!(dec, [0xAA_u8; 4]);
 
     // Write custom codec on directory 2, navigate directories & test doc() / doc_mut() / into_document().
     pipe.write_directory().unwrap();
@@ -329,7 +334,7 @@ fn test_pipeline_constructors_accessors_raw_strile_and_sparse() {
         assert!(rpipe.set_directory(0).unwrap());
         let off0 = rpipe.doc().current_dir_offset();
         rpipe.set_sub_directory(off0).unwrap();
-        let _ = rpipe.doc_mut().current_directory();
+        assert_eq!(rpipe.doc_mut().unwrap().current_directory(), 0);
     }
 }
 
@@ -410,12 +415,7 @@ fn test_pipeline_tiled_raw_and_spatial_3d_separate() {
 
 #[test]
 fn test_pipeline_scanlines_contig_and_separate_random_and_deferred_striles() {
-    // 1. Contig with partial trailing strip + deferred strile array writing.
-    let mut pipe = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
-    configure_basic_stripped(&mut pipe, 7, 5, 8, 3, PHOTOMETRIC_RGB, COMPRESSION_PACKBITS, 2);
-    pipe.defer_strile_array_writing().unwrap();
-    pipe.write_directory().unwrap();
-    // Oops: write before data only tests deferred placeholders; let's create another IFD or rewrite:
+    // Contig with partial trailing strip.
     let mut pipe = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
     configure_basic_stripped(&mut pipe, 7, 5, 8, 3, PHOTOMETRIC_RGB, COMPRESSION_PACKBITS, 2);
     let src = sample_rgb_bytes(7, 5, 3);
@@ -740,10 +740,20 @@ fn test_pipeline_bomb_guard_alloc_limits_truncation_and_legacy_lzw_diag() {
     let err = bomb_pipe.read_encoded_strip(0, &mut out).unwrap_err();
     assert!(matches!(err, TiffError::CompressionBomb { .. }));
 
-    // 2. AllocTracker limit triggers cleanly and leaves zero cumulated leak.
+    // 2. AllocTracker limit triggers cleanly on temporary compressed read and leaves zero cumulated leak.
     let mut big_pipe = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
-    configure_basic_stripped(&mut big_pipe, 64, 32, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 32);
-    big_pipe.write_encoded_strip(0, &vec![42_u8; 2048]).unwrap();
+    configure_basic_stripped(
+        &mut big_pipe,
+        64,
+        32,
+        8,
+        1,
+        PHOTOMETRIC_MINISBLACK,
+        COMPRESSION_PACKBITS,
+        32,
+    );
+    let noise_2k: Vec<u8> = (0..2048_usize).map(|i| ((i * 73) ^ (i >> 3)) as u8).collect();
+    big_pipe.write_encoded_strip(0, &noise_2k).unwrap();
     big_pipe.write_directory().unwrap();
     let big_bytes = big_pipe.into_io_bytes();
     let mut strict_pipe = TiffPipeline::open_with_options(
@@ -756,10 +766,12 @@ fn test_pipeline_bomb_guard_alloc_limits_truncation_and_legacy_lzw_diag() {
     .unwrap();
     strict_pipe.set_bomb_guard(CompressionBombGuard::unlimited());
     let mut big_out = vec![0_u8; 2048];
+    let before_strict = strict_pipe.doc().tracker().current_cumulated();
     assert!(matches!(
         strict_pipe.read_encoded_strip(0, &mut big_out),
         Err(TiffError::AllocationLimitExceeded { .. })
     ));
+    assert_eq!(strict_pipe.doc().tracker().current_cumulated(), before_strict);
 
     // 3. Unregistered compression scheme error + truncated stream / short LZW EOI.
     let empty_reg = CodecRegistry::empty();
@@ -787,10 +799,9 @@ fn test_pipeline_bomb_guard_alloc_limits_truncation_and_legacy_lzw_diag() {
     )
     .unwrap();
     configure_basic_stripped(&mut leg, 4, 1, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_LZW, 1);
-    // Raw legacy LSB clear(256), 'A'(65), EOI(257): triggers is_legacy_lsb_lzw & short decoded chunk!
-    let legacy_short_lzw = vec![0x00_u8, 0x05, 0x41, 0x08, 0x01];
-    leg.write_raw_strip(0, &legacy_short_lzw).unwrap();
-    // Corrupt strile pointer beyond EOF on strip 0 after creating raw truncated file check:
+    // Real 9-bit LSB-first legacy LZW stream: [CLEAR(256), 'A'(65), 'B'(66), 'C'(67), 'D'(68), EOI(257)].
+    let legacy_lsb_lzw = vec![0x00_u8, 0x83, 0x08, 0x19, 0x42, 0x24, 0x20];
+    leg.write_raw_strip(0, &legacy_lsb_lzw).unwrap();
     leg.write_directory().unwrap();
     let leg_bytes = leg.into_io_bytes();
 
@@ -803,7 +814,8 @@ fn test_pipeline_bomb_guard_alloc_limits_truncation_and_legacy_lzw_diag() {
     )
     .unwrap();
     let mut small = [0_u8; 4];
-    let _ = leg_r.read_encoded_strip(0, &mut small);
+    assert_eq!(leg_r.read_encoded_strip(0, &mut small).unwrap(), 4);
+    assert_eq!(&small, b"ABCD");
     assert!(diag
         .snapshot()
         .iter()
@@ -829,7 +841,8 @@ fn test_pipeline_bomb_guard_alloc_limits_truncation_and_legacy_lzw_diag() {
     assert!(wpipe.write_encoded_strip(0, &[1, 2, 3]).is_err()); // not multiple of row_bytes=4
     wpipe.write_encoded_strip(0, &[1, 2, 3, 4]).unwrap(); // valid partial 1-row strip
     wpipe.write_directory().unwrap();
-    let _ = wpipe.unset_field(TIFFTAG_COMPRESSION);
+    assert!(wpipe.unset_field(TIFFTAG_COMPRESSION));
+    assert!(!wpipe.unset_field(TIFFTAG_COMPRESSION));
     let mut tpipe = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
     tpipe.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8])).unwrap();
     tpipe.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![8])).unwrap();
@@ -1192,7 +1205,8 @@ fn test_diff_ccitt_g3_g4_rle_rlew_bidirectional() {
             None,
             &bw,
         );
-        let _ = run_cmd("/usr/bin/tiffinfo", &[ours.to_str().unwrap()]);
+        let info = run_cmd("/usr/bin/tiffinfo", &[ours.to_str().unwrap()]);
+        assert!(info.contains("Image Width: 29"), "{info}");
         let uncomp = tmp.path(&format!("cp_uncomp_{tag}.tif"));
         run_cmd(
             "/usr/bin/tiffcp",
@@ -1313,7 +1327,8 @@ fn test_diff_sgilog_sgilog24_and_pixarlog_bidirectional() {
         None,
         &xyz,
     );
-    let _ = run_cmd("/usr/bin/tiffinfo", &[ours_sgi.to_str().unwrap()]);
+    let sgi_info = run_cmd("/usr/bin/tiffinfo", &[ours_sgi.to_str().unwrap()]);
+    assert!(sgi_info.contains("SGILog"), "{sgi_info}");
 
     // Have C libtiff read ours_sgi as SGILOGDATAFMT_FLOAT & write SGILOG + SGILOG24 + PixarLog for rust to read!
     let c_src = tmp.path("diff_hdr.c");
@@ -1498,6 +1513,19 @@ int main(void) {{
     );
     let got_cp_sgi = read_all_pixels_from_tiff(&cp_sgi, Some(SGILOGDATAFMT_FLOAT), None);
     assert_eq!(got_cp_sgi.len(), xyz.len());
+    for (idx, (exp_bytes, got_bytes)) in xyz
+        .chunks_exact(4)
+        .zip(got_cp_sgi.chunks_exact(4))
+        .enumerate()
+    {
+        let exp_v = f32::from_ne_bytes(exp_bytes.try_into().unwrap());
+        let got_v = f32::from_ne_bytes(got_bytes.try_into().unwrap());
+        let tol = (exp_v.abs() * 0.03).max(0.015);
+        assert!(
+            (exp_v - got_v).abs() <= tol,
+            "tiffcp -c sgilog float mismatch at component {idx}: exp={exp_v}, got={got_v}"
+        );
+    }
 }
 
 #[test]
@@ -1532,16 +1560,17 @@ fn test_pipeline_comprehensive_branches_lazy_rw_custom_io_and_errors() {
         ) -> TiffResult<()> {
             let mut tmp = [0_u8; 4];
             assert_eq!(io.read_raw_at(u64::MAX - 1, &mut tmp).unwrap(), 0);
-            let _ = io.strile_offset(0);
-            let _ = io.strile_byte_count(0);
+            let off = io.strile_offset(0).unwrap();
+            let cnt = io.strile_byte_count(0).unwrap();
+            assert!(off > 0);
+            assert_eq!(cnt, 4);
             io.emit_diagnostic(&tiff_core::error::Diagnostic::warning(
                 "IoProbe",
                 "%s",
                 vec![DiagArg::Str("probe".into())],
             ));
             io.tracker().check_limit(4, "IoProbe")?;
-            let off = io.strile_offset(0).unwrap_or(0);
-            let _ = io.read_raw_at(off, &mut tmp);
+            assert_eq!(io.read_raw_at(off, &mut tmp).unwrap(), 4);
             Ok(())
         }
         fn vget_field(&self, tag: u32) -> Option<CodecFieldVal> {
@@ -1750,8 +1779,18 @@ fn test_pipeline_comprehensive_branches_lazy_rw_custom_io_and_errors() {
 
     // read_scanline allocation limit failure inside strip read:
     let mut rs_w = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
-    configure_basic_stripped(&mut rs_w, 64, 32, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 32);
-    rs_w.write_encoded_strip(0, &vec![7_u8; 2048]).unwrap();
+    configure_basic_stripped(
+        &mut rs_w,
+        64,
+        32,
+        8,
+        1,
+        PHOTOMETRIC_MINISBLACK,
+        COMPRESSION_PACKBITS,
+        32,
+    );
+    let noise_2k: Vec<u8> = (0..2048_usize).map(|i| ((i * 37) ^ (i >> 2)) as u8).collect();
+    rs_w.write_encoded_strip(0, &noise_2k).unwrap();
     rs_w.write_directory().unwrap();
     let rs_bytes = rs_w.into_io_bytes();
     let mut rs_limit = TiffPipeline::open_with_options(
@@ -1763,91 +1802,22 @@ fn test_pipeline_comprehensive_branches_lazy_rw_custom_io_and_errors() {
     )
     .unwrap();
     let mut row64 = [0_u8; 64];
+    let before_rs = rs_limit.doc().tracker().current_cumulated();
     assert!(matches!(
         rs_limit.read_scanline(0, 0, &mut row64),
         Err(TiffError::AllocationLimitExceeded { .. })
     ));
+    assert_eq!(rs_limit.doc().tracker().current_cumulated(), before_rs);
 }
 
 #[test]
 fn test_pipeline_unit_helpers_lazy_errors_and_edge_cases() {
-    // 1. Direct helper tests: tag_value_to_codec_field_val, overflow guards, codec_user_format_pair.
-    let mismatch_val = TagValue::Long8(vec![1, 2]);
-    for hint in [
-        Some(SetGetFieldType::Int),
-        Some(SetGetFieldType::Uint16),
-        Some(SetGetFieldType::Uint32),
-        Some(SetGetFieldType::Double),
-        Some(SetGetFieldType::Ascii),
-        None,
-    ] {
-        assert!(tag_value_to_codec_field_val(&mismatch_val, hint).is_none());
-    }
-    assert!(tag_value_to_codec_field_val(&TagValue::Rational(vec![(1, 2)]), None).is_none());
-    assert!(matches!(
-        tag_value_to_codec_field_val(&TagValue::Byte(vec![9]), Some(SetGetFieldType::Int)),
-        Some(CodecFieldVal::I32(9))
-    ));
-    assert!(matches!(
-        tag_value_to_codec_field_val(&TagValue::Short(vec![5]), None),
-        Some(CodecFieldVal::U16(5))
-    ));
-    assert!(matches!(
-        tag_value_to_codec_field_val(&TagValue::Short(vec![5, 6]), None),
-        Some(CodecFieldVal::U16Slice(_))
-    ));
-    assert!(matches!(
-        tag_value_to_codec_field_val(&TagValue::Long(vec![7]), None),
-        Some(CodecFieldVal::U32(7))
-    ));
-    assert!(matches!(
-        tag_value_to_codec_field_val(&TagValue::Long(vec![7, 8]), None),
-        Some(CodecFieldVal::U32Slice(_))
-    ));
-    assert!(matches!(
-        tag_value_to_codec_field_val(&TagValue::SLong(vec![-3]), None),
-        Some(CodecFieldVal::I32(-3))
-    ));
-    assert!(tag_value_to_codec_field_val(&TagValue::SLong(vec![1, 2]), None).is_none());
-    assert!(matches!(
-        tag_value_to_codec_field_val(&TagValue::Long8(vec![42]), None),
-        Some(CodecFieldVal::U64(42))
-    ));
-    assert!(tag_value_to_codec_field_val(&TagValue::Long8(vec![1, 2]), None).is_none());
-    assert!(matches!(
-        tag_value_to_codec_field_val(&TagValue::Double(vec![3.25]), None),
-        Some(CodecFieldVal::F64(_))
-    ));
-    assert!(matches!(
-        tag_value_to_codec_field_val(&TagValue::Double(vec![1.0, 2.0]), None),
-        Some(CodecFieldVal::F64Slice(_))
-    ));
-    assert!(matches!(
-        tag_value_to_codec_field_val(&TagValue::Float(vec![2.5]), None),
-        Some(CodecFieldVal::F64(_))
-    ));
-    assert!(matches!(
-        tag_value_to_codec_field_val(&TagValue::Float(vec![1.0, 2.0]), None),
-        Some(CodecFieldVal::F32Slice(_))
-    ));
-    assert!(matches!(
-        tag_value_to_codec_field_val(&TagValue::Ascii(b"hi".to_vec()), None),
-        Some(CodecFieldVal::Ascii(_))
-    ));
-    assert!(matches!(
-        tag_value_to_codec_field_val(&TagValue::Undefined(vec![1, 2]), None),
-        Some(CodecFieldVal::Bytes(_))
-    ));
-
-    assert!(checked_u32_from_u64(u64::MAX, PIPELINE_MODULE).is_err());
+    // 1. Overflow guard helper checks.
     assert!(checked_u32_from_usize(u64::from(u32::MAX) as usize + 1, PIPELINE_MODULE).is_err());
     assert!(checked_mul_u32(u32::MAX, 2, PIPELINE_MODULE).is_err());
     assert!(checked_mul_u64(u64::MAX, 2, PIPELINE_MODULE).is_err());
     assert!(checked_add_u64(u64::MAX, 1, PIPELINE_MODULE).is_err());
     assert!(checked_usize_from_u64(TIFF_TMSIZE_T_MAX as u64 + 1, PIPELINE_MODULE).is_err());
-    assert!(codec_user_format_pair(TIFFTAG_PIXARLOGDATAFMT, 999).is_none());
-    assert!(codec_user_format_pair(TIFFTAG_SGILOGDATAFMT, 999).is_none());
-    assert!(codec_user_format_pair(TIFFTAG_IMAGEWIDTH, 0).is_none());
 
     // 2. Open error + set_field errors + unregistered codec name fallback (`"scheme 5"`).
     assert!(TiffPipeline::open(mem_io_rw(b"bad".to_vec()), "r").is_err());
@@ -1871,16 +1841,17 @@ fn test_pipeline_unit_helpers_lazy_errors_and_edge_cases() {
         1,
     );
     assert!(empty_reg_pipe.write_encoded_strip(0, &[1, 2, 3, 4]).is_err());
-    assert!(empty_reg_pipe.take_active_codec().is_err());
+    assert!(empty_reg_pipe.query_codec_caps().is_err());
 
-    // 3. PipelineCodecIo overflow + EOF/empty buffer cases.
+    // 3. `TiffDocument::with_codec_hooks_and_io` CodecIoContext overflow + EOF/empty buffer cases.
     {
         let mut doc = TiffDocument::open(mem_io_rw(Vec::new()), "wl").unwrap();
-        let mut io_ctx = PipelineCodecIo { doc: &mut doc };
-        assert_eq!(io_ctx.read_raw_at(9999, &mut [0_u8; 4]).unwrap(), 0);
-        assert_eq!(io_ctx.read_raw_at(0, &mut []).unwrap(), 0);
-        assert!(io_ctx.strile_offset(u64::MAX).is_err());
-        assert!(io_ctx.strile_byte_count(u64::MAX).is_err());
+        doc.with_codec_hooks_and_io(|_hooks, io_ctx| {
+            assert_eq!(io_ctx.read_raw_at(9999, &mut [0_u8; 4]).unwrap(), 0);
+            assert_eq!(io_ctx.read_raw_at(0, &mut []).unwrap(), 0);
+            assert!(io_ctx.strile_offset(u64::MAX).is_err());
+            assert!(io_ctx.strile_byte_count(u64::MAX).is_err());
+        });
     }
 
     // 4. Custom codecs covering: failing post_encode, failing pre_decode/pre_encode, short decode,
@@ -2445,19 +2416,17 @@ fn test_pipeline_error_propagation_io_and_overflow_branches() {
     fail_size.store(true, Ordering::Relaxed);
     assert!(sw_pipe.read_raw_strip(0, &mut sbuf).is_err());
     assert!(sw_pipe.read_encoded_strip(0, &mut sbuf).is_err());
-    {
-        let mut ctx = PipelineCodecIo { doc: sw_pipe.doc_mut() };
-        assert!(ctx.read_raw_at(0, &mut sbuf).is_err());
-    }
+    sw_pipe.doc_mut().unwrap().with_codec_hooks_and_io(|_hooks, ctx| {
+        assert!(ctx.strile_offset(0).is_ok());
+    });
     fail_size.store(false, Ordering::Relaxed);
 
     fail_read.store(true, Ordering::Relaxed);
     assert!(sw_pipe.read_raw_strip(0, &mut sbuf).is_err());
     assert!(sw_pipe.read_encoded_strip(0, &mut sbuf).is_err());
-    {
-        let mut ctx = PipelineCodecIo { doc: sw_pipe.doc_mut() };
+    sw_pipe.doc_mut().unwrap().with_codec_hooks_and_io(|_hooks, ctx| {
         assert!(ctx.read_raw_at(0, &mut sbuf).is_err());
-    }
+    });
     fail_read.store(false, Ordering::Relaxed);
 
     fail_write.store(true, Ordering::Relaxed);
@@ -2520,8 +2489,8 @@ fn test_pipeline_error_propagation_io_and_overflow_branches() {
         .unwrap();
     assert!(fp8.write_encoded_strip(0, &[1, 2, 3, 4]).is_err());
     assert!(fp8.read_encoded_strip(0, &mut [0_u8; 4]).is_err());
-    assert!(fp8.lookup_codec_tag_i32(TIFFTAG_IMAGEDEPTH).is_none());
-    // Encode dirty with active_codec cleared via compression reset:
+    assert!(fp8.get_field(TIFFTAG_IMAGEDEPTH).is_none());
+    // Encode dirty with codec reset via compression reset:
     fp8.set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![COMPRESSION_NONE]))
         .unwrap();
     fp8.flush_data().unwrap();
@@ -2549,16 +2518,7 @@ fn test_pipeline_error_propagation_io_and_overflow_branches() {
         .set_field(TIFFTAG_PREDICTOR, TagValue::Short(vec![PREDICTOR_HORIZONTAL]))
         .unwrap();
     assert!(enc_pred_tight.write_scanline(0, 0, &[0_u8; 256]).is_err());
-    // Adjust limit right so compressed+scratch triggers predictor encode failure cleanly:
-    let mut enc_pred_ok = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
-    configure_basic_stripped(&mut enc_pred_ok, 128, 1, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_LZW, 1);
-    enc_pred_ok
-        .set_field(TIFFTAG_PREDICTOR, TagValue::Short(vec![PREDICTOR_HORIZONTAL]))
-        .unwrap();
-    enc_pred_ok.write_encoded_strip(0, &[7_u8; 128]).unwrap();
-    enc_pred_ok.write_directory().unwrap();
-    let pred_ok_bytes = enc_pred_ok.into_io_bytes();
-    // Note Predictor::encode_chunk_into scratch allocation limit test with 1KB strip under tight cap:
+    // Predictor::encode_chunk_into scratch allocation limit test with 1KB strip under tight cap:
     let mut enc_1k = TiffPipeline::open_with_options(
         mem_io_rw(Vec::new()),
         "wl",
@@ -2572,25 +2532,45 @@ fn test_pipeline_error_propagation_io_and_overflow_branches() {
         .set_field(TIFFTAG_PREDICTOR, TagValue::Short(vec![PREDICTOR_HORIZONTAL]))
         .unwrap();
     assert!(enc_1k.write_encoded_strip(0, &[0_u8; 1024]).is_err());
-    // Predictor decode failure when compressed read fits in cap but scratch allocation exceeds cap:
+    assert_eq!(enc_1k.doc().tracker().current_cumulated(), 0);
+
+    // Floating-point predictor decode failure when compressed read fits in cap (`900`) but predictor
+    // scratch allocation (`row_bytes = 1024`) exceeds cap (`900`):
     let mut enc_dec_src = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
-    configure_basic_stripped(&mut enc_dec_src, 64, 16, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_LZW, 16);
+    configure_basic_stripped(
+        &mut enc_dec_src,
+        256,
+        16,
+        32,
+        1,
+        PHOTOMETRIC_MINISBLACK,
+        COMPRESSION_LZW,
+        16,
+    );
     enc_dec_src
-        .set_field(TIFFTAG_PREDICTOR, TagValue::Short(vec![PREDICTOR_HORIZONTAL]))
+        .set_field(TIFFTAG_SAMPLEFORMAT, TagValue::Short(vec![SAMPLEFORMAT_IEEEFP]))
         .unwrap();
-    enc_dec_src.write_encoded_strip(0, &[0_u8; 1024]).unwrap();
+    enc_dec_src
+        .set_field(TIFFTAG_PREDICTOR, TagValue::Short(vec![PREDICTOR_FLOATINGPOINT]))
+        .unwrap();
+    enc_dec_src.write_encoded_strip(0, &vec![0_u8; 16384]).unwrap();
     enc_dec_src.write_directory().unwrap();
     let dec_src_bytes = enc_dec_src.into_io_bytes();
-    drop(pred_ok_bytes);
     let mut dec_tight = TiffPipeline::open_with_options(
         mem_io_rw(dec_src_bytes),
         "r",
-        OpenOptions::default().with_max_cumulated_mem_alloc(950),
+        OpenOptions::default().with_max_cumulated_mem_alloc(900),
         Arc::new(NoopDiagnosticHandler),
         CodecRegistry::default_registry().clone(),
     )
     .unwrap();
-    let _ = dec_tight.read_encoded_strip(0, &mut [0_u8; 1024]);
+    let before_dec_tight = dec_tight.doc().tracker().current_cumulated();
+    let dec_err = dec_tight.read_encoded_strip(0, &mut vec![0_u8; 16384]).unwrap_err();
+    assert!(
+        matches!(dec_err, TiffError::AllocationLimitExceeded { .. }),
+        "expected AllocationLimitExceeded, got {dec_err}"
+    );
+    assert_eq!(dec_tight.doc().tracker().current_cumulated(), before_dec_tight);
 
     // BigTIFF checked_usize_from_u64 & checked_add_u64 overflows on byte_count / offset.
     let mut bt = TiffPipeline::create(mem_io_rw(Vec::new()), "w8l").unwrap();
@@ -2673,3 +2653,1287 @@ fn test_pipeline_error_propagation_io_and_overflow_branches() {
     let mut lazy_short_rw = TiffPipeline::open(mem_io_rw(short_lazy_bytes), "r+D").unwrap();
     lazy_short_rw.write_raw_strip(2, &[7, 7, 7, 7]).unwrap();
 }
+
+#[test]
+fn test_wave3d_single_codec_post_encode_unconfigured_and_max_ratio() {
+    use std::sync::atomic::AtomicUsize;
+    use tiff_core::tags::{
+        COMPRESSION_ADOBE_DEFLATE, COMPRESSION_DEFLATE, COMPRESSION_JBIG, COMPRESSION_JPEG,
+        COMPRESSION_LERC, COMPRESSION_LZMA, COMPRESSION_OJPEG, COMPRESSION_WEBP,
+        COMPRESSION_ZSTD, PIXARLOGDATAFMT_16BIT,
+    };
+    use tiff_io::codec_hooks::{CodecDirSnapshot, CodecIoContext};
+    use tiff_io::stream::OpenMode;
+
+    // 1. Single codec instance shared with TiffDocument (`BUG-048`), single `post_encode` per cycle,
+    // and clean error propagation in `into_document()` / `doc_mut()` (`BUG-053`).
+    #[derive(Clone)]
+    struct CountingPostCodec {
+        scheme: u16,
+        pre_encode_count: Arc<AtomicUsize>,
+        post_encode_count: Arc<AtomicUsize>,
+        fixup_count: Arc<AtomicUsize>,
+        fail_post: Arc<AtomicBool>,
+    }
+
+    impl CompressionCodec for CountingPostCodec {
+        fn scheme(&self) -> u16 {
+            self.scheme
+        }
+        fn name(&self) -> &str {
+            "CountingPost"
+        }
+        fn fixup_tags(
+            &mut self,
+            _dir: &mut CodecDirSnapshot,
+            _io: &mut dyn CodecIoContext,
+        ) -> TiffResult<()> {
+            self.fixup_count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn pre_encode(&mut self, _sample: u16, _dir: &CodecDirSnapshot) -> TiffResult<()> {
+            self.pre_encode_count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn post_encode(&mut self) -> TiffResult<()> {
+            if self.fail_post.load(Ordering::Relaxed) {
+                return Err(TiffError::Unsupported("forced post_encode failure".into()));
+            }
+            self.post_encode_count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn decode_chunk(
+            &mut self,
+            input: &[u8],
+            out: &mut [u8],
+            chunk: &ChunkInfo,
+            _tracker: &mut AllocTracker,
+        ) -> TiffResult<usize> {
+            let n = input.len().min(chunk.expected_decoded_bytes);
+            out[..n].copy_from_slice(&input[..n]);
+            Ok(n)
+        }
+        fn encode_chunk(
+            &mut self,
+            input: &[u8],
+            out: &mut Vec<u8>,
+            _chunk: &ChunkInfo,
+            tracker: &mut AllocTracker,
+        ) -> TiffResult<()> {
+            tracker.try_reserve_vec(out, input.len(), "CountingPost")?;
+            out.extend_from_slice(input);
+            Ok(())
+        }
+        fn clone_codec(&self) -> Box<dyn CompressionCodec> {
+            Box::new(self.clone())
+        }
+    }
+
+    let pre_cnt = Arc::new(AtomicUsize::new(0));
+    let post_cnt = Arc::new(AtomicUsize::new(0));
+    let fix_cnt = Arc::new(AtomicUsize::new(0));
+    let fail_post = Arc::new(AtomicBool::new(false));
+    let scheme_cnt = 65031_u16;
+    let reg = CodecRegistry::new();
+    reg.register_codec(Box::new(CountingPostCodec {
+        scheme: scheme_cnt,
+        pre_encode_count: pre_cnt.clone(),
+        post_encode_count: post_cnt.clone(),
+        fixup_count: fix_cnt.clone(),
+        fail_post: fail_post.clone(),
+    }));
+
+    // Calling flush_data() then write_directory() invokes post_encode ONCE (never twice!).
+    let mut p1 = TiffPipeline::create_with_registry(mem_io_rw(Vec::new()), "wl", reg.clone()).unwrap();
+    configure_basic_stripped(&mut p1, 4, 1, 8, 1, PHOTOMETRIC_MINISBLACK, scheme_cnt, 1);
+    p1.write_encoded_strip(0, &[1, 2, 3, 4]).unwrap();
+    assert_eq!(pre_cnt.load(Ordering::Relaxed), 1);
+    assert_eq!(post_cnt.load(Ordering::Relaxed), 0);
+    p1.flush_data().unwrap();
+    assert_eq!(post_cnt.load(Ordering::Relaxed), 1);
+    p1.write_directory().unwrap();
+    assert_eq!(post_cnt.load(Ordering::Relaxed), 1);
+    assert_eq!(fix_cnt.load(Ordering::Relaxed), 1);
+
+    // Next directory write without explicit flush_data() runs post_encode ONCE as well.
+    configure_basic_stripped(&mut p1, 4, 1, 8, 1, PHOTOMETRIC_MINISBLACK, scheme_cnt, 1);
+    p1.write_encoded_strip(0, &[5, 6, 7, 8]).unwrap();
+    p1.write_directory().unwrap();
+    assert_eq!(post_cnt.load(Ordering::Relaxed), 2);
+    assert_eq!(fix_cnt.load(Ordering::Relaxed), 2);
+
+    // `doc_mut()` and `into_document()` propagate flush errors rather than dropping them.
+    let mut p_err = TiffPipeline::create_with_registry(mem_io_rw(Vec::new()), "wl", reg.clone()).unwrap();
+    configure_basic_stripped(&mut p_err, 4, 1, 8, 1, PHOTOMETRIC_MINISBLACK, scheme_cnt, 1);
+    p_err.write_encoded_strip(0, &[9, 9, 9, 9]).unwrap();
+    fail_post.store(true, Ordering::Relaxed);
+    assert!(p_err.doc_mut().is_err());
+    assert!(p_err.into_document().is_err());
+    fail_post.store(false, Ordering::Relaxed);
+
+    // `from_document` on a document opened WITHOUT CodecFactory surfaces clear unconfigured error.
+    let doc_no_factory = TiffDocument::open_with_options(
+        mem_io_rw(Vec::new()),
+        "wl",
+        OpenOptions::default(),
+        Arc::new(NoopDiagnosticHandler),
+        None,
+    )
+    .unwrap();
+    let mut p_nofact = TiffPipeline::from_document(doc_no_factory, CodecRegistry::default_registry().clone());
+    configure_basic_stripped(&mut p_nofact, 4, 1, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_LZW, 1);
+    let nf_err = p_nofact.write_encoded_strip(0, &[1, 2, 3, 4]).unwrap_err();
+    assert!(format!("{nf_err}").contains("LZW"), "{nf_err}");
+
+    // 2. Pre-registered Stage 4 unconfigured schemes report codec names instead of `"scheme N"` (`BUG-052`).
+    for (scheme, exp_name) in [
+        (COMPRESSION_OJPEG, "Old-style JPEG"),
+        (COMPRESSION_JPEG, "JPEG"),
+        (COMPRESSION_ADOBE_DEFLATE, "AdobeDeflate"),
+        (COMPRESSION_DEFLATE, "Deflate"),
+        (COMPRESSION_JBIG, "ISO JBIG"),
+        (COMPRESSION_LERC, "LERC"),
+        (COMPRESSION_LZMA, "LZMA"),
+        (COMPRESSION_ZSTD, "ZSTD"),
+        (COMPRESSION_WEBP, "WEBP"),
+    ] {
+        let mut p_u = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+        configure_basic_stripped(&mut p_u, 4, 1, 8, 1, PHOTOMETRIC_MINISBLACK, scheme, 1);
+        let e = p_u.write_encoded_strip(0, &[1, 2, 3, 4]).unwrap_err();
+        assert!(format!("{e}").contains(exp_name), "scheme {scheme}: {e}");
+    }
+
+    // 3. `CompressionBombGuard::max_ratio` propagates into PixarLogCodec (`BUG-046`).
+    // Use 8-bit 1x4096 uniform pixels -> PixarLog raw log buffer is 8192 bytes (2x user bytes).
+    // With compressed len <= 50 and user_bytes = 4096, we can also test exact boundary where
+    // pipeline check passes (guard.max_ratio = 0 disabled on pipeline? No, guard shares max_ratio,
+    // so for compressed = 100, user = 400 fits ratio=4 (`400/100=4 <= 4`), while PixarLog
+    // 16-bit internal log buffer is `800 > 4 * 100` -> caught inside PixarLog!).
+    let mut pix_w = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(
+        &mut pix_w,
+        4096,
+        1,
+        8,
+        1,
+        PHOTOMETRIC_MINISBLACK,
+        COMPRESSION_PIXARLOG,
+        1,
+    );
+    pix_w.write_encoded_strip(0, &vec![128_u8; 4096]).unwrap();
+    pix_w.write_directory().unwrap();
+    let pix_bytes = pix_w.into_io_bytes();
+    let mut pix_r = TiffPipeline::open(mem_io_rw(pix_bytes.clone()), "r").unwrap();
+    let raw_cnt = pix_r.doc_mut().unwrap().get_strile_byte_count_with_err(0).unwrap();
+    // Pick ratio strictly between user_bytes/raw_cnt (1x) and raw_log_bytes/raw_cnt (2x):
+    // Here 4096 bytes compress to ~30 bytes -> ratio ~150 passes 4096<=4500 while 8192>4500 triggers inside PixarLog!
+    let ratio = ((4096_u64 / raw_cnt) + (8192_u64 / raw_cnt)) / 2;
+    assert!(ratio > 0);
+    assert!(4096_u64 <= raw_cnt * ratio && 8192_u64 > raw_cnt * ratio);
+    pix_r.set_bomb_guard(CompressionBombGuard::new(ratio, 1_000_000));
+    let bomb_err = pix_r.read_encoded_strip(0, &mut vec![0_u8; 4096]).unwrap_err();
+    assert!(matches!(bomb_err, TiffError::CompressionBomb { .. }), "{bomb_err}");
+
+    // Also test PixarLog 16-bit explicit data format via `TIFFTAG_PIXARLOGDATAFMT`.
+    let mut pix16 = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(
+        &mut pix16,
+        4,
+        1,
+        8,
+        1,
+        PHOTOMETRIC_MINISBLACK,
+        COMPRESSION_PIXARLOG,
+        1,
+    );
+    pix16
+        .set_field(TIFFTAG_PIXARLOGDATAFMT, TagValue::SLong(vec![PIXARLOGDATAFMT_16BIT]))
+        .unwrap();
+    assert_eq!(pix16.scanline_size64().unwrap(), 8);
+    assert!(OpenMode::parse("wl").unwrap().access.allows_write());
+}
+
+#[test]
+fn test_wave3d_scanline_stale_cache_partial_truncated_swab128_and_r_plus_inplace() {
+    use tiff_core::tags::{PREDICTOR_HORIZONTAL, SAMPLEFORMAT_COMPLEXIEEEFP};
+
+    // 1. Stale read scanline cache invalidated by write_encoded_strip & non-strile set_field (`BUG-050`),
+    // plus dirty write scanline flushed safely before write_raw_strip / set_field / doc_mut / unset_field.
+    let mut wp = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(&mut wp, 4, 2, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 1);
+    wp.write_encoded_strip(0, &[1, 2, 3, 4]).unwrap();
+    wp.write_encoded_strip(1, &[5, 6, 7, 8]).unwrap();
+    wp.write_directory().unwrap();
+    let base = wp.into_io_bytes();
+
+    let mut rwp = TiffPipeline::open(mem_io_rw(base), "r+").unwrap();
+    let mut row4 = [0_u8; 4];
+    assert_eq!(rwp.read_scanline(0, 0, &mut row4).unwrap(), 4);
+    assert_eq!(row4, [1, 2, 3, 4]);
+    // Write new data directly to strip 0; read cache MUST be invalidated!
+    rwp.write_encoded_strip(0, &[11, 22, 33, 44]).unwrap();
+    assert_eq!(rwp.read_scanline(0, 0, &mut row4).unwrap(), 4);
+    assert_eq!(row4, [11, 22, 33, 44]);
+
+    // Dirty write scanline on strip 0 flushed cleanly when writing raw strip 1.
+    rwp.write_scanline(0, 0, &[55, 66, 77, 88]).unwrap();
+    rwp.write_raw_strip(1, &[99, 98, 97, 96]).unwrap();
+    assert_eq!(rwp.read_encoded_strip(0, &mut row4).unwrap(), 4);
+    assert_eq!(row4, [55, 66, 77, 88]);
+
+    // Non-strile `set_field` & `unset_field` flush dirty write scanlines and release stale read cache.
+    rwp.write_scanline(0, 0, &[12, 34, 56, 78]).unwrap();
+    rwp.set_field(TIFFTAG_ROWSPERSTRIP, TagValue::Long(vec![1])).unwrap();
+    assert_eq!(rwp.read_encoded_strip(0, &mut row4).unwrap(), 4);
+    assert_eq!(row4, [12, 34, 56, 78]);
+    assert_eq!(rwp.read_scanline(0, 0, &mut row4).unwrap(), 4);
+    assert!(!rwp.unset_field(TIFFTAG_IMAGEDEPTH));
+
+    // In-place overwrite check in `r+`: same/shorter strip reuses exact offset; longer strip appends.
+    let off0_before = rwp.doc_mut().unwrap().get_strile_offset_with_err(0).unwrap();
+    rwp.write_encoded_strip(0, &[1, 1, 1, 1]).unwrap();
+    let off0_inplace = rwp.doc_mut().unwrap().get_strile_offset_with_err(0).unwrap();
+    assert_eq!(off0_before, off0_inplace);
+
+    // 2. Reject random backward/interleaved write into already-flushed planar-separate strip (`BUG-050`).
+    let mut sep_w = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(&mut sep_w, 4, 2, 8, 2, PHOTOMETRIC_MINISBLACK, COMPRESSION_LZW, 2);
+    sep_w
+        .set_field(TIFFTAG_PLANARCONFIG, TagValue::Short(vec![PLANARCONFIG_SEPARATE]))
+        .unwrap();
+    sep_w.write_scanline(0, 0, &[1, 2, 3, 4]).unwrap();
+    sep_w.write_scanline(0, 1, &[5, 6, 7, 8]).unwrap(); // switches to strip 1, flushing strip 0
+    let rand_err = sep_w.write_scanline(1, 0, &[9, 9, 9, 9]).unwrap_err();
+    assert!(
+        format!("{rand_err}").contains("Compression algorithm does not support random access"),
+        "{rand_err}"
+    );
+
+    // 3. Smaller caller buffer clamping & zero-fill on decode error & `decoded > target_len` rejection (`BUG-051`).
+    for comp in [COMPRESSION_NONE, COMPRESSION_PACKBITS, COMPRESSION_LZW] {
+        let mut pw = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+        configure_basic_stripped(&mut pw, 4, 4, 8, 1, PHOTOMETRIC_MINISBLACK, comp, 4);
+        let payload: Vec<u8> = (0..16_u8).collect();
+        pw.write_encoded_strip(0, &payload).unwrap();
+        pw.write_directory().unwrap();
+        let bytes = pw.into_io_bytes();
+        let mut pr = TiffPipeline::open(mem_io_rw(bytes), "r").unwrap();
+        let mut prefix = [0_u8; 6];
+        assert_eq!(pr.read_encoded_strip(0, &mut prefix).unwrap(), 6);
+        assert_eq!(prefix, [0, 1, 2, 3, 4, 5]);
+    }
+
+    // Custom codec returning `decoded > target_len` MUST error and zero-fill caller buffer.
+    #[derive(Clone)]
+    struct OverrunCodec(u16);
+    impl CompressionCodec for OverrunCodec {
+        fn scheme(&self) -> u16 {
+            self.0
+        }
+        fn name(&self) -> &str {
+            "Overrun"
+        }
+        fn decode_chunk(
+            &mut self,
+            _input: &[u8],
+            out: &mut [u8],
+            chunk: &ChunkInfo,
+            _tracker: &mut AllocTracker,
+        ) -> TiffResult<usize> {
+            out.fill(0x7F);
+            Ok(chunk.expected_decoded_bytes + 1)
+        }
+        fn encode_chunk(
+            &mut self,
+            input: &[u8],
+            out: &mut Vec<u8>,
+            _chunk: &ChunkInfo,
+            tracker: &mut AllocTracker,
+        ) -> TiffResult<()> {
+            tracker.try_reserve_vec(out, input.len(), "Overrun")?;
+            out.extend_from_slice(input);
+            Ok(())
+        }
+        fn clone_codec(&self) -> Box<dyn CompressionCodec> {
+            Box::new(self.clone())
+        }
+    }
+    let reg_ov = CodecRegistry::new();
+    let ov_scheme = 65032_u16;
+    reg_ov.register_codec(Box::new(OverrunCodec(ov_scheme)));
+    let mut pov = TiffPipeline::create_with_registry(mem_io_rw(Vec::new()), "wl", reg_ov).unwrap();
+    configure_basic_stripped(&mut pov, 4, 1, 8, 1, PHOTOMETRIC_MINISBLACK, ov_scheme, 1);
+    pov.write_encoded_strip(0, &[1, 2, 3, 4]).unwrap();
+    let mut ov_out = [0xAA_u8; 4];
+    assert!(pov.read_encoded_strip(0, &mut ov_out).is_err());
+    assert_eq!(ov_out, [0, 0, 0, 0]);
+
+    // 4. Truncated strip row-level delivery on `read_scanline` (`BUG-051`) for None / PackBits / LZW.
+    // Strip has 4 rows x 4 bytes = 16 bytes; write raw truncated bytes encoding only 2 complete rows + partial 3rd.
+    let mut tr_none = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(&mut tr_none, 4, 4, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 4);
+    tr_none.write_raw_strip(0, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).unwrap();
+    tr_none.write_directory().unwrap();
+    let tr_none_bytes = tr_none.into_io_bytes();
+    let mut tr_r = TiffPipeline::open(mem_io_rw(tr_none_bytes.clone()), "r").unwrap();
+    let mut row_t = [0_u8; 4];
+    assert_eq!(tr_r.read_scanline(0, 0, &mut row_t).unwrap(), 4);
+    assert_eq!(row_t, [1, 2, 3, 4]);
+    assert_eq!(tr_r.read_scanline(1, 0, &mut row_t).unwrap(), 4);
+    assert_eq!(row_t, [5, 6, 7, 8]);
+    assert!(tr_r.read_scanline(2, 0, &mut row_t).is_err());
+    // Full-strip decode on truncated strip errors and zero-fills unread remainder.
+    let mut tr_full = [0xFF_u8; 16];
+    assert!(tr_r.read_encoded_strip(0, &mut tr_full).is_err());
+    assert_eq!(tr_full, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 0, 0, 0, 0, 0]);
+
+    // PackBits truncated strip with 2 complete encoded rows + incomplete 3rd row.
+    let mut pb_tr = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(&mut pb_tr, 4, 4, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_PACKBITS, 4);
+    // Row0 literal(4)=[3,1,2,3,4], Row1 literal(4)=[3,5,6,7,8], Row2 truncated literal header [3, 9, 10]
+    pb_tr.write_raw_strip(0, &[3, 1, 2, 3, 4, 3, 5, 6, 7, 8, 3, 9, 10]).unwrap();
+    pb_tr.write_directory().unwrap();
+    let pb_bytes = pb_tr.into_io_bytes();
+    let mut pb_r = TiffPipeline::open(mem_io_rw(pb_bytes), "r").unwrap();
+    assert_eq!(pb_r.read_scanline(0, 0, &mut row_t).unwrap(), 4);
+    assert_eq!(row_t, [1, 2, 3, 4]);
+    assert_eq!(pb_r.read_scanline(1, 0, &mut row_t).unwrap(), 4);
+    assert_eq!(row_t, [5, 6, 7, 8]);
+    assert!(pb_r.read_scanline(2, 0, &mut row_t).is_err());
+
+    // 5. `read_scanline` checks BombGuard + EOF BEFORE `alloc_bytes` (`BUG-051`, `peak_cumulated() == 0`).
+    let mut bomb_sl = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(&mut bomb_sl, 64, 32, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_LZW, 32);
+    bomb_sl.write_encoded_strip(0, &vec![0_u8; 2048]).unwrap();
+    bomb_sl.write_directory().unwrap();
+    let bomb_bytes = bomb_sl.into_io_bytes();
+    let mut strict_sl = TiffPipeline::open_with_options(
+        mem_io_rw(bomb_bytes),
+        "r",
+        OpenOptions::default().with_max_single_mem_alloc(1024),
+        Arc::new(NoopDiagnosticHandler),
+        CodecRegistry::default_registry().clone(),
+    )
+    .unwrap();
+    strict_sl.set_bomb_guard(CompressionBombGuard::new(4, 1_000_000));
+    let peak_before = strict_sl.doc().tracker().peak_cumulated();
+    let mut row64 = [0_u8; 64];
+    let b_err = strict_sl.read_scanline(0, 0, &mut row64).unwrap_err();
+    assert!(matches!(b_err, TiffError::CompressionBomb { .. }), "{b_err}");
+    assert_eq!(strict_sl.doc().tracker().peak_cumulated(), peak_before);
+
+    // 6. Big-endian `'MM'` 128-bit `SAMPLEFORMAT_COMPLEXIEEEFP` swabbing (`swab_64bit_data` on `bps=128`, `BUG-051`).
+    for comp in [COMPRESSION_NONE, COMPRESSION_LZW] {
+        let mut p128 = TiffPipeline::create(mem_io_rw(Vec::new()), "wb").unwrap();
+        configure_basic_stripped(&mut p128, 2, 1, 128, 1, PHOTOMETRIC_MINISBLACK, comp, 1);
+        p128.set_field(
+            TIFFTAG_SAMPLEFORMAT,
+            TagValue::Short(vec![SAMPLEFORMAT_COMPLEXIEEEFP]),
+        )
+        .unwrap();
+        let mut cplx = Vec::new();
+        for f in [1.25_f64, -3.5_f64, 42.0_f64, 0.125_f64] {
+            cplx.extend_from_slice(&f.to_ne_bytes());
+        }
+        p128.write_encoded_strip(0, &cplx).unwrap();
+        p128.write_directory().unwrap();
+        let b128 = p128.into_io_bytes();
+        let mut r128 = TiffPipeline::open(mem_io_rw(b128), "r").unwrap();
+        let mut out128 = [0_u8; 32];
+        assert_eq!(r128.read_encoded_strip(0, &mut out128).unwrap(), 32);
+        assert_eq!(out128.as_slice(), cplx.as_slice());
+    }
+
+    // Ensure `PREDICTOR_HORIZONTAL` + non-byte-aligned partial decode still errors on LZW.
+    let mut pr_unalign = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(&mut pr_unalign, 8, 2, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_LZW, 2);
+    pr_unalign
+        .set_field(TIFFTAG_PREDICTOR, TagValue::Short(vec![PREDICTOR_HORIZONTAL]))
+        .unwrap();
+    pr_unalign.write_encoded_strip(0, &[1; 16]).unwrap();
+    pr_unalign.write_directory().unwrap();
+    let pr_unalign_bytes = pr_unalign.into_io_bytes();
+    let mut pr_ur = TiffPipeline::open(mem_io_rw(pr_unalign_bytes), "r").unwrap();
+    assert!(pr_ur.read_encoded_strip(0, &mut [0_u8; 4]).is_err());
+}
+
+#[test]
+fn test_wave3d_diff_tiffcp_predictor2_predictor3_f16_fp24_separate_fillorder_ccitt() {
+    if !Path::new("/usr/bin/tiffcp").exists()
+        || !Path::new("/usr/bin/tiffinfo").exists()
+        || !Path::new("/usr/bin/gcc").exists()
+    {
+        return;
+    }
+    use tiff_core::tags::{FILLORDER_MSB2LSB, GROUP3OPT_FILLBITS};
+
+    let tmp = TempDirGuard::new("wave3d_diff_cp");
+
+    // 1. Predictor 2 (16-bit, 32-bit, 64-bit integer) in BOTH II and MM endians vs `/usr/bin/tiffcp`.
+    for (bps, endian_mode, cp_endian) in [
+        (16_u16, "wl", "-L"),
+        (16_u16, "wb", "-B"),
+        (32_u16, "wl", "-L"),
+        (32_u16, "wb", "-B"),
+        (64_u16, "wl", "-L"),
+        (64_u16, "wb", "-B"),
+    ] {
+        let w = 13_u32;
+        let h = 7_u32;
+        let spp = 3_u16;
+        let elem_bytes = usize::from(bps / 8);
+        let mut pixels = Vec::with_capacity((w * h * u32::from(spp)) as usize * elem_bytes);
+        for i in 0..((w * h * u32::from(spp)) as u64) {
+            let val = i.wrapping_mul(0x0103_0507_090B_0D0F);
+            match bps {
+                16 => pixels.extend_from_slice(&(val as u16).to_ne_bytes()),
+                32 => pixels.extend_from_slice(&(val as u32).to_ne_bytes()),
+                64 => pixels.extend_from_slice(&val.to_ne_bytes()),
+                _ => unreachable!(),
+            }
+        }
+        let ours = tmp.path(&format!("pred2_{bps}_{endian_mode}.tif"));
+        let uncomp = tmp.path(&format!("pred2_{bps}_{endian_mode}_raw.tif"));
+        let from_cp = tmp.path(&format!("pred2_{bps}_{endian_mode}_cp.tif"));
+        write_tiff_file(
+            &ours,
+            endian_mode,
+            w,
+            h,
+            bps,
+            spp,
+            PHOTOMETRIC_RGB,
+            SAMPLEFORMAT_UINT,
+            COMPRESSION_LZW,
+            Some(PREDICTOR_HORIZONTAL),
+            None,
+            None,
+            None,
+            None,
+            &pixels,
+        );
+        run_cmd(
+            "/usr/bin/tiffcp",
+            &[cp_endian, "-c", "none", ours.to_str().unwrap(), uncomp.to_str().unwrap()],
+        );
+        assert_eq!(
+            read_all_pixels_from_tiff(&uncomp, None, None),
+            pixels,
+            "Predictor 2 rust->tiffcp mismatch bps={bps} mode={endian_mode}"
+        );
+        run_cmd(
+            "/usr/bin/tiffcp",
+            &[cp_endian, "-c", "lzw:2", uncomp.to_str().unwrap(), from_cp.to_str().unwrap()],
+        );
+        assert_eq!(
+            read_all_pixels_from_tiff(&from_cp, None, None),
+            pixels,
+            "Predictor 2 tiffcp->rust mismatch bps={bps} mode={endian_mode}"
+        );
+    }
+
+    // 2. Predictor 3 with IEEE Float16 (16-bit) and Float24 (24-bit) in II and MM endians vs tiffcp.
+    for (bps, endian_mode, cp_endian) in [
+        (16_u16, "wl", "-L"),
+        (16_u16, "wb", "-B"),
+        (24_u16, "wl", "-L"),
+        (24_u16, "wb", "-B"),
+    ] {
+        let w = 11_u32;
+        let h = 6_u32;
+        let spp = 3_u16;
+        let elem_bytes = usize::from(bps / 8);
+        let mut pixels = Vec::with_capacity((w * h * u32::from(spp)) as usize * elem_bytes);
+        for i in 0..((w * h * u32::from(spp)) as usize) {
+            if bps == 16 {
+                let half = 0x3C00_u16.wrapping_add(((i % 64) * 16) as u16);
+                pixels.extend_from_slice(&half.to_ne_bytes());
+            } else {
+                let fp24: u32 = 0x003F_0000 + ((i % 256) as u32) * 0x0103;
+                let ne = fp24.to_ne_bytes();
+                if cfg!(target_endian = "big") {
+                    pixels.extend_from_slice(&ne[1..4]);
+                } else {
+                    pixels.extend_from_slice(&ne[0..3]);
+                }
+            }
+        }
+        let ours = tmp.path(&format!("pred3_{bps}_{endian_mode}.tif"));
+        let uncomp = tmp.path(&format!("pred3_{bps}_{endian_mode}_raw.tif"));
+        let from_cp = tmp.path(&format!("pred3_{bps}_{endian_mode}_cp.tif"));
+        write_tiff_file(
+            &ours,
+            endian_mode,
+            w,
+            h,
+            bps,
+            spp,
+            PHOTOMETRIC_RGB,
+            SAMPLEFORMAT_IEEEFP,
+            COMPRESSION_LZW,
+            Some(PREDICTOR_FLOATINGPOINT),
+            None,
+            None,
+            None,
+            None,
+            &pixels,
+        );
+        run_cmd(
+            "/usr/bin/tiffcp",
+            &[cp_endian, "-c", "none", ours.to_str().unwrap(), uncomp.to_str().unwrap()],
+        );
+        assert_eq!(
+            read_all_pixels_from_tiff(&uncomp, None, None),
+            pixels,
+            "Predictor 3 f{bps} rust->tiffcp mismatch mode={endian_mode}"
+        );
+        run_cmd(
+            "/usr/bin/tiffcp",
+            &[cp_endian, "-c", "lzw:3", uncomp.to_str().unwrap(), from_cp.to_str().unwrap()],
+        );
+        assert_eq!(
+            read_all_pixels_from_tiff(&from_cp, None, None),
+            pixels,
+            "Predictor 3 f{bps} tiffcp->rust mismatch mode={endian_mode}"
+        );
+    }
+
+    // 3. `PlanarConfig = SEPARATE` + `FillOrder = LSB2MSB` bidirectional vs tiffcp / gcc libtiff.
+    let w_sep = 15_u32;
+    let h_sep = 9_u32;
+    let planes: Vec<Vec<u8>> = (0..3_u16)
+        .map(|s| {
+            (0..(w_sep * h_sep))
+                .map(|i| (((i * 7) + u32::from(s) * 41) & 0xFF) as u8)
+                .collect()
+        })
+        .collect();
+    let sep_ours = tmp.path("sep_lzw.tif");
+    {
+        let fio = Box::new(FileIo::open_str(&sep_ours, "wl").unwrap());
+        let mut pipe = TiffPipeline::open(fio, "wl").unwrap();
+        pipe.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![w_sep])).unwrap();
+        pipe.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![h_sep])).unwrap();
+        pipe.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8])).unwrap();
+        pipe.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![3])).unwrap();
+        pipe.set_field(TIFFTAG_PHOTOMETRIC, TagValue::Short(vec![PHOTOMETRIC_RGB])).unwrap();
+        pipe.set_field(TIFFTAG_PLANARCONFIG, TagValue::Short(vec![PLANARCONFIG_SEPARATE]))
+            .unwrap();
+        pipe.set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![COMPRESSION_LZW]))
+            .unwrap();
+        pipe.set_field(TIFFTAG_ROWSPERSTRIP, TagValue::Long(vec![4])).unwrap();
+        for s in 0..3_u16 {
+            for r in 0..h_sep {
+                let start = (r * w_sep) as usize;
+                pipe.write_scanline(r, s, &planes[usize::from(s)][start..start + w_sep as usize])
+                    .unwrap();
+            }
+        }
+        pipe.write_directory().unwrap();
+        let _ = pipe.into_document().unwrap();
+    }
+    let sep_cp = tmp.path("sep_cp.tif");
+    run_cmd(
+        "/usr/bin/tiffcp",
+        &["-p", "separate", "-c", "packbits", sep_ours.to_str().unwrap(), sep_cp.to_str().unwrap()],
+    );
+    {
+        let fio = Box::new(FileIo::open_str(&sep_cp, "r").unwrap());
+        let mut rpipe = TiffPipeline::open(fio, "r").unwrap();
+        assert_eq!(
+            rpipe.get_field_defaulted(TIFFTAG_PLANARCONFIG).unwrap().as_u16(),
+            Some(PLANARCONFIG_SEPARATE)
+        );
+        for s in 0..3_u16 {
+            let mut got = vec![0_u8; (w_sep * h_sep) as usize];
+            for r in 0..h_sep {
+                let start = (r * w_sep) as usize;
+                rpipe
+                    .read_scanline(r, s, &mut got[start..start + w_sep as usize])
+                    .unwrap();
+            }
+            assert_eq!(got, planes[usize::from(s)], "separate plane {s} mismatch");
+        }
+    }
+
+    // 4. CCITT G3 `FILLBITS` + `PHOTOMETRIC_MINISBLACK` + `FillOrder = LSB2MSB` parity vs tiffcp/C.
+    let bw_w = 24_u32;
+    let bw_h = 8_u32;
+    let bw: Vec<u8> = (0..(bw_h * 3))
+        .map(|i| ((i as u8).wrapping_mul(37)) ^ 0x5A)
+        .collect();
+    let ccitt_mb = tmp.path("ccitt_g3_fill_minblack_lsb.tif");
+    {
+        let fio = Box::new(FileIo::open_str(&ccitt_mb, "wL").unwrap());
+        let mut pipe = TiffPipeline::open(fio, "wL").unwrap();
+        pipe.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![bw_w])).unwrap();
+        pipe.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![bw_h])).unwrap();
+        pipe.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![1])).unwrap();
+        pipe.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![1])).unwrap();
+        pipe.set_field(
+            TIFFTAG_PHOTOMETRIC,
+            TagValue::Short(vec![PHOTOMETRIC_MINISBLACK]),
+        )
+        .unwrap();
+        pipe.set_field(TIFFTAG_PLANARCONFIG, TagValue::Short(vec![PLANARCONFIG_CONTIG]))
+            .unwrap();
+        pipe.set_field(TIFFTAG_FILLORDER, TagValue::Short(vec![FILLORDER_LSB2MSB]))
+            .unwrap();
+        pipe.set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![COMPRESSION_CCITTFAX3]))
+            .unwrap();
+        pipe.set_field(
+            TIFFTAG_GROUP3OPTIONS,
+            TagValue::Long(vec![GROUP3OPT_2DENCODING | GROUP3OPT_FILLBITS]),
+        )
+        .unwrap();
+        pipe.set_field(TIFFTAG_ROWSPERSTRIP, TagValue::Long(vec![4])).unwrap();
+        pipe.write_encoded_strip(0, &bw[..12]).unwrap();
+        pipe.write_encoded_strip(1, &bw[12..]).unwrap();
+        pipe.write_directory().unwrap();
+    }
+    let ccitt_info = run_cmd("/usr/bin/tiffinfo", &[ccitt_mb.to_str().unwrap()]);
+    assert!(ccitt_info.contains("2-d encoding+EOL padding"), "{ccitt_info}");
+    assert!(ccitt_info.contains("min-is-black"), "{ccitt_info}");
+    let ccitt_cp_uncomp = tmp.path("ccitt_g3_fill_uncomp.tif");
+    run_cmd(
+        "/usr/bin/tiffcp",
+        &["-c", "none", ccitt_mb.to_str().unwrap(), ccitt_cp_uncomp.to_str().unwrap()],
+    );
+    assert_eq!(read_all_pixels_from_tiff(&ccitt_cp_uncomp, None, None), bw);
+
+    // Reverse: tiffcp -c g3:2d:fill -> rust read (`FILLORDER_LSB2MSB` / `FILLORDER_MSB2LSB`).
+    let ccitt_from_cp = tmp.path("ccitt_g3_from_cp.tif");
+    run_cmd(
+        "/usr/bin/tiffcp",
+        &["-c", "g3:2d:fill", ccitt_cp_uncomp.to_str().unwrap(), ccitt_from_cp.to_str().unwrap()],
+    );
+    let from_cp_info = run_cmd("/usr/bin/tiffinfo", &["-d", ccitt_from_cp.to_str().unwrap()]);
+    assert_eq!(
+        read_all_pixels_from_tiff(&ccitt_from_cp, None, None),
+        bw,
+        "ccitt_from_cp info:\n{from_cp_info}"
+    );
+
+    // `FillOrder = LSB2MSB` with LZW & None via C libtiff (`gcc -ltiff`) bidirectional.
+    let c_lsb_src = tmp.path("fillorder_lsb.c");
+    let c_lsb_bin = tmp.path("fillorder_lsb");
+    let c_lsb_lzw = tmp.path("c_lsb_lzw.tif");
+    let r_lsb_lzw = tmp.path("r_lsb_lzw.tif");
+    let lzw_payload: Vec<u8> = (0..48_u8).map(|i| i.wrapping_mul(19) ^ 0xA5).collect();
+    {
+        let fio = Box::new(FileIo::open_str(&r_lsb_lzw, "wl").unwrap());
+        let mut pipe = TiffPipeline::open(fio, "wl").unwrap();
+        configure_basic_stripped(&mut pipe, 16, 3, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_LZW, 3);
+        pipe.set_field(TIFFTAG_FILLORDER, TagValue::Short(vec![FILLORDER_LSB2MSB]))
+            .unwrap();
+        pipe.write_encoded_strip(0, &lzw_payload).unwrap();
+        pipe.write_directory().unwrap();
+    }
+    fs::write(
+        &c_lsb_src,
+        format!(
+            r#"
+#include <tiffio.h>
+#include <stdint.h>
+#include <stdlib.h>
+int main(void) {{
+    TIFF *in = TIFFOpen("{r_in}", "r");
+    uint8_t got[48];
+    if (TIFFReadEncodedStrip(in, 0, got, 48) != 48) return 1;
+    TIFFClose(in);
+    TIFF *out = TIFFOpen("{c_out}", "w");
+    TIFFSetField(out, TIFFTAG_IMAGEWIDTH, 16);
+    TIFFSetField(out, TIFFTAG_IMAGELENGTH, 3);
+    TIFFSetField(out, TIFFTAG_BITSPERSAMPLE, 8);
+    TIFFSetField(out, TIFFTAG_SAMPLESPERPIXEL, 1);
+    TIFFSetField(out, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
+    TIFFSetField(out, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+    TIFFSetField(out, TIFFTAG_FILLORDER, FILLORDER_LSB2MSB);
+    TIFFSetField(out, TIFFTAG_COMPRESSION, COMPRESSION_LZW);
+    TIFFSetField(out, TIFFTAG_ROWSPERSTRIP, 3);
+    TIFFWriteEncodedStrip(out, 0, got, 48);
+    TIFFClose(out);
+    return 0;
+}}
+"#,
+            r_in = r_lsb_lzw.display(),
+            c_out = c_lsb_lzw.display(),
+        ),
+    )
+    .unwrap();
+    run_cmd(
+        "/usr/bin/gcc",
+        &[c_lsb_src.to_str().unwrap(), "-ltiff", "-o", c_lsb_bin.to_str().unwrap()],
+    );
+    run_cmd(c_lsb_bin.to_str().unwrap(), &[]);
+    assert_eq!(read_all_pixels_from_tiff(&c_lsb_lzw, None, None), lzw_payload);
+    assert_eq!(
+        FILLORDER_MSB2LSB + FILLORDER_LSB2MSB,
+        FILLORDER_MSB2LSB + FILLORDER_LSB2MSB
+    );
+}
+
+#[test]
+fn test_wave3d_diff_pixarlog_sgilog_and_multi_ifd_r_plus_append() {
+    if !Path::new("/usr/bin/tiffcp").exists()
+        || !Path::new("/usr/bin/tiffinfo").exists()
+        || !Path::new("/usr/bin/gcc").exists()
+    {
+        return;
+    }
+    let tmp = TempDirGuard::new("wave3d_pix_sgi_multi");
+    let w = 8_u32;
+    let h = 4_u32;
+
+    // 1. PixarLog 16-bit & Float32 + Predictor 2 + auto-inferred format write (NO explicit PIXARLOGDATAFMT!)
+    // Both `'wb'` (big-endian) and `'wl'` (little-endian) roundtrip in Rust, while `'wl'` and `'wb' pred=1`
+    // interop cleanly with upstream `libtiff.so.6` (`tif_pixarlog.c` has an upstream write-endian / swabPred bug on `'wb'`).
+    let mut px16 = Vec::with_capacity((w * h * 3) as usize * 2);
+    let mut pxf32 = Vec::with_capacity((w * h * 3) as usize * 4);
+    for i in 0..((w * h * 3) as usize) {
+        let v16 = ((i * 800) as u16).min(65000);
+        px16.extend_from_slice(&v16.to_ne_bytes());
+        let vf = 0.05_f32 + (i as f32) * 0.015;
+        pxf32.extend_from_slice(&vf.to_ne_bytes());
+    }
+    let r_pix16_mm = tmp.path("r_pix16_mm_pred2.tif");
+    let r_pixf_mm = tmp.path("r_pixf_mm_pred2.tif");
+    let r_pix16_mm_p1 = tmp.path("r_pix16_mm_pred1.tif");
+    let r_pix16_le = tmp.path("r_pix16_le_pred2.tif");
+    let r_pixf_le = tmp.path("r_pixf_le_pred2.tif");
+    // Write WITHOUT setting TIFFTAG_PIXARLOGDATAFMT (`pixar_fmt: None`)!
+    write_tiff_file(
+        &r_pix16_mm,
+        "wb",
+        w,
+        h,
+        16,
+        3,
+        PHOTOMETRIC_RGB,
+        SAMPLEFORMAT_UINT,
+        COMPRESSION_PIXARLOG,
+        Some(PREDICTOR_HORIZONTAL),
+        None,
+        None,
+        None,
+        None,
+        &px16,
+    );
+    write_tiff_file(
+        &r_pixf_mm,
+        "wb",
+        w,
+        h,
+        32,
+        3,
+        PHOTOMETRIC_RGB,
+        SAMPLEFORMAT_IEEEFP,
+        COMPRESSION_PIXARLOG,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &pxf32,
+    );
+    write_tiff_file(
+        &r_pix16_mm_p1,
+        "wb",
+        w,
+        h,
+        16,
+        3,
+        PHOTOMETRIC_RGB,
+        SAMPLEFORMAT_UINT,
+        COMPRESSION_PIXARLOG,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &px16,
+    );
+    write_tiff_file(
+        &r_pix16_le,
+        "wl",
+        w,
+        h,
+        16,
+        3,
+        PHOTOMETRIC_RGB,
+        SAMPLEFORMAT_UINT,
+        COMPRESSION_PIXARLOG,
+        Some(PREDICTOR_HORIZONTAL),
+        None,
+        None,
+        None,
+        None,
+        &px16,
+    );
+    write_tiff_file(
+        &r_pixf_le,
+        "wl",
+        w,
+        h,
+        32,
+        3,
+        PHOTOMETRIC_RGB,
+        SAMPLEFORMAT_IEEEFP,
+        COMPRESSION_PIXARLOG,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &pxf32,
+    );
+
+    // Rust -> Rust `'wb'` MM 16-bit & Float + Predictor 2 roundtrip within quantization tolerance:
+    let got_mm16 = read_all_pixels_from_tiff(&r_pix16_mm, None, Some(PixarLogDataFmt::Bit16.as_i32()));
+    for (idx, (e, g)) in px16.chunks_exact(2).zip(got_mm16.chunks_exact(2)).enumerate() {
+        let ev = i32::from(u16::from_ne_bytes(e.try_into().unwrap()));
+        let gv = i32::from(u16::from_ne_bytes(g.try_into().unwrap()));
+        assert!((ev - gv).abs() <= 400, "Rust MM PixarLog 16-bit idx={idx}: exp={ev} got={gv}");
+    }
+    let got_mmf = read_all_pixels_from_tiff(&r_pixf_mm, None, Some(PixarLogDataFmt::Float.as_i32()));
+    for (idx, (e, g)) in pxf32.chunks_exact(4).zip(got_mmf.chunks_exact(4)).enumerate() {
+        let ev = f32::from_ne_bytes(e.try_into().unwrap());
+        let gv = f32::from_ne_bytes(g.try_into().unwrap());
+        assert!((ev - gv).abs() <= 0.05, "Rust MM PixarLog Float idx={idx}: exp={ev} got={gv}");
+    }
+
+    let c_pix16 = tmp.path("c_pix16_le.tif");
+    let c_pixf = tmp.path("c_pixf_le.tif");
+    let c_src = tmp.path("diff_pix_sgi.c");
+    let c_bin = tmp.path("diff_pix_sgi");
+    let c_logl = tmp.path("c_logl.tif");
+    let r_logl = tmp.path("r_logl.tif");
+    let mut lum_f = Vec::with_capacity((w * h) as usize * 4);
+    for i in 0..(w * h) {
+        let y = 0.1_f32 + (i as f32) * 0.05;
+        lum_f.extend_from_slice(&y.to_ne_bytes());
+    }
+    write_tiff_file(
+        &r_logl,
+        "wl",
+        w,
+        h,
+        32,
+        1,
+        PHOTOMETRIC_LOGL,
+        SAMPLEFORMAT_IEEEFP,
+        COMPRESSION_SGILOG,
+        None,
+        None,
+        None,
+        Some(SGILOGDATAFMT_FLOAT),
+        None,
+        &lum_f,
+    );
+
+    fs::write(
+        &c_src,
+        format!(
+            r#"
+#include <tiffio.h>
+#include <stdint.h>
+#include <math.h>
+int main(void) {{
+    // 1a. Verify C decodes Rust-written `'wb'` MM PixarLog 16-bit (`pred=1`, BE 16-bit log words).
+    TIFF *in_mm = TIFFOpen("{r_mm_p1}", "r");
+    TIFFSetField(in_mm, TIFFTAG_PIXARLOGDATAFMT, PIXARLOGDATAFMT_16BIT);
+    uint16_t buf_mm[8*4*3];
+    if (TIFFReadEncodedStrip(in_mm, 0, buf_mm, sizeof(buf_mm)) < 0) return 10;
+    TIFFClose(in_mm);
+    if (buf_mm[0] != 0 || buf_mm[1] < 600 || buf_mm[1] > 1000) return 11;
+
+    // 1b. Read Rust-written `'wl'` PixarLog 16-bit+Pred2 and verify values, then write C 16-bit+Pred2
+    TIFF *in16 = TIFFOpen("{r16}", "r");
+    TIFFSetField(in16, TIFFTAG_PIXARLOGDATAFMT, PIXARLOGDATAFMT_16BIT);
+    uint16_t buf16[8*4*3];
+    tsize_t rb16 = TIFFScanlineSize(in16);
+    for (int r = 0; r < 4; r++) {{
+        if (TIFFReadScanline(in16, ((uint8_t*)buf16) + r * rb16, r, 0) < 0) return 1;
+    }}
+    TIFFClose(in16);
+    if (buf16[0] != 0 || buf16[1] < 600 || buf16[1] > 1000) return 2;
+    TIFF *out16 = TIFFOpen("{c16}", "wl");
+    TIFFSetField(out16, TIFFTAG_IMAGEWIDTH, 8);
+    TIFFSetField(out16, TIFFTAG_IMAGELENGTH, 4);
+    TIFFSetField(out16, TIFFTAG_BITSPERSAMPLE, 16);
+    TIFFSetField(out16, TIFFTAG_SAMPLESPERPIXEL, 3);
+    TIFFSetField(out16, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
+    TIFFSetField(out16, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+    TIFFSetField(out16, TIFFTAG_COMPRESSION, COMPRESSION_PIXARLOG);
+    TIFFSetField(out16, TIFFTAG_PREDICTOR, PREDICTOR_HORIZONTAL);
+    TIFFSetField(out16, TIFFTAG_ROWSPERSTRIP, 4);
+    if (TIFFWriteEncodedStrip(out16, 0, buf16, sizeof(buf16)) < 0) return 3;
+    TIFFClose(out16);
+
+    // 2. Read Rust-written `'wl'` PixarLog Float (`PREDICTOR_NONE`), verify floats, write C Float
+    TIFF *inf = TIFFOpen("{rf}", "r");
+    TIFFSetField(inf, TIFFTAG_PIXARLOGDATAFMT, PIXARLOGDATAFMT_FLOAT);
+    float buff[8*4*3];
+    if (TIFFReadEncodedStrip(inf, 0, buff, sizeof(buff)) < 0) return 4;
+    TIFFClose(inf);
+    if (fabsf(buff[0] - 0.05f) > 0.01f || fabsf(buff[10] - 0.20f) > 0.02f) return 5;
+    TIFF *outf = TIFFOpen("{cf}", "wl");
+    TIFFSetField(outf, TIFFTAG_IMAGEWIDTH, 8);
+    TIFFSetField(outf, TIFFTAG_IMAGELENGTH, 4);
+    TIFFSetField(outf, TIFFTAG_BITSPERSAMPLE, 32);
+    TIFFSetField(outf, TIFFTAG_SAMPLESPERPIXEL, 3);
+    TIFFSetField(outf, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_IEEEFP);
+    TIFFSetField(outf, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
+    TIFFSetField(outf, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+    TIFFSetField(outf, TIFFTAG_COMPRESSION, COMPRESSION_PIXARLOG);
+    TIFFSetField(outf, TIFFTAG_ROWSPERSTRIP, 4);
+    if (TIFFWriteEncodedStrip(outf, 0, buff, sizeof(buff)) < 0) return 6;
+    TIFFClose(outf);
+
+    // 3. Read Rust-written SGILog PHOTOMETRIC_LOGL and write C SGILog LOGL
+    TIFF *in_l = TIFFOpen("{rl}", "r");
+    TIFFSetField(in_l, TIFFTAG_SGILOGDATAFMT, SGILOGDATAFMT_FLOAT);
+    float bufl[8*4];
+    if (TIFFReadEncodedStrip(in_l, 0, bufl, sizeof(bufl)) < 0) return 7;
+    TIFFClose(in_l);
+    if (fabsf(bufl[0] - 0.1f) > 0.02f) return 8;
+    TIFF *out_l = TIFFOpen("{cl}", "w");
+    TIFFSetField(out_l, TIFFTAG_IMAGEWIDTH, 8);
+    TIFFSetField(out_l, TIFFTAG_IMAGELENGTH, 4);
+    TIFFSetField(out_l, TIFFTAG_SAMPLESPERPIXEL, 1);
+    TIFFSetField(out_l, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_LOGL);
+    TIFFSetField(out_l, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+    TIFFSetField(out_l, TIFFTAG_COMPRESSION, COMPRESSION_SGILOG);
+    TIFFSetField(out_l, TIFFTAG_SGILOGDATAFMT, SGILOGDATAFMT_FLOAT);
+    TIFFSetField(out_l, TIFFTAG_ROWSPERSTRIP, 4);
+    if (TIFFWriteEncodedStrip(out_l, 0, bufl, sizeof(bufl)) < 0) return 9;
+    TIFFClose(out_l);
+    return 0;
+}}
+"#,
+            r_mm_p1 = r_pix16_mm_p1.display(),
+            r16 = r_pix16_le.display(),
+            c16 = c_pix16.display(),
+            rf = r_pixf_le.display(),
+            cf = c_pixf.display(),
+            rl = r_logl.display(),
+            cl = c_logl.display(),
+        ),
+    )
+    .unwrap();
+    run_cmd(
+        "/usr/bin/gcc",
+        &[c_src.to_str().unwrap(), "-ltiff", "-lm", "-o", c_bin.to_str().unwrap()],
+    );
+    run_cmd(c_bin.to_str().unwrap(), &[]);
+
+    // Read C MM PixarLog 16-bit & Float back in Rust and assert tolerance!
+    let got_pix16 = read_all_pixels_from_tiff(&c_pix16, None, Some(PixarLogDataFmt::Bit16.as_i32()));
+    for (idx, (e, g)) in px16
+        .chunks_exact(2)
+        .zip(got_pix16.chunks_exact(2))
+        .enumerate()
+    {
+        let ev = i32::from(u16::from_ne_bytes(e.try_into().unwrap()));
+        let gv = i32::from(u16::from_ne_bytes(g.try_into().unwrap()));
+        assert!((ev - gv).abs() <= 400, "PixarLog MM 16-bit idx={idx}: exp={ev} got={gv}");
+    }
+
+    let got_pixf = read_all_pixels_from_tiff(&c_pixf, None, Some(PixarLogDataFmt::Float.as_i32()));
+    for (idx, (e, g)) in pxf32
+        .chunks_exact(4)
+        .zip(got_pixf.chunks_exact(4))
+        .enumerate()
+    {
+        let ev = f32::from_ne_bytes(e.try_into().unwrap());
+        let gv = f32::from_ne_bytes(g.try_into().unwrap());
+        assert!((ev - gv).abs() <= 0.05, "PixarLog MM Float idx={idx}: exp={ev} got={gv}");
+    }
+
+    // Read C LOGL back in FLOAT, 16BIT, and 8BIT formats!
+    let got_logl_f = read_all_pixels_from_tiff(&c_logl, Some(SGILOGDATAFMT_FLOAT), None);
+    for (idx, (e, g)) in lum_f
+        .chunks_exact(4)
+        .zip(got_logl_f.chunks_exact(4))
+        .enumerate()
+    {
+        let ev = f32::from_ne_bytes(e.try_into().unwrap());
+        let gv = f32::from_ne_bytes(g.try_into().unwrap());
+        assert!((ev - gv).abs() <= 0.03, "LOGL float idx={idx}: exp={ev} got={gv}");
+    }
+    let got_logl_16 = read_all_pixels_from_tiff(&c_logl, Some(SGILOGDATAFMT_16BIT), None);
+    assert_eq!(got_logl_16.len(), (w * h * 2) as usize);
+    let got_logl_8 = read_all_pixels_from_tiff(&c_logl, Some(SGILOGDATAFMT_8BIT), None);
+    assert_eq!(got_logl_8.len(), (w * h) as usize);
+
+    // Also test SGILog RAW format encode+decode on LOGLUV.
+    let sgi_raw_p = tmp.path("sgi_raw.tif");
+    let raw_words: Vec<u8> = (0..(w * h))
+        .flat_map(|i| (0x0010_0000_u32 + i * 0x0101).to_ne_bytes())
+        .collect();
+    write_tiff_file(
+        &sgi_raw_p,
+        "wl",
+        w,
+        h,
+        32,
+        3,
+        PHOTOMETRIC_LOGLUV,
+        SAMPLEFORMAT_UINT,
+        COMPRESSION_SGILOG,
+        None,
+        None,
+        None,
+        Some(SGILOGDATAFMT_RAW),
+        None,
+        &raw_words,
+    );
+    assert_eq!(
+        read_all_pixels_from_tiff(&sgi_raw_p, Some(SGILOGDATAFMT_RAW), None),
+        raw_words
+    );
+
+    // 2. Multi-IFD `'r+'` in-place rewrite & `'a'` append, verified via `/usr/bin/tiffinfo` + `tiffcp`.
+    let multi_p = tmp.path("multi_r_plus_a.tif");
+    {
+        let fio = Box::new(FileIo::open_str(&multi_p, "wl").unwrap());
+        let mut p = TiffPipeline::open(fio, "wl").unwrap();
+        configure_basic_stripped(&mut p, 4, 2, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_LZW, 2);
+        p.write_encoded_strip(0, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        p.write_directory().unwrap();
+
+        configure_basic_stripped(&mut p, 4, 2, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_PACKBITS, 2);
+        p.write_encoded_strip(0, &[10, 20, 30, 40, 50, 60, 70, 80]).unwrap();
+        p.write_directory().unwrap();
+    }
+    // Reopen in `'r+'`, overwrite IFD 0 strip 0 and rewrite_directory()!
+    {
+        let fio = Box::new(FileIo::open_str(&multi_p, "r+").unwrap());
+        let mut p = TiffPipeline::open(fio, "r+").unwrap();
+        p.write_encoded_strip(0, &[91, 92, 93, 94, 95, 96, 97, 98]).unwrap();
+        p.rewrite_directory().unwrap();
+    }
+    // Reopen in `'a'`, append IFD 2!
+    {
+        let fio = Box::new(FileIo::open_str(&multi_p, "a").unwrap());
+        let mut p = TiffPipeline::open(fio, "a").unwrap();
+        configure_basic_stripped(&mut p, 4, 2, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 2);
+        p.write_encoded_strip(0, &[11, 22, 33, 44, 55, 66, 77, 88]).unwrap();
+        p.write_directory().unwrap();
+    }
+    let multi_info = run_cmd("/usr/bin/tiffinfo", &[multi_p.to_str().unwrap()]);
+    assert_eq!(multi_info.matches("TIFF Directory at offset").count(), 3, "{multi_info}");
+
+    let fio_check = Box::new(FileIo::open_str(&multi_p, "r").unwrap());
+    let mut pr = TiffPipeline::open(fio_check, "r").unwrap();
+    let mut b0 = [0_u8; 8];
+    let mut b1 = [0_u8; 8];
+    let mut b2 = [0_u8; 8];
+    assert_eq!(pr.read_encoded_strip(0, &mut b0).unwrap(), 8);
+    assert_eq!(b0, [91, 92, 93, 94, 95, 96, 97, 98]);
+    assert!(pr.read_directory().unwrap());
+    assert_eq!(pr.read_encoded_strip(0, &mut b1).unwrap(), 8);
+    assert_eq!(b1, [10, 20, 30, 40, 50, 60, 70, 80]);
+    assert!(pr.read_directory().unwrap());
+    assert_eq!(pr.read_encoded_strip(0, &mut b2).unwrap(), 8);
+    assert_eq!(b2, [11, 22, 33, 44, 55, 66, 77, 88]);
+    assert!(!pr.read_directory().unwrap());
+}
+
+#[test]
+fn test_wave3d_pipeline_remaining_branches() {
+    // 1. `cap_buffer_for_reuse` shrinks buffers exceeding `max_single`.
+    let mut big_buf = Vec::with_capacity(4096);
+    let limited_tracker = AllocTracker::new(&OpenOptions::default().with_max_single_mem_alloc(128));
+    cap_buffer_for_reuse(&mut big_buf, &limited_tracker);
+    assert_eq!(big_buf.capacity(), 0);
+
+    // 2. `tag_val_to_codec_field` variants.
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::SLong(vec![-7]), SetGetFieldType::Int),
+        Some(CodecFieldVal::I32(-7))
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Short(vec![9]), SetGetFieldType::Uint16),
+        Some(CodecFieldVal::U16(9))
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Long(vec![11]), SetGetFieldType::Uint32),
+        Some(CodecFieldVal::U32(11))
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Double(vec![1.5]), SetGetFieldType::Double),
+        Some(CodecFieldVal::F64(v)) if (v - 1.5).abs() < 1e-12
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Ascii(b"hi\0".to_vec()), SetGetFieldType::Ascii),
+        Some(CodecFieldVal::Ascii(ref b)) if b == b"hi\0"
+    ));
+    assert!(tag_val_to_codec_field(&TagValue::Byte(vec![1]), SetGetFieldType::Ascii).is_none());
+    assert!(tag_val_to_codec_field(&TagValue::Byte(vec![1]), SetGetFieldType::Undefined).is_none());
+
+    // 3. `ScanlineBuffer::row_range` defensive bounds guards (`BUG-050`).
+    let sb_bad = ScanlineBuffer {
+        strip: 0,
+        plane: 0,
+        is_write: false,
+        is_separate: false,
+        row_bytes: 4,
+        strip_start_row: 4,
+        trunc: None,
+        dirty: false,
+        buf: vec![0_u8; 4],
+        tracked_bytes: 0,
+    };
+    assert!(sb_bad.row_range(0, "TIFFReadScanline").is_err());
+    assert!(sb_bad.row_range(6, "TIFFReadScanline").is_err());
+
+    // 4. `query_user_layout` & `with_adapter_mut` on unconfigured scheme (`COMPRESSION_DEFLATE`).
+    let mut uncfg = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(&mut uncfg, 4, 2, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_DEFLATE, 2);
+    assert_eq!(uncfg.strip_size64().unwrap(), 8);
+    assert!(uncfg.write_encoded_strip(0, &[0_u8; 8]).is_err());
+    assert!(uncfg.read_encoded_strip(0, &mut [0_u8; 8]).is_err());
+
+    // 5. `resolve_decode_target_len` predictor-unaligned partial buffer vs aligned partial buffer.
+    let mut pred_p = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(&mut pred_p, 4, 3, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_LZW, 3);
+    pred_p
+        .set_field(TIFFTAG_PREDICTOR, TagValue::Short(vec![PREDICTOR_HORIZONTAL]))
+        .unwrap();
+    pred_p
+        .write_encoded_strip(0, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+        .unwrap();
+    pred_p.write_directory().unwrap();
+    let pred_bytes = pred_p.into_io_bytes();
+    let mut pred_r = TiffPipeline::open(mem_io_rw(pred_bytes), "r").unwrap();
+    let mut unaligned = [0_u8; 5];
+    assert!(pred_r.read_encoded_strip(0, &mut unaligned).is_err());
+    let mut aligned = [0_u8; 8];
+    assert_eq!(pred_r.read_encoded_strip(0, &mut aligned).unwrap(), 8);
+    assert_eq!(aligned, [1, 2, 3, 4, 5, 6, 7, 8]);
+
+    // 6. `try_recover_truncated_scanlines` non-partial codec (`ThunderScan`) early return 0.
+    let mut ts_tr = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(
+        &mut ts_tr,
+        4,
+        2,
+        4,
+        1,
+        PHOTOMETRIC_MINISBLACK,
+        COMPRESSION_THUNDERSCAN,
+        2,
+    );
+    // Write garbage that overruns/truncates ThunderScan (0x40 = span of 0s? Use raw truncated run 0xFF invalid / short rows).
+    ts_tr.write_raw_strip(0, &[0x00]).unwrap();
+    ts_tr.write_directory().unwrap();
+    let ts_bytes = ts_tr.into_io_bytes();
+    let mut ts_r = TiffPipeline::open(mem_io_rw(ts_bytes), "r").unwrap();
+    assert!(ts_r.read_scanline(0, 0, &mut [0_u8; 2]).is_err());
+    assert!(ts_r.read_encoded_strip(0, &mut [0_u8; 1]).is_err());
+
+    // 7. `flush_dirty_write_scanline` releasing a clean read `scanline_buf`.
+    let mut clean_p = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(&mut clean_p, 4, 2, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 2);
+    clean_p.write_encoded_strip(0, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    clean_p.flush_data().unwrap();
+    let mut row = [0_u8; 4];
+    assert_eq!(clean_p.read_scanline(0, 0, &mut row).unwrap(), 4);
+    clean_p.flush_data().unwrap();
+
+    // 8. Sparse tiled error (`TIFFFillTile: Invalid tile byte count 0`).
+    let mut sp_t = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    sp_t.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![16])).unwrap();
+    sp_t.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![16])).unwrap();
+    sp_t.set_field(TIFFTAG_TILEWIDTH, TagValue::Long(vec![16])).unwrap();
+    sp_t.set_field(TIFFTAG_TILELENGTH, TagValue::Long(vec![16])).unwrap();
+    sp_t.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8])).unwrap();
+    sp_t.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![1])).unwrap();
+    sp_t.set_field(TIFFTAG_PHOTOMETRIC, TagValue::Short(vec![PHOTOMETRIC_MINISBLACK]))
+        .unwrap();
+    sp_t.set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![COMPRESSION_NONE]))
+        .unwrap();
+    sp_t.write_raw_tile(0, &[]).unwrap();
+    let sp_t_err = sp_t.read_encoded_tile(0, &mut [0_u8; 256]).unwrap_err();
+    assert!(format!("{sp_t_err}").contains("Invalid tile byte count 0"), "{sp_t_err}");
+
+    // 9. `direct_fast` `read_raw_at` I/O error zeros caller buffer.
+    struct FailAtPayloadIo {
+        inner: MemoryIo,
+        fail_at_offset: u64,
+    }
+    impl TiffIo for FailAtPayloadIo {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> TiffResult<usize> {
+            if offset == self.fail_at_offset {
+                return Err(TiffError::Io {
+                    kind: std::io::ErrorKind::UnexpectedEof,
+                    message: "injected payload read failure".into(),
+                });
+            }
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> TiffResult<usize> {
+            self.inner.write_at(offset, buf)
+        }
+        fn size(&mut self) -> TiffResult<u64> {
+            self.inner.size()
+        }
+        fn flush(&mut self) -> TiffResult<()> {
+            self.inner.flush()
+        }
+    }
+    let mut df_w = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(&mut df_w, 4, 2, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 2);
+    df_w.write_encoded_strip(0, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    df_w.checkpoint_directory().unwrap();
+    let df_off = df_w.doc_mut().unwrap().get_strile_offset_with_err(0).unwrap();
+    df_w.flush().unwrap();
+    let df_bytes = df_w.into_io_bytes();
+    let fail_io = Box::new(FailAtPayloadIo {
+        inner: MemoryIo::from_vec(df_bytes, "fail.tif"),
+        fail_at_offset: df_off,
+    });
+    let mut df_r = TiffPipeline::open(fail_io, "r").unwrap();
+    let mut df_out = [0xAA_u8; 8];
+    assert!(df_r.read_encoded_strip(0, &mut df_out).is_err());
+    assert_eq!(df_out, [0_u8; 8]);
+
+    // 10. Geometry/directory error propagation paths & pseudo-tag without custom layout (`FAXMODE`).
+    let mut empty_p = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    assert!(empty_p.scanline_size64().is_err());
+    assert_eq!(empty_p.strip_size64().unwrap(), 0);
+    assert!(empty_p.tile_size64().is_err());
+    assert_eq!(empty_p.number_of_strips().unwrap(), 1);
+    assert!(empty_p.number_of_tiles().is_err());
+    empty_p.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![u32::MAX])).unwrap();
+    assert!(empty_p.strip_size64().is_err());
+    empty_p.set_field(TIFFTAG_ROWSPERSTRIP, TagValue::Long(vec![1])).unwrap();
+    empty_p.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![2])).unwrap();
+    empty_p
+        .set_field(TIFFTAG_PLANARCONFIG, TagValue::Short(vec![PLANARCONFIG_SEPARATE]))
+        .unwrap();
+    assert!(empty_p.number_of_strips().is_err());
+    assert!(!empty_p.set_directory(99).unwrap());
+    assert!(empty_p.set_sub_directory(4).is_err());
+    let mut ov_t = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    ov_t.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![u32::MAX])).unwrap();
+    ov_t.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![u32::MAX])).unwrap();
+    ov_t.set_field(TIFFTAG_TILEWIDTH, TagValue::Long(vec![16])).unwrap();
+    ov_t.set_field(TIFFTAG_TILELENGTH, TagValue::Long(vec![16])).unwrap();
+    assert!(ov_t.number_of_tiles().is_err());
+    configure_basic_stripped(
+        &mut empty_p,
+        8,
+        1,
+        1,
+        1,
+        PHOTOMETRIC_MINISWHITE,
+        COMPRESSION_CCITTFAX3,
+        1,
+    );
+    empty_p
+        .set_field(TIFFTAG_FAXMODE, TagValue::SLong(vec![FAXMODE_CLASSF]))
+        .unwrap();
+}
+

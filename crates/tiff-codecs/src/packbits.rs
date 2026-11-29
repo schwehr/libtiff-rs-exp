@@ -199,6 +199,10 @@ impl CompressionCodec for PackBitsCodec {
         "PackBits"
     }
 
+    fn supports_partial_decode(&self) -> bool {
+        true
+    }
+
     fn decode_chunk(
         &mut self,
         input: &[u8],

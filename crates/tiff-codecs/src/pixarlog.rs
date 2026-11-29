@@ -35,12 +35,17 @@ use tiff_core::error::{TiffError, TiffResult};
 use tiff_core::tags::{
     COMPRESSION_PIXARLOG, PIXARLOGDATAFMT_11BITLOG, PIXARLOGDATAFMT_12BITPICIO,
     PIXARLOGDATAFMT_16BIT, PIXARLOGDATAFMT_8BIT, PIXARLOGDATAFMT_8BITABGR, PIXARLOGDATAFMT_FLOAT,
-    PREDICTOR_HORIZONTAL, PREDICTOR_NONE, TIFFTAG_PIXARLOGDATAFMT, TIFFTAG_PIXARLOGQUALITY,
+    PLANARCONFIG_SEPARATE, PREDICTOR_HORIZONTAL, PREDICTOR_NONE, SAMPLEFORMAT_IEEEFP,
+    SAMPLEFORMAT_INT, SAMPLEFORMAT_UINT, TIFFTAG_PIXARLOGDATAFMT, TIFFTAG_PIXARLOGQUALITY,
     TIFFTAG_PREDICTOR, TIFFTAG_ZIPQUALITY,
 };
-use tiff_io::codec_hooks::CodecFieldVal;
+use tiff_io::codec_hooks::{CodecDirSnapshot, CodecFieldVal, CodecIoContext};
+use tiff_io::field::{codec_fields_for_scheme, FieldDescriptor};
 
-use crate::codec::CompressionBombGuard;
+use crate::codec::{
+    apply_tracked_field, check_out_capacity, host_is_big_endian, ChunkInfo, CompressionBombGuard,
+    CompressionCodec, UserChunkLayout,
+};
 use crate::zlib_raw::{DeflateEncoder, InflateDecoder, ZLIB_DEFAULT_COMPRESSION};
 
 #[cfg(test)]
@@ -728,4 +733,286 @@ pub fn encode_pixarlog(
         cfg!(target_endian = "big"),
         tracker,
     )
+}
+
+/// [`CompressionCodec`] implementation wrapping Pixar companded 11-bit logarithmic compression
+/// (`COMPRESSION_PIXARLOG = 32909`).
+#[derive(Debug)]
+pub struct PixarLogCodec {
+    config: PixarLogConfig,
+    state: PixarLogState,
+    data_fmt_explicit: bool,
+    predictor_explicit: bool,
+    inferred_data_fmt: Option<PixarLogDataFmt>,
+    fixup_applied: bool,
+}
+
+impl Default for PixarLogCodec {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for PixarLogCodec {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            state: PixarLogState::new(),
+            data_fmt_explicit: self.data_fmt_explicit,
+            predictor_explicit: self.predictor_explicit,
+            inferred_data_fmt: self.inferred_data_fmt,
+            fixup_applied: self.fixup_applied,
+        }
+    }
+}
+
+impl PixarLogCodec {
+    /// Creates a [`PixarLogCodec`] configured for host endianness.
+    pub fn new() -> Self {
+        Self {
+            config: PixarLogConfig::new().with_big_endian(host_is_big_endian()),
+            state: PixarLogState::new(),
+            data_fmt_explicit: false,
+            predictor_explicit: false,
+            inferred_data_fmt: None,
+            fixup_applied: false,
+        }
+    }
+
+    /// Returns a shared reference to the underlying [`PixarLogConfig`].
+    pub const fn config(&self) -> &PixarLogConfig {
+        &self.config
+    }
+
+    fn infer_data_fmt_from_dir(dir: &CodecDirSnapshot) -> TiffResult<PixarLogDataFmt> {
+        match (dir.bits_per_sample, dir.sample_format) {
+            (32, SAMPLEFORMAT_IEEEFP) => Ok(PixarLogDataFmt::Float),
+            (16, SAMPLEFORMAT_UINT | SAMPLEFORMAT_INT) => Ok(PixarLogDataFmt::Bit16),
+            (12, SAMPLEFORMAT_UINT | SAMPLEFORMAT_INT) => Ok(PixarLogDataFmt::Bit12Picio),
+            (11, _) => Ok(PixarLogDataFmt::Bit11Log),
+            (8, SAMPLEFORMAT_UINT | SAMPLEFORMAT_INT) => Ok(PixarLogDataFmt::Bit8),
+            _ => Err(pixar_err(format!(
+                "Cannot infer PixarLog data format for BitsPerSample={}, SampleFormat={}",
+                dir.bits_per_sample, dir.sample_format
+            ))),
+        }
+    }
+
+    fn effective_data_fmt(&self, dir: &CodecDirSnapshot) -> TiffResult<PixarLogDataFmt> {
+        if self.data_fmt_explicit {
+            Ok(self.config.data_fmt)
+        } else if !dir.read_mode && self.fixup_applied {
+            Ok(self.inferred_data_fmt.unwrap_or(self.config.data_fmt))
+        } else {
+            Self::infer_data_fmt_from_dir(dir)
+        }
+    }
+
+    fn validate_dir(&mut self, dir: &CodecDirSnapshot) -> TiffResult<()> {
+        if !self.predictor_explicit {
+            if !matches!(dir.predictor, PREDICTOR_NONE | PREDICTOR_HORIZONTAL) {
+                return Err(pixar_err(format!(
+                    "Unsupported PixarLog Predictor {} (expected 1 or 2)",
+                    dir.predictor
+                )));
+            }
+            self.config.predictor = dir.predictor;
+        }
+        let fmt = self.effective_data_fmt(dir)?;
+        self.config.data_fmt = fmt;
+        if !self.data_fmt_explicit && !dir.read_mode && !self.fixup_applied {
+            self.inferred_data_fmt = Some(fmt);
+        }
+        Ok(())
+    }
+}
+
+impl CompressionCodec for PixarLogCodec {
+    fn scheme(&self) -> u16 {
+        COMPRESSION_PIXARLOG
+    }
+
+    fn name(&self) -> &str {
+        "PixarLog"
+    }
+
+    fn supports_predictor(&self) -> bool {
+        true
+    }
+
+    fn native_endian_user_buf(&self) -> bool {
+        true
+    }
+
+    fn set_max_ratio(&mut self, max_ratio: u64) {
+        self.config.max_ratio = max_ratio;
+    }
+
+    fn user_layout(
+        &self,
+        dir: &CodecDirSnapshot,
+        width: u32,
+        rows: u32,
+        _is_encode: bool,
+    ) -> TiffResult<Option<UserChunkLayout>> {
+        let fmt = self.effective_data_fmt(dir)?;
+        let stride = if dir.planar_config == PLANARCONFIG_SEPARATE || dir.samples_per_pixel == 0 {
+            1_usize
+        } else {
+            usize::from(dir.samples_per_pixel)
+        };
+        let row_samples = checked_mul_err(width as usize, stride)?;
+        let row_bytes = checked_mul_err(row_samples, fmt.bytes_per_sample())?;
+        let expected_decoded_bytes = checked_mul_err(row_bytes, rows as usize)?;
+        let (bits_per_sample, sample_format) = match fmt {
+            PixarLogDataFmt::Bit8 | PixarLogDataFmt::Bit8Abgr => (8, SAMPLEFORMAT_UINT),
+            PixarLogDataFmt::Bit11Log => (11, SAMPLEFORMAT_UINT),
+            PixarLogDataFmt::Bit12Picio => (12, SAMPLEFORMAT_UINT),
+            PixarLogDataFmt::Bit16 => (16, SAMPLEFORMAT_UINT),
+            PixarLogDataFmt::Float => (32, SAMPLEFORMAT_IEEEFP),
+        };
+        Ok(Some(UserChunkLayout {
+            row_bytes: row_bytes as u64,
+            expected_decoded_bytes,
+            bits_per_sample,
+            sample_format,
+        }))
+    }
+
+    fn codec_fields(&self) -> &'static [FieldDescriptor] {
+        codec_fields_for_scheme(COMPRESSION_PIXARLOG)
+    }
+
+    fn setup_decode(
+        &mut self,
+        dir: &CodecDirSnapshot,
+        _io: &mut dyn CodecIoContext,
+    ) -> TiffResult<()> {
+        self.validate_dir(dir)
+    }
+
+    fn setup_encode(&mut self, dir: &CodecDirSnapshot) -> TiffResult<()> {
+        self.validate_dir(dir)
+    }
+
+    fn fixup_tags(
+        &mut self,
+        dir: &mut CodecDirSnapshot,
+        _io: &mut dyn CodecIoContext,
+    ) -> TiffResult<()> {
+        if !dir.read_mode {
+            // Match upstream LibTIFF `tif_pixarlog.c`: IFD stores 8-bit uint representation.
+            if !self.data_fmt_explicit && !self.fixup_applied {
+                self.inferred_data_fmt = Some(Self::infer_data_fmt_from_dir(dir)?);
+                if let Some(fmt) = self.inferred_data_fmt {
+                    self.config.data_fmt = fmt;
+                }
+            }
+            dir.bits_per_sample = 8;
+            dir.sample_format = SAMPLEFORMAT_UINT;
+            self.fixup_applied = true;
+        }
+        Ok(())
+    }
+
+    fn pre_decode(&mut self, _sample: u16, dir: &CodecDirSnapshot) -> TiffResult<()> {
+        self.validate_dir(dir)
+    }
+
+    fn pre_encode(&mut self, _sample: u16, dir: &CodecDirSnapshot) -> TiffResult<()> {
+        self.validate_dir(dir)
+    }
+
+    fn vset_field(&mut self, tag: u32, val: CodecFieldVal) -> TiffResult<bool> {
+        match tag {
+            TIFFTAG_PIXARLOGDATAFMT => apply_tracked_field(
+                &mut self.data_fmt_explicit,
+                self.config.vset_field(tag, &val),
+            ),
+            TIFFTAG_ZIPQUALITY | TIFFTAG_PIXARLOGQUALITY => self.config.vset_field(tag, &val),
+            TIFFTAG_PREDICTOR => {
+                let norm = match val {
+                    CodecFieldVal::U32(v) => {
+                        let v16 = u16::try_from(v).map_err(|_| TiffError::InvalidTagValue {
+                            tag,
+                            message: format!("Predictor value {v} out of u16 range"),
+                        })?;
+                        CodecFieldVal::U16(v16)
+                    }
+                    other => other,
+                };
+                apply_tracked_field(
+                    &mut self.predictor_explicit,
+                    self.config.vset_field(tag, &norm),
+                )
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn vget_field(&self, tag: u32) -> Option<CodecFieldVal> {
+        match tag {
+            TIFFTAG_PREDICTOR if !self.predictor_explicit => None,
+            _ => self.config.vget_field(tag),
+        }
+    }
+
+    fn cleanup(&mut self) {
+        self.config = PixarLogConfig::new().with_big_endian(host_is_big_endian());
+        self.state = PixarLogState::new();
+        self.data_fmt_explicit = false;
+        self.predictor_explicit = false;
+        self.inferred_data_fmt = None;
+        self.fixup_applied = false;
+    }
+
+    fn decode_chunk(
+        &mut self,
+        input: &[u8],
+        out: &mut [u8],
+        chunk: &ChunkInfo,
+        tracker: &mut AllocTracker,
+    ) -> TiffResult<usize> {
+        check_out_capacity(
+            COMPRESSION_PIXARLOG,
+            self.name(),
+            out.len(),
+            chunk.expected_decoded_bytes,
+        )?;
+        let stride = chunk.effective_stride() as u16;
+        self.state.decode_with_endian(
+            input,
+            out,
+            chunk.width,
+            chunk.rows,
+            stride,
+            &self.config,
+            chunk.is_big_endian,
+            tracker,
+        )
+    }
+
+    fn encode_chunk(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        chunk: &ChunkInfo,
+        tracker: &mut AllocTracker,
+    ) -> TiffResult<()> {
+        let stride = chunk.effective_stride() as u16;
+        self.state.encode_with_endian(
+            input,
+            out,
+            chunk.width,
+            chunk.rows,
+            stride,
+            &self.config,
+            chunk.is_big_endian,
+            tracker,
+        )
+    }
+
+    fn clone_codec(&self) -> Box<dyn CompressionCodec> {
+        Box::new(self.clone())
+    }
 }

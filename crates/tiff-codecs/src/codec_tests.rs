@@ -129,9 +129,12 @@ impl CompressionCodec for CustomHookCodec {
     fn setup_decode(
         &mut self,
         _dir: &CodecDirSnapshot,
-        _io: &mut dyn CodecIoContext,
+        io: &mut dyn CodecIoContext,
     ) -> TiffResult<()> {
         self.setup_io_called = true;
+        // Allocate 64 bytes through io.tracker() to confirm adapter forwards a bounded tracker.
+        let buf = io.tracker().alloc_bytes(64, "custom_setup")?;
+        io.tracker().free_vec_bytes(buf);
         Ok(())
     }
 
@@ -142,9 +145,11 @@ impl CompressionCodec for CustomHookCodec {
     fn fixup_tags(
         &mut self,
         dir: &mut CodecDirSnapshot,
-        _io: &mut dyn CodecIoContext,
+        io: &mut dyn CodecIoContext,
     ) -> TiffResult<()> {
         self.fixup_io_called = true;
+        let buf = io.tracker().alloc_bytes(32, "custom_fixup")?;
+        io.tracker().free_vec_bytes(buf);
         dir.ycbcr_subsampling = [1, 1];
         Ok(())
     }
@@ -381,8 +386,26 @@ fn test_minimal_codec_defaults_and_adapter() {
     assert!(codec.can_encode());
     assert!(codec.can_decode());
     assert!(!codec.supports_predictor());
+    assert!(!codec.applies_generic_predictor());
+    assert!(!codec.handles_fill_order());
+    assert!(!codec.native_endian_user_buf());
+    assert!(!codec.supports_partial_decode());
+    assert!(!codec.supports_direct_raw_io());
+    codec.set_max_ratio(8);
+    assert_eq!(codec.user_layout(&dir, 4, 2, false).unwrap(), None);
     assert!(!codec.is_upsampled());
     assert!(codec.codec_fields().is_empty());
+    assert!(check_out_capacity(COMPRESSION_NONE, "Minimal", 5, 5).is_ok());
+    assert!(check_out_capacity(COMPRESSION_NONE, "Minimal", 5, 0).is_ok());
+    assert!(check_out_capacity(COMPRESSION_NONE, "Minimal", 3, 5).is_err());
+
+    let mut flag = false;
+    assert!(!apply_tracked_field(&mut flag, Ok(false)).unwrap());
+    assert!(!flag);
+    assert!(apply_tracked_field(&mut flag, Ok(true)).unwrap());
+    assert!(flag);
+    assert!(apply_tracked_field(&mut flag, Err(TiffError::Unsupported("err".into()))).is_err());
+    let _ = host_is_big_endian();
     codec.setup_decode(&dir, &mut io).unwrap();
     codec.setup_encode(&dir).unwrap();
     codec.fixup_tags(&mut dir, &mut io).unwrap();
@@ -424,7 +447,18 @@ fn test_minimal_codec_defaults_and_adapter() {
 
 #[test]
 fn test_codec_hooks_adapter_forwarding_and_helpers() {
-    let mut adapter = CodecHooksAdapter::new(Box::new(CustomHookCodec::default()));
+    let tight_opts = OpenOptions::default().with_max_single_mem_alloc(16);
+    let mut adapter = CodecHooksAdapter::with_tracker(
+        Box::new(CustomHookCodec::default()),
+        AllocTracker::new(&tight_opts),
+    );
+    assert_eq!(adapter.tracker().max_single(), 16);
+    assert_eq!(adapter.tracker_mut().current_cumulated(), 0);
+    assert!(adapter.as_any().is_some());
+    assert!(adapter
+        .as_any_mut()
+        .and_then(|a| a.downcast_mut::<CodecHooksAdapter>())
+        .is_some());
     assert_eq!(adapter.scheme(), COMPRESSION_JPEG);
     assert_eq!(adapter.name(), "CustomJPEG");
     assert!(format!("{adapter:?}").contains("CustomJPEG"));
@@ -437,7 +471,21 @@ fn test_codec_hooks_adapter_forwarding_and_helpers() {
 
     let mut dir = CodecDirSnapshot::default();
     let mut io = NoopCodecIoContext::new();
+    // Bounded adapter tracker enforces limit during non-_with_io setup_decode/fixup_tags.
+    assert!(matches!(
+        adapter.setup_decode(&dir),
+        Err(TiffError::AllocationLimitExceeded { .. })
+    ));
+    assert!(matches!(
+        adapter.fixup_tags(&mut dir),
+        Err(TiffError::AllocationLimitExceeded { .. })
+    ));
+
+    adapter.set_tracker(AllocTracker::new(
+        &OpenOptions::default().with_max_single_mem_alloc(128),
+    ));
     adapter.setup_decode(&dir).unwrap();
+    assert_eq!(adapter.tracker().peak_cumulated(), 64);
     adapter.setup_decode_with_io(&dir, &mut io).unwrap();
     adapter.setup_encode(&dir).unwrap();
     adapter.fixup_tags(&mut dir).unwrap();
@@ -463,6 +511,8 @@ fn test_codec_hooks_adapter_forwarding_and_helpers() {
     assert_eq!(printed, "  JPEG Quality: 92\n");
 
     adapter.pre_encode(1, &dir).unwrap();
+    adapter.post_encode().unwrap();
+    // Second consecutive post_encode without another pre_encode is an idempotent no-op.
     adapter.post_encode().unwrap();
     assert_eq!(adapter.inner().name(), "CustomJPEG");
     adapter.inner_mut().cleanup();

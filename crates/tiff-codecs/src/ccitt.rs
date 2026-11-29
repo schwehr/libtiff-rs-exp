@@ -27,6 +27,7 @@
 
 #![deny(unsafe_code)]
 
+use std::fmt;
 use std::sync::OnceLock;
 
 use tiff_core::alloc::AllocTracker;
@@ -41,7 +42,10 @@ use tiff_core::tags::{
     TIFFTAG_CLEANFAXDATA, TIFFTAG_CONSECUTIVEBADFAXLINES, TIFFTAG_FAXMODE, TIFFTAG_GROUP3OPTIONS,
     TIFFTAG_GROUP4OPTIONS,
 };
-use tiff_io::codec_hooks::CodecFieldVal;
+use tiff_io::codec_hooks::{CodecDirSnapshot, CodecFieldVal, CodecIoContext};
+use tiff_io::field::{codec_fields_for_scheme, FieldDescriptor};
+
+use crate::codec::{apply_tracked_field, check_out_capacity, ChunkInfo, CompressionCodec};
 
 #[cfg(test)]
 #[path = "ccitt_tests.rs"]
@@ -1699,4 +1703,307 @@ pub fn decode_ccitt(
     let mut tracker = AllocTracker::default();
     let mut stats = FaxLineStats(cfg, 0);
     decode_ccitt_core(input, out, width, rows, &snapshot, &mut tracker, Some(&mut stats))
+}
+
+/// [`CompressionCodec`] implementation wrapping ITU-T T.4/T.6 CCITT schemes
+/// (`CCITTRLE`, `CCITTFAX3`, `CCITTFAX4`, `CCITTRLEW`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CcittCodec {
+    config: CcittConfig,
+    has_group3_options: bool,
+    has_group4_options: bool,
+    has_bad_fax_lines: bool,
+    has_clean_fax_data: bool,
+    has_consecutive_bad_fax_lines: bool,
+}
+
+impl CcittCodec {
+    fn with_scheme(scheme: u16) -> Self {
+        Self {
+            config: CcittConfig::new(scheme),
+            has_group3_options: false,
+            has_group4_options: false,
+            has_bad_fax_lines: false,
+            has_clean_fax_data: false,
+            has_consecutive_bad_fax_lines: false,
+        }
+    }
+
+    /// Creates a [`CcittCodec`] for `scheme` (`CCITTRLE`, `CCITTFAX3`, `CCITTFAX4`, `CCITTRLEW`).
+    pub fn new(scheme: u16) -> TiffResult<Self> {
+        if !matches!(
+            scheme,
+            COMPRESSION_CCITTRLE
+                | COMPRESSION_CCITTFAX3
+                | COMPRESSION_CCITTFAX4
+                | COMPRESSION_CCITTRLEW
+        ) {
+            return Err(TiffError::Codec {
+                scheme,
+                message: format!("Unsupported CCITT compression scheme {scheme}"),
+            });
+        }
+        Ok(Self::with_scheme(scheme))
+    }
+
+    /// Creates a `COMPRESSION_CCITTRLE` codec.
+    pub fn rle() -> Self {
+        Self::with_scheme(COMPRESSION_CCITTRLE)
+    }
+
+    /// Creates a `COMPRESSION_CCITTFAX3` codec.
+    pub fn fax3() -> Self {
+        Self::with_scheme(COMPRESSION_CCITTFAX3)
+    }
+
+    /// Creates a `COMPRESSION_CCITTFAX4` codec.
+    pub fn fax4() -> Self {
+        Self::with_scheme(COMPRESSION_CCITTFAX4)
+    }
+
+    /// Creates a `COMPRESSION_CCITTRLEW` codec.
+    pub fn rlew() -> Self {
+        Self::with_scheme(COMPRESSION_CCITTRLEW)
+    }
+
+    /// Returns a shared reference to the underlying [`CcittConfig`].
+    pub const fn config(&self) -> &CcittConfig {
+        &self.config
+    }
+
+    fn sync_from_dir(&mut self, dir: &CodecDirSnapshot) -> TiffResult<()> {
+        if dir.bits_per_sample != 1 {
+            return Err(TiffError::Codec {
+                scheme: self.config.scheme,
+                message: format!(
+                    "BitsPerSample must be 1 for {}, got {}",
+                    self.name(),
+                    dir.bits_per_sample
+                ),
+            });
+        }
+        if !matches!(dir.fill_order, FILLORDER_MSB2LSB | FILLORDER_LSB2MSB) {
+            return Err(TiffError::Codec {
+                scheme: self.config.scheme,
+                message: format!("Unsupported FillOrder {}", dir.fill_order),
+            });
+        }
+        self.config.fill_order = dir.fill_order;
+        self.config.photometric = if matches!(
+            dir.photometric,
+            PHOTOMETRIC_MINISWHITE | PHOTOMETRIC_MINISBLACK
+        ) {
+            dir.photometric
+        } else {
+            return Err(TiffError::Codec {
+                scheme: self.config.scheme,
+                message: format!(
+                    "Unsupported PhotometricInterpretation {} for {}",
+                    dir.photometric,
+                    self.name()
+                ),
+            });
+        };
+        Ok(())
+    }
+}
+
+impl CompressionCodec for CcittCodec {
+    fn scheme(&self) -> u16 {
+        self.config.scheme
+    }
+
+    fn name(&self) -> &str {
+        match self.config.scheme {
+            COMPRESSION_CCITTRLE => "CCITT RLE",
+            COMPRESSION_CCITTFAX3 => "CCITT Group 3",
+            COMPRESSION_CCITTFAX4 => "CCITT Group 4",
+            _ => "CCITT RLE/W",
+        }
+    }
+
+    fn handles_fill_order(&self) -> bool {
+        true
+    }
+
+    fn codec_fields(&self) -> &'static [FieldDescriptor] {
+        codec_fields_for_scheme(self.config.scheme)
+    }
+
+    fn setup_decode(
+        &mut self,
+        dir: &CodecDirSnapshot,
+        _io: &mut dyn CodecIoContext,
+    ) -> TiffResult<()> {
+        self.sync_from_dir(dir)
+    }
+
+    fn setup_encode(&mut self, dir: &CodecDirSnapshot) -> TiffResult<()> {
+        self.sync_from_dir(dir)
+    }
+
+    fn pre_decode(&mut self, _sample: u16, dir: &CodecDirSnapshot) -> TiffResult<()> {
+        self.sync_from_dir(dir)
+    }
+
+    fn pre_encode(&mut self, _sample: u16, dir: &CodecDirSnapshot) -> TiffResult<()> {
+        self.sync_from_dir(dir)
+    }
+
+    fn vset_field(&mut self, tag: u32, val: CodecFieldVal) -> TiffResult<bool> {
+        match tag {
+            TIFFTAG_GROUP3OPTIONS => {
+                if self.config.scheme != COMPRESSION_CCITTFAX3 {
+                    return Ok(false);
+                }
+                apply_tracked_field(&mut self.has_group3_options, self.config.vset_field(tag, &val))
+            }
+            TIFFTAG_GROUP4OPTIONS => {
+                if self.config.scheme != COMPRESSION_CCITTFAX4 {
+                    return Ok(false);
+                }
+                apply_tracked_field(&mut self.has_group4_options, self.config.vset_field(tag, &val))
+            }
+            TIFFTAG_BADFAXLINES => apply_tracked_field(
+                &mut self.has_bad_fax_lines,
+                self.config.vset_field(tag, &val),
+            ),
+            TIFFTAG_CLEANFAXDATA => apply_tracked_field(
+                &mut self.has_clean_fax_data,
+                self.config.vset_field(tag, &val),
+            ),
+            TIFFTAG_CONSECUTIVEBADFAXLINES => apply_tracked_field(
+                &mut self.has_consecutive_bad_fax_lines,
+                self.config.vset_field(tag, &val),
+            ),
+            TIFFTAG_FAXMODE => self.config.vset_field(tag, &val),
+            _ => Ok(false),
+        }
+    }
+
+    fn vget_field(&self, tag: u32) -> Option<CodecFieldVal> {
+        match tag {
+            TIFFTAG_GROUP3OPTIONS if self.has_group3_options => self.config.vget_field(tag),
+            TIFFTAG_GROUP4OPTIONS if self.has_group4_options => self.config.vget_field(tag),
+            TIFFTAG_BADFAXLINES if self.has_bad_fax_lines => self.config.vget_field(tag),
+            TIFFTAG_CLEANFAXDATA if self.has_clean_fax_data => self.config.vget_field(tag),
+            TIFFTAG_CONSECUTIVEBADFAXLINES if self.has_consecutive_bad_fax_lines => {
+                self.config.vget_field(tag)
+            }
+            TIFFTAG_FAXMODE => self.config.vget_field(tag),
+            _ => None,
+        }
+    }
+
+    fn print_dir(&self, out: &mut dyn fmt::Write, _flags: u32) -> fmt::Result {
+        if self.has_group3_options && self.config.scheme == COMPRESSION_CCITTFAX3 {
+            let opts = self.config.group3_options;
+            write!(out, "  Group 3 Options:")?;
+            let mut sep = " ";
+            for (bit, label) in [
+                (GROUP3OPT_2DENCODING, "2-d encoding"),
+                (GROUP3OPT_FILLBITS, "EOL padding"),
+                (GROUP3OPT_UNCOMPRESSED, "uncompressed data"),
+            ] {
+                if (opts & bit) != 0 {
+                    write!(out, "{sep}{label}")?;
+                    sep = "+";
+                }
+            }
+            writeln!(out, " ({opts} = 0x{opts:x})")?;
+        }
+        if self.has_group4_options && self.config.scheme == COMPRESSION_CCITTFAX4 {
+            let opts = self.config.group4_options;
+            let extra = if (opts & GROUP4OPT_UNCOMPRESSED) != 0 {
+                " uncompressed data"
+            } else {
+                ""
+            };
+            writeln!(out, "  Group 4 Options:{extra} ({opts} = 0x{opts:x})")?;
+        }
+        if self.has_clean_fax_data {
+            let val = self.config.clean_fax_data;
+            let desc = match val {
+                CLEANFAXDATA_CLEAN => "clean",
+                CLEANFAXDATA_REGENERATED => "receiver regenerated",
+                CLEANFAXDATA_UNCLEAN => "uncorrected errors",
+                _ => "unknown",
+            };
+            writeln!(out, "  Fax Data: {desc} ({val} = 0x{val:x})")?;
+        }
+        if self.has_bad_fax_lines {
+            writeln!(out, "  Bad Fax Lines: {}", self.config.bad_fax_lines)?;
+        }
+        if self.has_consecutive_bad_fax_lines {
+            writeln!(
+                out,
+                "  Consecutive Bad Fax Lines: {}",
+                self.config.consecutive_bad_fax_lines
+            )?;
+        }
+        Ok(())
+    }
+
+    fn cleanup(&mut self) {
+        self.config = CcittConfig::new(self.config.scheme);
+        self.has_group3_options = false;
+        self.has_group4_options = false;
+        self.has_bad_fax_lines = false;
+        self.has_clean_fax_data = false;
+        self.has_consecutive_bad_fax_lines = false;
+    }
+
+    fn decode_chunk(
+        &mut self,
+        input: &[u8],
+        out: &mut [u8],
+        chunk: &ChunkInfo,
+        tracker: &mut AllocTracker,
+    ) -> TiffResult<usize> {
+        if chunk.bits_per_sample != 1 {
+            return Err(TiffError::Codec {
+                scheme: self.config.scheme,
+                message: format!(
+                    "{}: expected 1 bit per sample, got {}",
+                    self.name(),
+                    chunk.bits_per_sample
+                ),
+            });
+        }
+        check_out_capacity(
+            self.config.scheme,
+            self.name(),
+            out.len(),
+            chunk.expected_decoded_bytes,
+        )?;
+        self.config.fill_order = chunk.fill_order;
+        self.config.photometric = chunk.photometric;
+        decode_ccitt_tracked(input, out, chunk.width, chunk.rows, &self.config, tracker)
+    }
+
+    fn encode_chunk(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        chunk: &ChunkInfo,
+        tracker: &mut AllocTracker,
+    ) -> TiffResult<()> {
+        if chunk.bits_per_sample != 1 {
+            return Err(TiffError::Codec {
+                scheme: self.config.scheme,
+                message: format!(
+                    "{}: expected 1 bit per sample, got {}",
+                    self.name(),
+                    chunk.bits_per_sample
+                ),
+            });
+        }
+        self.config.fill_order = chunk.fill_order;
+        self.config.photometric = chunk.photometric;
+        encode_ccitt_strip(input, out, chunk.width, chunk.rows, &self.config, true, tracker)
+    }
+
+    fn clone_codec(&self) -> Box<dyn CompressionCodec> {
+        Box::new(self.clone())
+    }
 }

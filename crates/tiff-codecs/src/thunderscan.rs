@@ -27,8 +27,12 @@
 
 #![deny(unsafe_code)]
 
+use tiff_core::alloc::AllocTracker;
 use tiff_core::error::{TiffError, TiffResult};
 use tiff_core::tags::COMPRESSION_THUNDERSCAN;
+use tiff_io::codec_hooks::{CodecDirSnapshot, CodecIoContext};
+
+use crate::codec::{check_out_capacity, ChunkInfo, CompressionCodec};
 
 #[cfg(test)]
 #[path = "thunderscan_tests.rs"]
@@ -193,5 +197,82 @@ impl<'a> RowPacker<'a> {
         if (self.npixels & 1) != 0 {
             self.out_row[self.npixels >> 1] = self.pixel_acc;
         }
+    }
+}
+
+/// [`CompressionCodec`] implementation wrapping the ThunderScan 4-bit grayscale decoder
+/// (`COMPRESSION_THUNDERSCAN = 32809`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ThunderScanCodec;
+
+impl CompressionCodec for ThunderScanCodec {
+    fn scheme(&self) -> u16 {
+        COMPRESSION_THUNDERSCAN
+    }
+
+    fn name(&self) -> &str {
+        "ThunderScan"
+    }
+
+    fn can_encode(&self) -> bool {
+        false
+    }
+
+    fn setup_decode(
+        &mut self,
+        dir: &CodecDirSnapshot,
+        _io: &mut dyn CodecIoContext,
+    ) -> TiffResult<()> {
+        if dir.bits_per_sample != 4 {
+            return Err(thunder_err(format!(
+                "ThunderScan requires 4 bits per sample, got {}",
+                dir.bits_per_sample
+            )));
+        }
+        Ok(())
+    }
+
+    fn setup_encode(&mut self, _dir: &CodecDirSnapshot) -> TiffResult<()> {
+        Err(TiffError::Unsupported(
+            "ThunderScan encoding is not supported".into(),
+        ))
+    }
+
+    fn decode_chunk(
+        &mut self,
+        input: &[u8],
+        out: &mut [u8],
+        chunk: &ChunkInfo,
+        _tracker: &mut AllocTracker,
+    ) -> TiffResult<usize> {
+        if chunk.bits_per_sample != 4 {
+            return Err(thunder_err(format!(
+                "ThunderScan requires 4 bits per sample, got {}",
+                chunk.bits_per_sample
+            )));
+        }
+        check_out_capacity(
+            COMPRESSION_THUNDERSCAN,
+            self.name(),
+            out.len(),
+            chunk.expected_decoded_bytes,
+        )?;
+        decode_thunderscan(input, out, chunk.width, chunk.rows)
+    }
+
+    fn encode_chunk(
+        &mut self,
+        _input: &[u8],
+        _out: &mut Vec<u8>,
+        _chunk: &ChunkInfo,
+        _tracker: &mut AllocTracker,
+    ) -> TiffResult<()> {
+        Err(TiffError::Unsupported(
+            "ThunderScan encoding is not supported".into(),
+        ))
+    }
+
+    fn clone_codec(&self) -> Box<dyn CompressionCodec> {
+        Box::new(*self)
     }
 }

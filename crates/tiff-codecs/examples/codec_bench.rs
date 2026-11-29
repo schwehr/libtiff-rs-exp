@@ -23,12 +23,15 @@
  */
 
 //! Release throughput benchmark harness for `TiffPipeline` codecs (`None`, `PackBits`, `LZW`,
-//! `CCITT G4`, `Predictor 2`, `Predictor 3`).
+//! `CCITT G4`, `Predictor 2`, `Predictor 3`) with reusable in-place `MemBuf`-style I/O.
 
 use std::hint::black_box;
+use std::io;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tiff_codecs::TiffPipeline;
+use tiff_core::error::{TiffError, TiffResult};
 use tiff_core::tags::{
     COMPRESSION_CCITTFAX4, COMPRESSION_LZW, COMPRESSION_NONE, COMPRESSION_PACKBITS,
     PHOTOMETRIC_MINISWHITE, PHOTOMETRIC_RGB, PLANARCONFIG_CONTIG, PREDICTOR_FLOATINGPOINT,
@@ -37,17 +40,78 @@ use tiff_core::tags::{
     TIFFTAG_PHOTOMETRIC, TIFFTAG_PLANARCONFIG, TIFFTAG_PREDICTOR, TIFFTAG_ROWSPERSTRIP,
     TIFFTAG_SAMPLEFORMAT, TIFFTAG_SAMPLESPERPIXEL,
 };
-use tiff_io::directory::TiffDocument;
-use tiff_io::stream::MemoryIo;
+use tiff_io::stream::TiffIo;
 use tiff_io::tag_value::TagValue;
 
-fn doc_to_vec(mut doc: TiffDocument) -> Vec<u8> {
-    let n = doc.io_size().expect("io size") as usize;
-    let mut out = vec![0_u8; n];
-    if n > 0 {
-        doc.read_raw_at(0, &mut out).expect("read mem doc");
+/// Shared reusable in-memory buffer stream matching C `MemBuf` behavior (zero copy between
+/// iterations, retaining heap capacity across `clear()`).
+struct SharedMemIo {
+    buf: Arc<Mutex<Vec<u8>>>,
+    writable: bool,
+}
+
+impl SharedMemIo {
+    fn read_write(buf: Arc<Mutex<Vec<u8>>>) -> Self {
+        Self {
+            buf,
+            writable: true,
+        }
     }
-    out
+
+    fn read_only(buf: Arc<Mutex<Vec<u8>>>) -> Self {
+        Self {
+            buf,
+            writable: false,
+        }
+    }
+}
+
+impl TiffIo for SharedMemIo {
+    fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> TiffResult<usize> {
+        let data = self.buf.lock().expect("shared mem lock");
+        let off = usize::try_from(offset).unwrap_or(usize::MAX);
+        if off >= data.len() {
+            return Ok(0);
+        }
+        let avail = (data.len() - off).min(dst.len());
+        dst[..avail].copy_from_slice(&data[off..off + avail]);
+        Ok(avail)
+    }
+
+    fn write_at(&mut self, offset: u64, src: &[u8]) -> TiffResult<usize> {
+        if !self.writable {
+            return Err(TiffError::Io {
+                kind: io::ErrorKind::PermissionDenied,
+                message: "read-only SharedMemIo".into(),
+            });
+        }
+        let mut data = self.buf.lock().expect("shared mem lock");
+        let off = usize::try_from(offset).map_err(|_| TiffError::integer_overflow("SharedMemIo"))?;
+        let end = off
+            .checked_add(src.len())
+            .ok_or_else(|| TiffError::integer_overflow("SharedMemIo"))?;
+        if off == data.len() {
+            data.extend_from_slice(src);
+        } else {
+            if end > data.len() {
+                data.resize(end, 0);
+            }
+            data[off..end].copy_from_slice(src);
+        }
+        Ok(src.len())
+    }
+
+    fn size(&mut self) -> TiffResult<u64> {
+        Ok(self.buf.lock().expect("shared mem lock").len() as u64)
+    }
+
+    fn flush(&mut self) -> TiffResult<()> {
+        Ok(())
+    }
+
+    fn seek_end(&mut self) -> TiffResult<u64> {
+        self.size()
+    }
 }
 
 fn gen_rgb8(w: usize, h: usize) -> Vec<u8> {
@@ -111,8 +175,9 @@ struct BenchSpec<'a> {
     pixels: Vec<u8>,
 }
 
-fn encode_once(spec: &BenchSpec<'_>) -> Vec<u8> {
-    let io = Box::new(MemoryIo::new("bench"));
+fn encode_once(spec: &BenchSpec<'_>, mem: &Arc<Mutex<Vec<u8>>>) {
+    mem.lock().expect("shared mem lock").clear();
+    let io = Box::new(SharedMemIo::read_write(mem.clone()));
     let mut pipe = TiffPipeline::create(io, "wl").expect("create bench pipe");
     pipe.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![spec.w])).unwrap();
     pipe.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![spec.h])).unwrap();
@@ -135,11 +200,11 @@ fn encode_once(spec: &BenchSpec<'_>) -> Vec<u8> {
         pipe.write_encoded_strip(s, &spec.pixels[start..end]).unwrap();
     }
     pipe.write_directory().unwrap();
-    doc_to_vec(pipe.into_document())
+    let _ = pipe.into_document().unwrap();
 }
 
-fn decode_once(encoded: &[u8], decode_buf: &mut [u8]) {
-    let io = Box::new(MemoryIo::read_only(encoded.to_vec(), "bench_r"));
+fn decode_once(mem: &Arc<Mutex<Vec<u8>>>, decode_buf: &mut [u8]) {
+    let io = Box::new(SharedMemIo::read_only(mem.clone()));
     let mut pipe = TiffPipeline::open(io, "r").expect("open bench pipe");
     let n_strips = pipe.number_of_strips().unwrap();
     let strip_bytes = pipe.strip_size64().unwrap() as usize;
@@ -152,23 +217,26 @@ fn decode_once(encoded: &[u8], decode_buf: &mut [u8]) {
 }
 
 fn run_bench(spec: &BenchSpec<'_>) {
-    // Warmup
-    let encoded = encode_once(spec);
+    let mem = Arc::new(Mutex::new(Vec::with_capacity(spec.pixels.len() + 4096)));
     let mut dec_buf = vec![0_u8; spec.pixels.len()];
-    decode_once(&encoded, &mut dec_buf);
+
+    // Warmup + parity validation
+    encode_once(spec, &mem);
+    let encoded_len = mem.lock().expect("shared mem lock").len();
+    decode_once(&mem, &mut dec_buf);
     assert_eq!(dec_buf, spec.pixels, "parity failure for {}", spec.label);
 
     let total_mb = (spec.pixels.len() as f64 * spec.iters as f64) / (1024.0 * 1024.0);
 
     let t0 = Instant::now();
     for _ in 0..spec.iters {
-        black_box(encode_once(spec));
+        encode_once(spec, &mem);
     }
     let enc_s = t0.elapsed().as_secs_f64();
 
     let t1 = Instant::now();
     for _ in 0..spec.iters {
-        decode_once(&encoded, &mut dec_buf);
+        decode_once(&mem, &mut dec_buf);
     }
     let dec_s = t1.elapsed().as_secs_f64();
 
@@ -177,7 +245,7 @@ fn run_bench(spec: &BenchSpec<'_>) {
         spec.label,
         total_mb / enc_s,
         total_mb / dec_s,
-        encoded.len()
+        encoded_len
     );
 }
 

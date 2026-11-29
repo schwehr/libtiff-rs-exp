@@ -28,19 +28,21 @@ use std::thread;
 use tiff_core::alloc::AllocTracker;
 use tiff_core::error::TiffResult;
 use tiff_core::tags::{
-    CLEANFAXDATA_CLEAN, CLEANFAXDATA_REGENERATED, CLEANFAXDATA_UNCLEAN, COMPRESSION_CCITTFAX3,
-    COMPRESSION_CCITTFAX4, COMPRESSION_CCITTRLE, COMPRESSION_CCITTRLEW, COMPRESSION_LZW,
-    COMPRESSION_NEXT, COMPRESSION_NONE, COMPRESSION_PACKBITS, COMPRESSION_PIXARLOG,
-    COMPRESSION_SGILOG, COMPRESSION_SGILOG24, COMPRESSION_THUNDERSCAN, FAXMODE_NORTC,
-    FILLORDER_MSB2LSB, GROUP3OPT_2DENCODING, GROUP3OPT_FILLBITS, GROUP3OPT_UNCOMPRESSED,
-    GROUP4OPT_UNCOMPRESSED, PHOTOMETRIC_LOGL, PHOTOMETRIC_LOGLUV, PHOTOMETRIC_MINISBLACK,
-    PHOTOMETRIC_MINISWHITE, PHOTOMETRIC_RGB, PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE,
-    PREDICTOR_FLOATINGPOINT, PREDICTOR_HORIZONTAL, PREDICTOR_NONE, SAMPLEFORMAT_IEEEFP,
-    SAMPLEFORMAT_INT, SAMPLEFORMAT_UINT, SGILOGDATAFMT_16BIT, SGILOGDATAFMT_8BIT,
-    SGILOGDATAFMT_FLOAT, SGILOGDATAFMT_RAW, SGILOGENCODE_RANDITHER, TIFFTAG_BADFAXLINES,
-    TIFFTAG_CLEANFAXDATA, TIFFTAG_CONSECUTIVEBADFAXLINES, TIFFTAG_FAXMODE, TIFFTAG_GROUP3OPTIONS,
-    TIFFTAG_GROUP4OPTIONS, TIFFTAG_IMAGEWIDTH, TIFFTAG_PIXARLOGDATAFMT, TIFFTAG_PIXARLOGQUALITY,
-    TIFFTAG_PREDICTOR, TIFFTAG_SGILOGDATAFMT, TIFFTAG_SGILOGENCODE, TIFFTAG_ZIPQUALITY,
+    CLEANFAXDATA_CLEAN, CLEANFAXDATA_REGENERATED, CLEANFAXDATA_UNCLEAN, COMPRESSION_ADOBE_DEFLATE,
+    COMPRESSION_CCITTFAX3, COMPRESSION_CCITTFAX4, COMPRESSION_CCITTRLE, COMPRESSION_CCITTRLEW,
+    COMPRESSION_DEFLATE, COMPRESSION_JBIG, COMPRESSION_JPEG, COMPRESSION_LERC, COMPRESSION_LZMA,
+    COMPRESSION_LZW, COMPRESSION_NEXT, COMPRESSION_NONE, COMPRESSION_OJPEG, COMPRESSION_PACKBITS,
+    COMPRESSION_PIXARLOG, COMPRESSION_SGILOG, COMPRESSION_SGILOG24, COMPRESSION_THUNDERSCAN,
+    COMPRESSION_WEBP, COMPRESSION_ZSTD, FAXMODE_NORTC, FILLORDER_MSB2LSB, GROUP3OPT_2DENCODING,
+    GROUP3OPT_FILLBITS, GROUP3OPT_UNCOMPRESSED, GROUP4OPT_UNCOMPRESSED, PHOTOMETRIC_LOGL,
+    PHOTOMETRIC_LOGLUV, PHOTOMETRIC_MINISBLACK, PHOTOMETRIC_MINISWHITE, PHOTOMETRIC_RGB,
+    PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE, PREDICTOR_FLOATINGPOINT, PREDICTOR_HORIZONTAL,
+    PREDICTOR_NONE, SAMPLEFORMAT_IEEEFP, SAMPLEFORMAT_INT, SAMPLEFORMAT_UINT, SGILOGDATAFMT_16BIT,
+    SGILOGDATAFMT_8BIT, SGILOGDATAFMT_FLOAT, SGILOGDATAFMT_RAW, SGILOGENCODE_RANDITHER,
+    TIFFTAG_BADFAXLINES, TIFFTAG_CLEANFAXDATA, TIFFTAG_CONSECUTIVEBADFAXLINES, TIFFTAG_FAXMODE,
+    TIFFTAG_GROUP3OPTIONS, TIFFTAG_GROUP4OPTIONS, TIFFTAG_IMAGEWIDTH, TIFFTAG_PIXARLOGDATAFMT,
+    TIFFTAG_PIXARLOGQUALITY, TIFFTAG_PREDICTOR, TIFFTAG_SGILOGDATAFMT, TIFFTAG_SGILOGENCODE,
+    TIFFTAG_ZIPQUALITY,
 };
 use tiff_io::codec_hooks::{CodecDirSnapshot, CodecFactory, CodecFieldVal, NoopCodecIoContext};
 
@@ -49,8 +51,7 @@ use crate::dump::DumpCodec;
 use crate::logluv::{SgiLogDataFmt, SgiLogEncodeMode};
 use crate::pixarlog::PixarLogDataFmt;
 use crate::registry::{
-    apply_tracked_field, CcittCodec, CodecRegistry, NextCodec, PixarLogCodec, RegistryRef,
-    SgiLogCodec, ThunderScanCodec,
+    CcittCodec, CodecRegistry, NextCodec, PixarLogCodec, RegistryRef, SgiLogCodec, ThunderScanCodec,
 };
 
 #[derive(Clone, Debug)]
@@ -134,6 +135,82 @@ fn test_registry_builtins_and_exact_libtiff_names() {
     let iso = CodecRegistry::default();
     assert_eq!(iso.configured_codecs().len(), expected.len());
     assert!(format!("{iso:?}").contains("configured_count: 12"));
+
+    // Pre-registered Stage 4 unconfigured schemes report named CodecInfo (`is_configured=false`).
+    for (scheme, exp_name) in [
+        (COMPRESSION_OJPEG, "Old-style JPEG"),
+        (COMPRESSION_JPEG, "JPEG"),
+        (COMPRESSION_ADOBE_DEFLATE, "AdobeDeflate"),
+        (COMPRESSION_DEFLATE, "Deflate"),
+        (COMPRESSION_JBIG, "ISO JBIG"),
+        (COMPRESSION_LERC, "LERC"),
+        (COMPRESSION_LZMA, "LZMA"),
+        (COMPRESSION_ZSTD, "ZSTD"),
+        (COMPRESSION_WEBP, "WEBP"),
+    ] {
+        let info = reg.find_codec(scheme).expect("unconfigured scheme entry");
+        assert_eq!(info.scheme, scheme);
+        assert_eq!(info.name.as_ref(), exp_name);
+        assert!(!info.is_configured);
+        assert!(!reg.is_configured(scheme));
+        assert!(reg.create_codec(scheme).is_none());
+        assert!(reg.create_hooks(scheme).is_none());
+    }
+}
+
+#[test]
+fn test_registry_layered_overrides_and_restore_builtins() {
+    let reg = CodecRegistry::new();
+    // Initial built-in lookup works, unregistering a non-overridden scheme returns None.
+    assert!(reg.unregister_codec(COMPRESSION_LZW).is_none());
+    assert_eq!(reg.create_codec(COMPRESSION_LZW).unwrap().name(), "LZW");
+
+    // Override built-in LZW with custom codec -> previous entry metadata is returned.
+    let prev = reg
+        .register_codec(Box::new(CustomXorCodec {
+            scheme: COMPRESSION_LZW,
+            key: 0x3C,
+        }))
+        .unwrap();
+    assert_eq!(prev.name, "LZW");
+    assert_eq!(reg.create_codec(COMPRESSION_LZW).unwrap().name(), "CustomXOR");
+
+    // Replace override with a second override (drops displaced entry after lock release).
+    let prev2 = reg
+        .register_codec(Box::new(CustomXorCodec {
+            scheme: COMPRESSION_LZW,
+            key: 0x77,
+        }))
+        .unwrap();
+    assert_eq!(prev2.name, "CustomXOR");
+
+    // Unregistering restores the underlying built-in LZW codec.
+    let removed = reg.unregister_codec(COMPRESSION_LZW).unwrap();
+    assert_eq!(removed.name, "CustomXOR");
+    assert_eq!(reg.create_codec(COMPRESSION_LZW).unwrap().name(), "LZW");
+
+    // Overriding a built-in with an unconfigured marker hides it from configured_codecs().
+    let disabled = reg.register_unconfigured(COMPRESSION_LZW, "DisabledLZW").unwrap();
+    assert_eq!(disabled.name, "LZW");
+    assert!(!reg.is_configured(COMPRESSION_LZW));
+    assert_eq!(reg.configured_codecs().len(), 11);
+    assert!(reg.unregister_codec(COMPRESSION_LZW).is_some());
+    assert!(reg.is_configured(COMPRESSION_LZW));
+    assert_eq!(reg.configured_codecs().len(), 12);
+
+    // Configuring a Stage 4 scheme adds it to configured_codecs(), and unregister restores unconfigured.
+    let prev_def = reg
+        .register_codec(Box::new(CustomXorCodec {
+            scheme: COMPRESSION_ADOBE_DEFLATE,
+            key: 0x11,
+        }))
+        .unwrap();
+    assert!(!prev_def.is_configured);
+    assert_eq!(prev_def.name, "AdobeDeflate");
+    assert_eq!(reg.configured_codecs().len(), 13);
+    reg.unregister_codec(COMPRESSION_ADOBE_DEFLATE).unwrap();
+    assert!(!reg.is_configured(COMPRESSION_ADOBE_DEFLATE));
+    assert_eq!(reg.configured_codecs().len(), 12);
 }
 
 #[test]
@@ -263,8 +340,8 @@ fn test_ccitt_codec_wrapper_lifecycle_and_errors() {
 
     let mut text = String::new();
     fax3.print_dir(&mut text, 0).unwrap();
-    assert!(text.contains("Group 3 Options: 2-d encoding uncompressed data EOL padding"));
-    assert!(text.contains("Clean Fax Data: regenerated (1)"));
+    assert!(text.contains("Group 3 Options: 2-d encoding+EOL padding+uncompressed data (7 = 0x7)"));
+    assert!(text.contains("Fax Data: receiver regenerated (1 = 0x1)"));
     assert!(text.contains("Bad Fax Lines: 3"));
     assert!(text.contains("Consecutive Bad Fax Lines: 2"));
 
@@ -274,19 +351,19 @@ fn test_ccitt_codec_wrapper_lifecycle_and_errors() {
         .unwrap());
     text.clear();
     fax3.print_dir(&mut text, 0).unwrap();
-    assert!(text.contains("clean (0)"));
+    assert!(text.contains("Fax Data: clean (0 = 0x0)"));
     assert!(fax3
         .vset_field(TIFFTAG_CLEANFAXDATA, CodecFieldVal::U16(CLEANFAXDATA_UNCLEAN))
         .unwrap());
     text.clear();
     fax3.print_dir(&mut text, 0).unwrap();
-    assert!(text.contains("unclean (2)"));
+    assert!(text.contains("Fax Data: uncorrected errors (2 = 0x2)"));
     assert!(fax3
         .vset_field(TIFFTAG_CLEANFAXDATA, CodecFieldVal::U16(99))
         .unwrap());
     text.clear();
     fax3.print_dir(&mut text, 0).unwrap();
-    assert!(text.contains("unknown (99)"));
+    assert!(text.contains("Fax Data: unknown (99 = 0x63)"));
 
     let mut fax4 = CcittCodec::fax4();
     assert_eq!(fax4.name(), "CCITT Group 4");
@@ -350,15 +427,19 @@ fn test_ccitt_codec_wrapper_lifecycle_and_errors() {
             .is_err());
     }
 
-    // Corrupt G3 payload triggers bad fax lines tracking on decode_chunk.
+    // LibTIFF 4.7.2 decode_chunk NEVER mutates BadFaxLines / CleanFaxData / ConsecutiveBadFaxLines.
     let mut bad_fax = CcittCodec::fax3();
+    assert!(bad_fax.handles_fill_order());
     let mut bad_out = [0_u8; 8];
-    let _ = bad_fax
-        .decode_chunk(&[0xFF; 4], &mut bad_out, &chunk, &mut tracker)
-        .unwrap();
-    assert!(bad_fax.vget_field(TIFFTAG_BADFAXLINES).is_some());
-    assert!(bad_fax.vget_field(TIFFTAG_CLEANFAXDATA).is_some());
-    assert!(bad_fax.vget_field(TIFFTAG_CONSECUTIVEBADFAXLINES).is_some());
+    assert_eq!(
+        bad_fax
+            .decode_chunk(&[0xFF; 4], &mut bad_out, &chunk, &mut tracker)
+            .unwrap(),
+        8
+    );
+    assert!(bad_fax.vget_field(TIFFTAG_BADFAXLINES).is_none());
+    assert!(bad_fax.vget_field(TIFFTAG_CLEANFAXDATA).is_none());
+    assert!(bad_fax.vget_field(TIFFTAG_CONSECUTIVEBADFAXLINES).is_none());
 
     fax3.cleanup();
     assert!(fax3.vget_field(TIFFTAG_GROUP3OPTIONS).is_none());
@@ -550,15 +631,68 @@ fn test_sgilog_codec_wrapper_roundtrip_and_fixups() {
         Some(CodecFieldVal::I32(SGILOGDATAFMT_FLOAT))
     );
     assert_eq!(sgi24.config().encode_mode, SgiLogEncodeMode::RanDither);
+    assert!(sgi24.native_endian_user_buf());
+    let sgi_layout = sgi24
+        .user_layout(&write_dir, 4, 2, true)
+        .unwrap()
+        .expect("SgiLog user_layout");
+    assert_eq!(sgi_layout.row_bytes, 4 * 12);
+    assert_eq!(sgi_layout.expected_decoded_bytes, 4 * 2 * 12);
+    assert_eq!(sgi_layout.bits_per_sample, 32);
+    assert_eq!(sgi_layout.sample_format, SAMPLEFORMAT_IEEEFP);
+    assert!(sgi24.user_layout(&write_dir, u32::MAX, 1, true).is_ok());
+    assert!(sgi24.user_layout(&write_dir, u32::MAX, u32::MAX, true).is_err());
     let mut pdir = String::new();
     sgi24.print_dir(&mut pdir, 0).unwrap();
-    assert!(pdir.contains("SGILog Data Format: Float"));
-    assert!(pdir.contains("SGILog Encode Mode: RanDither"));
+    assert!(pdir.is_empty());
 
     sgi24.pre_encode(0, &write_dir).unwrap();
     sgi24.fixup_tags(&mut write_dir, &mut io).unwrap();
     assert_eq!(write_dir.bits_per_sample, 16);
     assert_eq!(write_dir.sample_format, SAMPLEFORMAT_INT);
+
+    // Explicit inferred data_fmt survives pre-write fixup_tags (`BitsPerSample=16`).
+    let mut sgi_inferred = SgiLogCodec::log32();
+    let mut inf_dir = CodecDirSnapshot {
+        compression: COMPRESSION_SGILOG,
+        photometric: PHOTOMETRIC_LOGLUV,
+        planar_config: PLANARCONFIG_CONTIG,
+        samples_per_pixel: 3,
+        bits_per_sample: 32,
+        sample_format: SAMPLEFORMAT_IEEEFP,
+        read_mode: false,
+        ..Default::default()
+    };
+    sgi_inferred.setup_encode(&inf_dir).unwrap();
+    sgi_inferred.fixup_tags(&mut inf_dir, &mut io).unwrap();
+    assert_eq!(inf_dir.bits_per_sample, 16);
+    let post_fix_layout = sgi_inferred.user_layout(&inf_dir, 2, 1, true).unwrap().unwrap();
+    assert_eq!(post_fix_layout.bits_per_sample, 32);
+    assert_eq!(post_fix_layout.sample_format, SAMPLEFORMAT_IEEEFP);
+
+    // Also test Raw/Bit16/Bit8 layout mappings cleanly.
+    let mut sgi_fmt_probe = SgiLogCodec::log32();
+    sgi_fmt_probe
+        .vset_field(TIFFTAG_SGILOGDATAFMT, CodecFieldVal::I32(SGILOGDATAFMT_16BIT))
+        .unwrap();
+    assert_eq!(
+        sgi_fmt_probe.user_layout(&write_dir, 2, 1, false).unwrap().unwrap().bits_per_sample,
+        16
+    );
+    sgi_fmt_probe
+        .vset_field(TIFFTAG_SGILOGDATAFMT, CodecFieldVal::I32(SGILOGDATAFMT_RAW))
+        .unwrap();
+    assert_eq!(
+        sgi_fmt_probe.user_layout(&write_dir, 2, 1, false).unwrap().unwrap().sample_format,
+        SAMPLEFORMAT_UINT
+    );
+    sgi_fmt_probe
+        .vset_field(TIFFTAG_SGILOGDATAFMT, CodecFieldVal::I32(SGILOGDATAFMT_8BIT))
+        .unwrap();
+    assert_eq!(
+        sgi_fmt_probe.user_layout(&write_dir, 2, 1, false).unwrap().unwrap().bits_per_sample,
+        8
+    );
 
     // Encode + Decode LogL Float32 roundtrip via SGILog32 wrapper.
     let mut logl = SgiLogCodec::log32();
@@ -656,10 +790,12 @@ fn test_pixarlog_codec_wrapper_roundtrip_and_fixups() {
     };
     assert!(pix.setup_decode(&bad_pred_dir, &mut io).is_err());
 
-    // Infer format when not explicitly overridden.
+    // Infer formats in read mode via setup_decode across Float / 16 / 12 / 11 / 8 and reject invalid.
     for (bps, sf, exp_fmt) in [
         (32, SAMPLEFORMAT_IEEEFP, PixarLogDataFmt::Float),
         (16, SAMPLEFORMAT_UINT, PixarLogDataFmt::Bit16),
+        (12, SAMPLEFORMAT_UINT, PixarLogDataFmt::Bit12Picio),
+        (11, SAMPLEFORMAT_UINT, PixarLogDataFmt::Bit11Log),
         (8, SAMPLEFORMAT_UINT, PixarLogDataFmt::Bit8),
     ] {
         pix.cleanup();
@@ -667,12 +803,44 @@ fn test_pixarlog_codec_wrapper_roundtrip_and_fixups() {
             compression: COMPRESSION_PIXARLOG,
             bits_per_sample: bps,
             sample_format: sf,
+            samples_per_pixel: 3,
+            planar_config: PLANARCONFIG_CONTIG,
             predictor: PREDICTOR_NONE,
+            read_mode: true,
             ..Default::default()
         };
         pix.setup_decode(&d, &mut io).unwrap();
         assert_eq!(pix.config().data_fmt, exp_fmt);
+        let ul = pix.user_layout(&d, 4, 2, false).unwrap().unwrap();
+        assert_eq!(ul.bits_per_sample, bps);
     }
+    let bad_bps_dir = CodecDirSnapshot {
+        compression: COMPRESSION_PIXARLOG,
+        bits_per_sample: 4,
+        sample_format: SAMPLEFORMAT_UINT,
+        ..Default::default()
+    };
+    assert!(pix.setup_decode(&bad_bps_dir, &mut io).is_err());
+
+    assert!(pix.native_endian_user_buf());
+    pix.set_max_ratio(42);
+    assert_eq!(pix.config().max_ratio, 42);
+    let sep_dir = CodecDirSnapshot {
+        compression: COMPRESSION_PIXARLOG,
+        bits_per_sample: 16,
+        sample_format: SAMPLEFORMAT_UINT,
+        samples_per_pixel: 3,
+        planar_config: PLANARCONFIG_SEPARATE,
+        read_mode: false,
+        ..Default::default()
+    };
+    pix.cleanup();
+    assert_eq!(pix.user_layout(&sep_dir, 4, 2, true).unwrap().unwrap().row_bytes, 8);
+    let mut sep_mut = sep_dir.clone();
+    pix.fixup_tags(&mut sep_mut, &mut io).unwrap();
+    assert_eq!(sep_mut.bits_per_sample, 8);
+    assert_eq!(pix.user_layout(&sep_mut, 4, 2, true).unwrap().unwrap().bits_per_sample, 16);
+    pix.cleanup();
 
     assert!(pix
         .vset_field(
@@ -703,7 +871,7 @@ fn test_pixarlog_codec_wrapper_roundtrip_and_fixups() {
 
     let mut pdir = String::new();
     pix.print_dir(&mut pdir, 0).unwrap();
-    assert!(pdir.contains("PixarLog Data Format: Bit8"));
+    assert!(pdir.is_empty());
 
     let mut write_dir = CodecDirSnapshot {
         compression: COMPRESSION_PIXARLOG,
@@ -783,9 +951,19 @@ fn test_codec_print_dir_writer_errors_and_empty_options() {
     let mut s = String::new();
     fax3.print_dir(&mut s, 0).unwrap();
     assert!(s.contains("Group 3 Options: (0 = 0x0)"));
-    for limit in 0..=4 {
+    assert!(s.contains("Fax Data: clean (0 = 0x0)"));
+    struct CountWrites(usize);
+    impl fmt::Write for CountWrites {
+        fn write_str(&mut self, _s: &str) -> fmt::Result {
+            self.0 += 1;
+            Ok(())
+        }
+    }
+    let mut cw = CountWrites(0);
+    fax3.print_dir(&mut cw, 0).unwrap();
+    for limit in 0..cw.0 {
         let mut fw = FailAfter(limit);
-        let _ = fax3.print_dir(&mut fw, 0);
+        assert!(fax3.print_dir(&mut fw, 0).is_err());
     }
 
     let mut fax4 = CcittCodec::fax4();
@@ -805,10 +983,9 @@ fn test_codec_print_dir_writer_errors_and_empty_options() {
         CodecFieldVal::I32(SGILOGENCODE_RANDITHER),
     )
     .unwrap();
-    for limit in 0..=1 {
-        let mut fw = FailAfter(limit);
-        assert!(sgi.print_dir(&mut fw, 0).is_err());
-    }
+    let mut sgi_dir = String::new();
+    sgi.print_dir(&mut sgi_dir, 0).unwrap();
+    assert!(sgi_dir.is_empty());
 
     let mut pix = PixarLogCodec::new();
     pix.vset_field(
@@ -816,31 +993,11 @@ fn test_codec_print_dir_writer_errors_and_empty_options() {
         CodecFieldVal::I32(PixarLogDataFmt::Float.as_i32()),
     )
     .unwrap();
-    let mut fwp = FailAfter(0);
-    assert!(pix.print_dir(&mut fwp, 0).is_err());
+    let mut pix_dir = String::new();
+    pix.print_dir(&mut pix_dir, 0).unwrap();
+    assert!(pix_dir.is_empty());
 
-    // Exercise apply_tracked_field across Ok(true), Ok(false), and Err.
-    let mut flag = false;
-    assert!(!apply_tracked_field(&mut flag, Ok(false)).unwrap());
-    assert!(!flag);
-    assert!(apply_tracked_field(&mut flag, Ok(true)).unwrap());
-    assert!(flag);
-    assert!(apply_tracked_field(
-        &mut flag,
-        Err(tiff_core::error::TiffError::Unsupported("err".into()))
-    )
-    .is_err());
-
-    // Fresh codecs with no explicit print_dir flags emit nothing.
-    let clean_sgi = SgiLogCodec::log32();
-    let mut empty = String::new();
-    clean_sgi.print_dir(&mut empty, 0).unwrap();
-    assert!(empty.is_empty());
-    let clean_pix = PixarLogCodec::new();
-    clean_pix.print_dir(&mut empty, 0).unwrap();
-    assert!(empty.is_empty());
-
-    // Fail on the N-th line (`\n`) to exercise every `?` arm in print_dir independently.
+    // Fail on the N-th line (`\n`) to exercise every `?` arm in Fax3PrintDir independently.
     struct FailOnNewline(usize);
     impl fmt::Write for FailOnNewline {
         fn write_str(&mut self, s: &str) -> fmt::Result {
@@ -855,13 +1012,21 @@ fn test_codec_print_dir_writer_errors_and_empty_options() {
             Ok(())
         }
     }
-    for line_idx in 0..5 {
+    // `fax3` prints 4 lines (`Group 3 Options`, `Fax Data`, `Bad Fax Lines`, `Consecutive Bad Fax Lines`).
+    for line_idx in 0..4 {
         let mut fw = FailOnNewline(line_idx);
-        let _ = fax3.print_dir(&mut fw, 0);
+        assert!(fax3.print_dir(&mut fw, 0).is_err());
     }
-    for line_idx in 0..2 {
-        let mut fw = FailOnNewline(line_idx);
-        assert!(sgi.print_dir(&mut fw, 0).is_err());
+    let mut ok_fw = FailOnNewline(4);
+    assert!(fax3.print_dir(&mut ok_fw, 0).is_ok());
+
+    // Exercise Option separator error inside `Group 3 Options` write! loop.
+    let mut fax3_flags = CcittCodec::fax3();
+    fax3_flags
+        .vset_field(TIFFTAG_GROUP3OPTIONS, CodecFieldVal::U32(GROUP3OPT_2DENCODING | GROUP3OPT_FILLBITS))
+        .unwrap();
+    for limit in 0..=2 {
+        assert!(fax3_flags.print_dir(&mut FailAfter(limit), 0).is_err());
     }
 
     // Exercise SgiLogCodec::fixup_tags when read-mode dir has non-LogL photometric.

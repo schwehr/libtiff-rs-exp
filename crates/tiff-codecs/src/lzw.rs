@@ -692,6 +692,10 @@ impl CompressionCodec for LzwCodec {
         true
     }
 
+    fn supports_partial_decode(&self) -> bool {
+        true
+    }
+
     fn codec_fields(&self) -> &'static [FieldDescriptor] {
         codec_fields_for_scheme(COMPRESSION_LZW)
     }

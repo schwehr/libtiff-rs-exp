@@ -25,6 +25,9 @@
 //! Core compression codec trait, strip/tile chunk metadata, decompression-bomb guard,
 //! and [`CodecHooks`] adapter bridging `tiff-codecs` with `tiff-io`.
 
+#![deny(unsafe_code)]
+
+use std::any::Any;
 use std::fmt;
 
 use tiff_core::alloc::AllocTracker;
@@ -247,6 +250,53 @@ impl CompressionBombGuard {
     }
 }
 
+/// User-space chunk buffer layout reported by codecs that decouple in-memory sample widths
+/// or numeric formats from on-disk IFD `BitsPerSample`/`SampleFormat` tags (e.g., SGILog and
+/// PixarLog).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserChunkLayout {
+    /// Uncompressed user scanline byte width for one chunk row.
+    pub row_bytes: u64,
+    /// Expected uncompressed byte count for the entire chunk (`row_bytes * rows`).
+    pub expected_decoded_bytes: usize,
+    /// Effective user sample bit width (`BitsPerSample`).
+    pub bits_per_sample: u16,
+    /// Effective user sample numeric format (`SampleFormat`).
+    pub sample_format: u16,
+}
+
+/// Returns `true` when the compilation target is big-endian.
+pub(crate) const fn host_is_big_endian() -> bool {
+    cfg!(target_endian = "big")
+}
+
+/// Applies a codec `vset_field` result and marks `flag` when the tag was accepted.
+pub(crate) fn apply_tracked_field(flag: &mut bool, res: TiffResult<bool>) -> TiffResult<bool> {
+    let handled = res?;
+    if handled {
+        *flag = true;
+    }
+    Ok(handled)
+}
+
+/// Validates that a caller decode output slice holds at least `expected_decoded_bytes`.
+pub(crate) fn check_out_capacity(
+    scheme: u16,
+    label: &str,
+    out_len: usize,
+    expected_decoded_bytes: usize,
+) -> TiffResult<()> {
+    if expected_decoded_bytes > 0 && out_len < expected_decoded_bytes {
+        return Err(TiffError::Codec {
+            scheme,
+            message: format!(
+                "{label}: Output buffer {out_len} smaller than expected {expected_decoded_bytes} bytes"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Unified trait implemented by all pure-Rust and FFI-backed TIFF compression codecs.
 pub trait CompressionCodec: Send {
     /// Returns the numeric `COMPRESSION_*` tag scheme handled by this codec.
@@ -268,6 +318,52 @@ pub trait CompressionCodec: Send {
     /// Returns `true` if this codec supports TIFF horizontal/floating-point predictors.
     fn supports_predictor(&self) -> bool {
         false
+    }
+
+    /// Returns `true` if the generic pipeline predictor pass should wrap this codec.
+    ///
+    /// Defaults to [`Self::supports_predictor`]. Codecs that execute generic predictor passes
+    /// in the pipeline on native-endian user buffers override only [`Self::native_endian_user_buf`].
+    fn applies_generic_predictor(&self) -> bool {
+        self.supports_predictor()
+    }
+
+    /// Returns `true` if this codec natively handles `FillOrder = LSB2MSB` bit reversal.
+    fn handles_fill_order(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if user buffers are always exchanged in host endianness regardless of file
+    /// byte order (e.g., SGILog / PixarLog).
+    fn native_endian_user_buf(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if the codec can decode a truncated/short target prefix (for smaller caller
+    /// buffers or row-level truncated strip delivery).
+    fn supports_partial_decode(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if uncompressed raw bytes can bypass temporary staging buffers on I/O when
+    /// MSB2LSB, non-swabbed, and without predictors.
+    fn supports_direct_raw_io(&self) -> bool {
+        false
+    }
+
+    /// Propagates the pipeline's [`CompressionBombGuard::max_ratio`] limit into codecs that perform
+    /// bounded stream decompression internally (e.g., PixarLog).
+    fn set_max_ratio(&mut self, _max_ratio: u64) {}
+
+    /// Optionally reports a codec-specific user buffer layout overriding raw IFD geometry.
+    fn user_layout(
+        &self,
+        _dir: &CodecDirSnapshot,
+        _width: u32,
+        _rows: u32,
+        _is_encode: bool,
+    ) -> TiffResult<Option<UserChunkLayout>> {
+        Ok(None)
     }
 
     /// Returns `true` if this codec upsamples subsampled chroma output.
@@ -375,12 +471,38 @@ pub trait CompressionCodec: Send {
 /// Adapter exposing any [`CompressionCodec`] as a `tiff-io` [`CodecHooks`] implementation.
 pub struct CodecHooksAdapter {
     inner: Box<dyn CompressionCodec>,
+    tracker: AllocTracker,
+    post_encode_flushed: bool,
 }
 
 impl CodecHooksAdapter {
     /// Wraps `inner` in a [`CodecHooksAdapter`].
     pub fn new(inner: Box<dyn CompressionCodec>) -> Self {
-        Self { inner }
+        Self::with_tracker(inner, AllocTracker::default())
+    }
+
+    /// Wraps `inner` in a [`CodecHooksAdapter`] configured with an explicit [`AllocTracker`].
+    pub fn with_tracker(inner: Box<dyn CompressionCodec>, tracker: AllocTracker) -> Self {
+        Self {
+            inner,
+            tracker,
+            post_encode_flushed: false,
+        }
+    }
+
+    /// Returns a shared reference to the adapter's fallback [`AllocTracker`].
+    pub fn tracker(&self) -> &AllocTracker {
+        &self.tracker
+    }
+
+    /// Returns a mutable reference to the adapter's fallback [`AllocTracker`].
+    pub fn tracker_mut(&mut self) -> &mut AllocTracker {
+        &mut self.tracker
+    }
+
+    /// Replaces the fallback [`AllocTracker`] used when non-`_with_io` hook methods are invoked.
+    pub fn set_tracker(&mut self, tracker: AllocTracker) {
+        self.tracker = tracker;
     }
 
     /// Returns a shared reference to the wrapped [`CompressionCodec`].
@@ -403,6 +525,8 @@ impl Clone for CodecHooksAdapter {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone_codec(),
+            tracker: self.tracker.clone(),
+            post_encode_flushed: self.post_encode_flushed,
         }
     }
 }
@@ -417,6 +541,14 @@ impl fmt::Debug for CodecHooksAdapter {
 }
 
 impl CodecHooks for CodecHooksAdapter {
+    fn as_any(&self) -> Option<&dyn Any> {
+        Some(self)
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        Some(self)
+    }
+
     fn scheme(&self) -> u16 {
         self.inner.scheme()
     }
@@ -426,8 +558,10 @@ impl CodecHooks for CodecHooksAdapter {
     }
 
     fn setup_decode(&mut self, dir: &CodecDirSnapshot) -> TiffResult<()> {
-        let mut noop = NoopCodecIoContext::new();
-        self.inner.setup_decode(dir, &mut noop)
+        let mut noop = NoopCodecIoContext::with_tracker(std::mem::take(&mut self.tracker));
+        let res = self.inner.setup_decode(dir, &mut noop);
+        std::mem::swap(&mut self.tracker, noop.tracker());
+        res
     }
 
     fn setup_decode_with_io(
@@ -439,12 +573,15 @@ impl CodecHooks for CodecHooksAdapter {
     }
 
     fn setup_encode(&mut self, dir: &CodecDirSnapshot) -> TiffResult<()> {
+        self.post_encode_flushed = false;
         self.inner.setup_encode(dir)
     }
 
     fn fixup_tags(&mut self, dir: &mut CodecDirSnapshot) -> TiffResult<()> {
-        let mut noop = NoopCodecIoContext::new();
-        self.inner.fixup_tags(dir, &mut noop)
+        let mut noop = NoopCodecIoContext::with_tracker(std::mem::take(&mut self.tracker));
+        let res = self.inner.fixup_tags(dir, &mut noop);
+        std::mem::swap(&mut self.tracker, noop.tracker());
+        res
     }
 
     fn fixup_tags_with_io(
@@ -468,14 +605,21 @@ impl CodecHooks for CodecHooksAdapter {
     }
 
     fn pre_encode(&mut self, sample: u16, dir: &CodecDirSnapshot) -> TiffResult<()> {
+        self.post_encode_flushed = false;
         self.inner.pre_encode(sample, dir)
     }
 
     fn post_encode(&mut self) -> TiffResult<()> {
-        self.inner.post_encode()
+        if self.post_encode_flushed {
+            return Ok(());
+        }
+        self.inner.post_encode()?;
+        self.post_encode_flushed = true;
+        Ok(())
     }
 
     fn cleanup(&mut self) {
+        self.post_encode_flushed = false;
         self.inner.cleanup();
     }
 

@@ -28,21 +28,19 @@
 #![deny(unsafe_code)]
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use tiff_core::alloc::{AllocTracker, OpenOptions};
-use tiff_core::error::{Diagnostic, TiffError, TiffResult};
+use tiff_core::error::{TiffError, TiffResult};
 use tiff_core::math::TIFF_TMSIZE_T_MAX;
 use tiff_core::swab::{
     reverse_bits, swab_16bit_data, swab_32bit_data, swab_64bit_data, swab_array_of_triples,
 };
 use tiff_core::tags::{
-    COMPRESSION_CCITTFAX3, COMPRESSION_CCITTFAX4, COMPRESSION_CCITTRLE, COMPRESSION_CCITTRLEW,
-    COMPRESSION_NONE, COMPRESSION_PIXARLOG, COMPRESSION_SGILOG, COMPRESSION_SGILOG24,
-    FILLORDER_LSB2MSB, PLANARCONFIG_SEPARATE, PREDICTOR_NONE, SAMPLEFORMAT_IEEEFP,
-    SAMPLEFORMAT_INT, SAMPLEFORMAT_UINT, TIFFTAG_BITSPERSAMPLE, TIFFTAG_COMPRESSION,
-    TIFFTAG_PIXARLOGDATAFMT, TIFFTAG_SAMPLEFORMAT, TIFFTAG_SGILOGDATAFMT, TIFFTAG_STRIPBYTECOUNTS,
-    TIFFTAG_STRIPOFFSETS, TIFFTAG_TILEBYTECOUNTS, TIFFTAG_TILEOFFSETS,
+    FILLORDER_LSB2MSB, FILLORDER_MSB2LSB, PLANARCONFIG_SEPARATE, PREDICTOR_NONE,
+    TIFFTAG_BITSPERSAMPLE, TIFFTAG_COMPRESSION, TIFFTAG_PREDICTOR, TIFFTAG_SAMPLEFORMAT,
+    TIFFTAG_STRIPBYTECOUNTS, TIFFTAG_STRIPOFFSETS, TIFFTAG_TILEBYTECOUNTS, TIFFTAG_TILEOFFSETS,
 };
 use tiff_io::codec_hooks::{CodecDirSnapshot, CodecFactory, CodecFieldVal, CodecIoContext};
 use tiff_io::directory::TiffDocument;
@@ -51,9 +49,10 @@ use tiff_io::geometry::ImageGeometry;
 use tiff_io::stream::{DiagnosticHandler, NoopDiagnosticHandler, TiffIo};
 use tiff_io::tag_value::TagValue;
 
-use crate::codec::{ChunkInfo, CompressionBombGuard, CompressionCodec};
-use crate::logluv::{SgiLogConfig, SgiLogDataFmt};
-use crate::pixarlog::PixarLogDataFmt;
+use crate::codec::{
+    host_is_big_endian, ChunkInfo, CodecHooksAdapter, CompressionBombGuard, CompressionCodec,
+    UserChunkLayout,
+};
 use crate::predictor::PredictorContext;
 use crate::registry::CodecRegistry;
 
@@ -70,124 +69,54 @@ enum CodecSetupState {
     Encode,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CodecCaps {
+    handles_fill_order: bool,
+    native_endian_user_buf: bool,
+    applies_generic_predictor: bool,
+    supports_partial_decode: bool,
+    supports_direct_raw_io: bool,
+}
+
 #[derive(Debug)]
 struct ScanlineBuffer {
     strip: u32,
     plane: u16,
     is_write: bool,
+    is_separate: bool,
     row_bytes: usize,
     strip_start_row: u32,
+    trunc: Option<(u32, TiffError)>,
     dirty: bool,
     buf: Vec<u8>,
     tracked_bytes: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct UserChunkLayout {
-    row_bytes: u64,
-    expected_decoded_bytes: usize,
-    bits_per_sample: u16,
-    sample_format: u16,
-}
-
-struct PipelineCodecIo<'a> {
-    doc: &'a mut TiffDocument,
-}
-
-impl CodecIoContext for PipelineCodecIo<'_> {
-    fn read_raw_at(&mut self, offset: u64, buf: &mut [u8]) -> TiffResult<usize> {
-        let size = self.doc.io_size()?;
-        if offset >= size || buf.is_empty() {
-            return Ok(0);
+impl ScanlineBuffer {
+    fn row_range(&self, row: u32, module: &'static str) -> TiffResult<(usize, usize)> {
+        let rel_row = row
+            .checked_sub(self.strip_start_row)
+            .ok_or_else(|| TiffError::InvalidArgument {
+                module: module.into(),
+                fmt: "Row out of range in %s",
+            })?;
+        if !self.is_write {
+            if let Some((valid_rows, err)) = &self.trunc {
+                if rel_row >= *valid_rows {
+                    return Err(err.clone());
+                }
+            }
         }
-        let avail = usize::try_from(size - offset)
-            .unwrap_or(usize::MAX)
-            .min(buf.len());
-        self.doc.read_raw_at(offset, &mut buf[..avail])?;
-        Ok(avail)
-    }
-
-    fn strile_offset(&mut self, index: u64) -> TiffResult<u64> {
-        let idx = checked_u32_from_u64(index, "PipelineCodecIo::strile_offset")?;
-        self.doc.get_strile_offset_with_err(idx)
-    }
-
-    fn strile_byte_count(&mut self, index: u64) -> TiffResult<u64> {
-        let idx = checked_u32_from_u64(index, "PipelineCodecIo::strile_byte_count")?;
-        self.doc.get_strile_byte_count_with_err(idx)
-    }
-
-    fn emit_diagnostic(&self, diag: &Diagnostic) {
-        self.doc.diag().emit(diag);
-    }
-
-    fn tracker(&mut self) -> &mut AllocTracker {
-        self.doc.tracker_mut()
-    }
-}
-
-fn tag_value_to_codec_field_val(
-    val: &TagValue,
-    sg_hint: Option<SetGetFieldType>,
-) -> Option<CodecFieldVal> {
-    if let Some(sg) = sg_hint {
-        match sg {
-            SetGetFieldType::Int => {
-                if let Some(v) = val.as_i32() {
-                    return Some(CodecFieldVal::I32(v));
-                }
-            }
-            SetGetFieldType::Uint16 => {
-                if let Some(v) = val.as_u16() {
-                    return Some(CodecFieldVal::U16(v));
-                }
-            }
-            SetGetFieldType::Uint32 => {
-                if let Some(v) = val.as_u32() {
-                    return Some(CodecFieldVal::U32(v));
-                }
-            }
-            SetGetFieldType::Double => {
-                if let Some(v) = val.as_f64() {
-                    return Some(CodecFieldVal::F64(v));
-                }
-            }
-            _ => {}
+        let start = (rel_row as usize).saturating_mul(self.row_bytes);
+        let end = start.saturating_add(self.row_bytes);
+        if end > self.buf.len() {
+            return Err(TiffError::InvalidArgument {
+                module: module.into(),
+                fmt: "Scanline cache bounds mismatch in %s",
+            });
         }
+        Ok((start, end))
     }
-    match val {
-        TagValue::Short(v) if v.len() == 1 => Some(CodecFieldVal::U16(v[0])),
-        TagValue::Short(v) => Some(CodecFieldVal::U16Slice(v.clone())),
-        TagValue::Long(v) | TagValue::Ifd(v) if v.len() == 1 => Some(CodecFieldVal::U32(v[0])),
-        TagValue::Long(v) | TagValue::Ifd(v) => Some(CodecFieldVal::U32Slice(v.clone())),
-        TagValue::SLong(v) if v.len() == 1 => Some(CodecFieldVal::I32(v[0])),
-        TagValue::Long8(v) | TagValue::Ifd8(v) if v.len() == 1 => Some(CodecFieldVal::U64(v[0])),
-        TagValue::Double(v) if v.len() == 1 => Some(CodecFieldVal::F64(v[0])),
-        TagValue::Double(v) => Some(CodecFieldVal::F64Slice(v.clone())),
-        TagValue::Float(v) if v.len() == 1 => Some(CodecFieldVal::F64(f64::from(v[0]))),
-        TagValue::Float(v) => Some(CodecFieldVal::F32Slice(v.clone())),
-        TagValue::Ascii(v) => Some(CodecFieldVal::Ascii(v.clone())),
-        TagValue::Byte(v) | TagValue::Undefined(v) => Some(CodecFieldVal::Bytes(v.clone())),
-        _ => None,
-    }
-}
-
-const fn codec_handles_fill_order_internally(scheme: u16) -> bool {
-    matches!(
-        scheme,
-        COMPRESSION_NONE
-            | COMPRESSION_CCITTRLE
-            | COMPRESSION_CCITTFAX3
-            | COMPRESSION_CCITTFAX4
-            | COMPRESSION_CCITTRLEW
-    )
-}
-
-const fn codec_uses_native_endian_user_buf(scheme: u16) -> bool {
-    matches!(
-        scheme,
-        COMPRESSION_SGILOG | COMPRESSION_SGILOG24 | COMPRESSION_PIXARLOG
-    )
 }
 
 fn swab_samples_in_place(buf: &mut [u8], bits_per_sample: u16) {
@@ -195,15 +124,8 @@ fn swab_samples_in_place(buf: &mut [u8], bits_per_sample: u16) {
         16 => swab_16bit_data(buf),
         24 => swab_array_of_triples(buf),
         32 => swab_32bit_data(buf),
-        64 => swab_64bit_data(buf),
+        64 | 128 => swab_64bit_data(buf),
         _ => {}
-    }
-}
-
-fn checked_u32_from_u64(val: u64, module: &str) -> TiffResult<u32> {
-    match u32::try_from(val) {
-        Ok(v) => Ok(v),
-        Err(_) => Err(TiffError::integer_overflow(module.to_owned())),
     }
 }
 
@@ -242,27 +164,48 @@ fn checked_usize_from_u64(val: u64, module: &str) -> TiffResult<usize> {
     Ok(val as usize)
 }
 
-fn codec_user_format_pair(tag: u32, raw: i32) -> Option<(u16, u16)> {
-    match tag {
-        TIFFTAG_PIXARLOGDATAFMT => match PixarLogDataFmt::from_i32(raw).ok()? {
-            PixarLogDataFmt::Bit8 | PixarLogDataFmt::Bit8Abgr => Some((8, SAMPLEFORMAT_UINT)),
-            PixarLogDataFmt::Bit11Log
-            | PixarLogDataFmt::Bit12Picio
-            | PixarLogDataFmt::Bit16 => Some((16, SAMPLEFORMAT_UINT)),
-            PixarLogDataFmt::Float => Some((32, SAMPLEFORMAT_IEEEFP)),
-        },
-        TIFFTAG_SGILOGDATAFMT => match SgiLogDataFmt::from_i32(raw, COMPRESSION_SGILOG).ok()? {
-            SgiLogDataFmt::Float => Some((32, SAMPLEFORMAT_IEEEFP)),
-            SgiLogDataFmt::Bit16 => Some((16, SAMPLEFORMAT_INT)),
-            SgiLogDataFmt::Bit8 => Some((8, SAMPLEFORMAT_UINT)),
-            SgiLogDataFmt::Raw => Some((32, SAMPLEFORMAT_UINT)),
+fn temp_tracked_delta(tracker: &AllocTracker, before: usize) -> usize {
+    tracker.current_cumulated().saturating_sub(before)
+}
+
+fn cap_buffer_for_reuse(buf: &mut Vec<u8>, tracker: &AllocTracker) {
+    buf.clear();
+    let max_single = tracker.max_single();
+    if (max_single > 0 && buf.capacity() > max_single) || buf.capacity() > (4 << 20) {
+        *buf = Vec::new();
+    }
+}
+
+fn predictor_chunk(chunk: &ChunkInfo, native_endian_user_buf: bool) -> ChunkInfo {
+    let mut pred_chunk = chunk.clone();
+    if native_endian_user_buf {
+        pred_chunk.is_big_endian = host_is_big_endian();
+    }
+    pred_chunk
+}
+
+fn tag_val_to_codec_field(val: &TagValue, sg_hint: SetGetFieldType) -> Option<CodecFieldVal> {
+    match sg_hint {
+        SetGetFieldType::Int => val.as_i32().map(CodecFieldVal::I32),
+        SetGetFieldType::Uint16 => val.as_u16().map(CodecFieldVal::U16),
+        SetGetFieldType::Uint32 => val.as_u32().map(CodecFieldVal::U32),
+        SetGetFieldType::Double => val.as_f64().map(CodecFieldVal::F64),
+        SetGetFieldType::Ascii => match val {
+            TagValue::Ascii(b) => Some(CodecFieldVal::Ascii(b.clone())),
+            _ => None,
         },
         _ => None,
     }
 }
 
-fn temp_tracked_delta(tracker: &AllocTracker, before: usize) -> usize {
-    tracker.current_cumulated().saturating_sub(before)
+fn codec_caps_from(codec: &dyn CompressionCodec) -> CodecCaps {
+    CodecCaps {
+        handles_fill_order: codec.handles_fill_order(),
+        native_endian_user_buf: codec.native_endian_user_buf(),
+        applies_generic_predictor: codec.applies_generic_predictor(),
+        supports_partial_decode: codec.supports_partial_decode(),
+        supports_direct_raw_io: codec.supports_direct_raw_io(),
+    }
 }
 
 fn invoke_codec_decode(
@@ -273,12 +216,11 @@ fn invoke_codec_decode(
     snap: &CodecDirSnapshot,
     chunk: &ChunkInfo,
     tracker: &mut AllocTracker,
-) -> TiffResult<(usize, bool)> {
+) -> TiffResult<usize> {
     codec.pre_decode(sample, snap)?;
     let mut chunk_with_raw = chunk.clone();
     chunk_with_raw.expected_raw_bytes = compressed.len();
-    let n = codec.decode_chunk(compressed, out, &chunk_with_raw, tracker)?;
-    Ok((n, codec.supports_predictor()))
+    codec.decode_chunk(compressed, out, &chunk_with_raw, tracker)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -294,13 +236,15 @@ fn invoke_codec_encode(
     tracker: &mut AllocTracker,
 ) -> TiffResult<()> {
     codec.pre_encode(sample, snap)?;
-    let src_slice: &[u8] = if codec.supports_predictor() && snap.predictor != PREDICTOR_NONE {
-        let pred = PredictorContext::from_chunk(snap.predictor, chunk)?;
+    let src_slice: &[u8] = if codec.applies_generic_predictor() && snap.predictor != PREDICTOR_NONE
+    {
+        let pred_chunk = predictor_chunk(chunk, codec.native_endian_user_buf());
+        let pred = PredictorContext::from_chunk(snap.predictor, &pred_chunk)?;
         pred.encode_chunk_into(data, scratch, tracker)?;
         scratch.as_slice()
     } else if is_byte_swapped
-        && !codec_uses_native_endian_user_buf(snap.compression)
-        && matches!(chunk.bits_per_sample, 16 | 24 | 32 | 64)
+        && !codec.native_endian_user_buf()
+        && matches!(chunk.bits_per_sample, 16 | 24 | 32 | 64 | 128)
     {
         tracker.try_reserve_vec(scratch, data.len(), PIPELINE_MODULE)?;
         scratch.extend_from_slice(data);
@@ -318,9 +262,11 @@ pub struct TiffPipeline {
     doc: TiffDocument,
     registry: CodecRegistry,
     guard: CompressionBombGuard,
-    active_codec: Option<Box<dyn CompressionCodec>>,
     setup_state: CodecSetupState,
     scanline_buf: Option<ScanlineBuffer>,
+    flushed_scanline_strips: BTreeSet<u32>,
+    scratch_buf: Vec<u8>,
+    compressed_buf: Vec<u8>,
 }
 
 impl TiffPipeline {
@@ -372,23 +318,26 @@ impl TiffPipeline {
     /// Wraps an already-opened [`TiffDocument`] and matching [`CodecRegistry`].
     pub fn from_document(doc: TiffDocument, registry: CodecRegistry) -> Self {
         let max_decoded_bytes = doc.options().max_single_mem_alloc;
-        Self {
+        let mut pipe = Self {
             doc,
             registry,
             guard: CompressionBombGuard::new(0, max_decoded_bytes),
-            active_codec: None,
             setup_state: CodecSetupState::Unset,
             scanline_buf: None,
-        }
+            flushed_scanline_strips: BTreeSet::new(),
+            scratch_buf: Vec::new(),
+            compressed_buf: Vec::new(),
+        };
+        pipe.sync_adapter_settings_and_tags();
+        pipe
     }
 
-    /// Flushes any buffered scanline writes best-effort, releases scratch codec state, and unwraps
-    /// the inner [`TiffDocument`].
-    pub fn into_document(mut self) -> TiffDocument {
-        let _ = self.flush_data();
-        self.release_scanline_buf();
-        self.cleanup_codec();
-        self.doc
+    /// Flushes any buffered scanline writes and `post_encode()`, releases scratch buffers, and
+    /// unwraps the inner [`TiffDocument`], propagating any flush or codec error.
+    pub fn into_document(mut self) -> TiffResult<TiffDocument> {
+        self.flush_data()?;
+        self.cleanup_codec_and_hooks();
+        Ok(self.doc)
     }
 
     /// Returns a shared reference to the underlying [`TiffDocument`].
@@ -396,11 +345,13 @@ impl TiffPipeline {
         &self.doc
     }
 
-    /// Returns a mutable reference to the underlying [`TiffDocument`], resetting cached codec state
-    /// so subsequent pipeline I/O re-syncs cleanly.
-    pub fn doc_mut(&mut self) -> &mut TiffDocument {
-        self.cleanup_codec();
-        &mut self.doc
+    /// Flushes any buffered scanline writes and returns a mutable reference to the underlying
+    /// [`TiffDocument`], resetting cached codec/scratch state so subsequent pipeline I/O re-syncs
+    /// cleanly.
+    pub fn doc_mut(&mut self) -> TiffResult<&mut TiffDocument> {
+        self.flush_data()?;
+        self.reset_pipeline_cache();
+        Ok(&mut self.doc)
     }
 
     /// Returns a shared reference to the active [`CodecRegistry`].
@@ -413,14 +364,15 @@ impl TiffPipeline {
         self.guard
     }
 
-    /// Replaces the active [`CompressionBombGuard`].
+    /// Replaces the active [`CompressionBombGuard`] and propagates `max_ratio` to the codec.
     pub fn set_bomb_guard(&mut self, guard: CompressionBombGuard) {
         self.guard = guard;
+        self.sync_adapter_settings();
     }
 
     /// Builder setter for [`Self::bomb_guard`].
-    pub const fn with_bomb_guard(mut self, guard: CompressionBombGuard) -> Self {
-        self.guard = guard;
+    pub fn with_bomb_guard(mut self, guard: CompressionBombGuard) -> Self {
+        self.set_bomb_guard(guard);
         self
     }
 
@@ -437,7 +389,7 @@ impl TiffPipeline {
     }
 
     fn get_field_from_active_codec(&self, tag: u32) -> Option<Cow<'_, TagValue>> {
-        let cv = self.active_codec.as_deref()?.vget_field(tag)?;
+        let cv = self.doc.codec_hooks().vget_field(tag)?;
         let tv = match cv {
             CodecFieldVal::U16(v) => TagValue::Short(vec![v]),
             CodecFieldVal::U32(v) => TagValue::Long(vec![v]),
@@ -454,7 +406,7 @@ impl TiffPipeline {
         Some(Cow::Owned(tv))
     }
 
-    /// Sets `tag` on the underlying directory and updates/invalidates cached codec state.
+    /// Sets `tag` on the underlying directory and flushes/invalidates stale scanline or codec state.
     pub fn set_field(&mut self, tag: u32, val: TagValue) -> TiffResult<()> {
         if matches!(
             tag,
@@ -463,92 +415,110 @@ impl TiffPipeline {
                 | TIFFTAG_TILEOFFSETS
                 | TIFFTAG_TILEBYTECOUNTS
         ) {
-            self.doc.set_field(tag, val)?;
-            return Ok(());
+            return self.doc.set_field(tag, val);
         }
 
-        self.doc.set_field(tag, val.clone())?;
+        self.flush_dirty_write_scanline()?;
+        self.doc.set_field(tag, val)?;
+
         if tag == TIFFTAG_COMPRESSION {
-            self.cleanup_codec();
-            self.release_scanline_buf();
+            self.reset_pipeline_cache();
+            self.sync_adapter_settings();
             return Ok(());
         }
 
-        let sg_hint = self
-            .doc
-            .registry()
-            .field_with_tag(tag)
-            .map(|d| d.set_get_type);
-        if let Some(codec) = self.active_codec.as_deref_mut() {
-            if let Some(cval) = tag_value_to_codec_field_val(&val, sg_hint) {
-                let _ = codec.vset_field(tag, cval);
-            }
-        }
         self.setup_state = CodecSetupState::Unset;
 
-        if !self.doc.codec_snapshot().read_mode {
-            if let Some(raw) = val.as_i32() {
-                if let Some((bps, sf)) = codec_user_format_pair(tag, raw) {
-                    let _ = self
-                        .doc
-                        .set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![bps]));
-                    let _ = self
-                        .doc
-                        .set_field(TIFFTAG_SAMPLEFORMAT, TagValue::Short(vec![sf]));
-                }
+        let snap = self.doc.codec_snapshot();
+        if !snap.read_mode && tag > u32::from(u16::MAX) {
+            if let Ok(Some(layout)) = self.query_user_layout(&snap, 1, 1, false) {
+                let _ = self.doc.set_field(
+                    TIFFTAG_BITSPERSAMPLE,
+                    TagValue::Short(vec![layout.bits_per_sample]),
+                );
+                let _ = self.doc.set_field(
+                    TIFFTAG_SAMPLEFORMAT,
+                    TagValue::Short(vec![layout.sample_format]),
+                );
             }
         }
         Ok(())
     }
 
-    /// Removes `tag` from the current directory and invalidates cached codec state.
+    /// Removes `tag` from the current directory, flushing/releasing scanline buffers and resetting
+    /// codec setup state.
     pub fn unset_field(&mut self, tag: u32) -> bool {
+        let _ = self.flush_dirty_write_scanline();
         if tag == TIFFTAG_COMPRESSION {
-            self.cleanup_codec();
-            self.release_scanline_buf();
-        } else {
-            self.setup_state = CodecSetupState::Unset;
+            self.reset_pipeline_cache();
+            let removed = self.doc.unset_field(tag);
+            self.sync_adapter_settings_and_tags();
+            return removed;
         }
-        self.doc.unset_field(tag)
+
+        let is_codec_tag = self
+            .doc
+            .codec_hooks()
+            .codec_fields()
+            .iter()
+            .any(|d| d.tag == tag)
+            || tag == TIFFTAG_PREDICTOR;
+        let removed = self.doc.unset_field(tag);
+        self.setup_state = CodecSetupState::Unset;
+        if removed && is_codec_tag {
+            self.doc.codec_hooks_mut().cleanup();
+            self.sync_adapter_settings_and_tags();
+        }
+        removed
     }
 
     /// Advances to the next main-chain directory (`TIFFReadDirectory`), flushing pending write
     /// data first if necessary.
     pub fn read_directory(&mut self) -> TiffResult<bool> {
         self.prepare_dir_switch()?;
-        self.doc.read_directory()
+        let ok = self.doc.read_directory()?;
+        self.sync_adapter_settings_and_tags();
+        Ok(ok)
     }
 
     /// Jumps to zero-based main-chain directory `dirnum` (`TIFFSetDirectory`).
     pub fn set_directory(&mut self, dirnum: u32) -> TiffResult<bool> {
         self.prepare_dir_switch()?;
-        self.doc.set_directory(dirnum)
+        let ok = self.doc.set_directory(dirnum)?;
+        self.sync_adapter_settings_and_tags();
+        Ok(ok)
     }
 
     /// Loads an arbitrary IFD or SubIFD at byte `offset` (`TIFFSetSubDirectory`).
     pub fn set_sub_directory(&mut self, offset: u64) -> TiffResult<()> {
         self.prepare_dir_switch()?;
-        self.doc.set_sub_directory(offset)
+        self.doc.set_sub_directory(offset)?;
+        self.sync_adapter_settings_and_tags();
+        Ok(())
     }
 
     /// Flushes buffered encoded data and writes the active IFD (`TIFFWriteDirectory`).
     pub fn write_directory(&mut self) -> TiffResult<()> {
-        self.flush_data()?;
-        self.cleanup_codec();
-        self.doc.write_directory()
+        self.flush_dirty_write_scanline()?;
+        self.doc.write_directory()?;
+        self.reset_pipeline_cache();
+        self.sync_adapter_settings();
+        Ok(())
     }
 
     /// Flushes buffered data and checkpoints the active IFD in place (`TIFFCheckpointDirectory`).
     pub fn checkpoint_directory(&mut self) -> TiffResult<()> {
-        self.flush_data()?;
+        self.flush_dirty_write_scanline()?;
         self.doc.checkpoint_directory()
     }
 
     /// Flushes buffered data and rewrites the active IFD (`TIFFRewriteDirectory`).
     pub fn rewrite_directory(&mut self) -> TiffResult<()> {
-        self.flush_data()?;
-        self.cleanup_codec();
-        self.doc.rewrite_directory()
+        self.flush_dirty_write_scanline()?;
+        self.doc.rewrite_directory()?;
+        self.reset_pipeline_cache();
+        self.sync_adapter_settings();
+        Ok(())
     }
 
     /// Enables deferred strile placeholder writing on the current directory.
@@ -565,28 +535,21 @@ impl TiffPipeline {
     /// Flushes any dirty scanline write buffer and calls `post_encode()` on the active codec
     /// (`TIFFFlushData`).
     pub fn flush_data(&mut self) -> TiffResult<()> {
-        if let Some(sb) = self.scanline_buf.take() {
-            if sb.is_write && sb.dirty {
-                let res = self.write_encoded_strip(sb.strip, &sb.buf);
-                self.doc.tracker_mut().record_free(sb.tracked_bytes);
-                drop(sb);
-                res?;
-            } else {
-                self.doc.tracker_mut().record_free(sb.tracked_bytes);
-            }
-        }
+        self.flush_dirty_write_scanline()?;
         if self.doc.encode_dirty() {
-            if let Some(codec) = self.active_codec.as_deref_mut() {
-                codec.post_encode()?;
-            }
+            self.doc
+                .with_codec_hooks_and_io(|hooks, _| hooks.post_encode())?;
         }
         Ok(())
     }
 
-    /// Flushes all buffered pixel data, dirty directory metadata, and backing I/O (`TIFFFlush`).
+    /// Flushes all buffered pixel data, `post_encode()` hooks, dirty directory metadata, and backing
+    /// I/O (`TIFFFlush`).
     pub fn flush(&mut self) -> TiffResult<()> {
         self.flush_data()?;
-        self.doc.flush()
+        let res = self.doc.flush();
+        self.release_scratch_buffers();
+        res
     }
 
     /// Returns user-space scanline byte size accounting for codec formats (`PixarLog` / `SGILog`).
@@ -648,26 +611,26 @@ impl TiffPipeline {
 
     /// Reads raw compressed bytes of `strip` into `out`, returning bytes read (`0` on sparse/empty).
     pub fn read_raw_strip(&mut self, strip: u32, out: &mut [u8]) -> TiffResult<usize> {
-        let _ = self.prepare_strile_io(false, strip, false, false)?;
+        let _ = self.prepare_strile_io(false, strip, false)?;
         self.read_raw_strile_into(strip, out)
     }
 
-    /// Appends raw pre-compressed `data` for `strip` and updates `StripOffsets`/`StripByteCounts`.
+    /// Writes raw pre-compressed `data` for `strip` and updates `StripOffsets`/`StripByteCounts`.
     pub fn write_raw_strip(&mut self, strip: u32, data: &[u8]) -> TiffResult<()> {
-        let (_, n_strips) = self.prepare_strile_io(false, strip, true, true)?;
-        self.write_raw_strile_slot(false, n_strips, strip, data)
+        let (_, n_strips) = self.prepare_strile_io(false, strip, true)?;
+        self.write_raw_strile_slot(n_strips, strip, data)
     }
 
     /// Reads raw compressed bytes of `tile` into `out`, returning bytes read (`0` on sparse/empty).
     pub fn read_raw_tile(&mut self, tile: u32, out: &mut [u8]) -> TiffResult<usize> {
-        let _ = self.prepare_strile_io(true, tile, false, false)?;
+        let _ = self.prepare_strile_io(true, tile, false)?;
         self.read_raw_strile_into(tile, out)
     }
 
-    /// Appends raw pre-compressed `data` for `tile` and updates `TileOffsets`/`TileByteCounts`.
+    /// Writes raw pre-compressed `data` for `tile` and updates `TileOffsets`/`TileByteCounts`.
     pub fn write_raw_tile(&mut self, tile: u32, data: &[u8]) -> TiffResult<()> {
-        let (_, n_tiles) = self.prepare_strile_io(true, tile, true, true)?;
-        self.write_raw_strile_slot(true, n_tiles, tile, data)
+        let (_, n_tiles) = self.prepare_strile_io(true, tile, true)?;
+        self.write_raw_strile_slot(n_tiles, tile, data)
     }
 
     // =========================================================================
@@ -675,36 +638,51 @@ impl TiffPipeline {
     // =========================================================================
 
     /// Reads and decodes `strip` (applying codec, `FillOrder`, `Predictor`, and byte-swapping) into
-    /// `out`, returning the number of decoded bytes written.
+    /// `out`, clamping smaller caller buffers when supported by the codec, and returning decoded
+    /// bytes written.
     pub fn read_encoded_strip(&mut self, strip: u32, out: &mut [u8]) -> TiffResult<usize> {
-        let (geom, _) = self.prepare_strile_io(false, strip, false, false)?;
-        let (rows, sample) = Self::strip_rows_and_sample(&geom, strip);
-        let (snap, layout) = self.prepare_chunk_io(&geom, geom.width, rows, false, false)?;
-        Self::check_decode_out_len(
-            snap.compression,
-            "Strip decode",
-            out.len(),
-            layout.expected_decoded_bytes,
-        )?;
+        let (geom, _) = self.prepare_strile_io(false, strip, false)?;
+        self.read_encoded_strip_internal(&geom, strip, out)
+    }
+
+    fn read_encoded_strip_internal(
+        &mut self,
+        geom: &ImageGeometry,
+        strip: u32,
+        out: &mut [u8],
+    ) -> TiffResult<usize> {
+        let (rows, sample) = Self::strip_rows_and_sample(geom, strip);
+        let (snap, layout, caps) = self.prepare_chunk_io(geom, geom.width, rows, false, false)?;
+        let target_len =
+            Self::resolve_decode_target_len(&snap, &layout, caps, "Strip decode", out.len())?;
         let chunk = ChunkInfo::from_snapshot(
             u64::from(strip),
             &snap,
             geom.width,
             rows,
             layout.row_bytes,
-            layout.expected_decoded_bytes,
+            target_len,
             0,
         );
-        self.read_encoded_chunk(strip, sample, &snap, &chunk, out)
+        self.read_encoded_chunk(strip, sample, &snap, &chunk, caps, out)
     }
 
     /// Encodes `data` (applying byte-swapping, `Predictor`, codec compression, and `FillOrder`),
-    /// appends it to the stream, and updates `StripOffsets` / `StripByteCounts`.
+    /// writes it to the stream, and updates `StripOffsets` / `StripByteCounts`.
     pub fn write_encoded_strip(&mut self, strip: u32, data: &[u8]) -> TiffResult<()> {
-        let (geom, n_strips) = self.prepare_strile_io(false, strip, true, false)?;
-        let (nominal_rows, sample) = Self::strip_rows_and_sample(&geom, strip);
-        let (snap, layout) =
-            self.prepare_chunk_io(&geom, geom.width, nominal_rows, false, true)?;
+        let (geom, n_strips) = self.prepare_strile_io(false, strip, true)?;
+        self.write_encoded_strip_internal(&geom, n_strips, strip, data)
+    }
+
+    fn write_encoded_strip_internal(
+        &mut self,
+        geom: &ImageGeometry,
+        n_strips: u32,
+        strip: u32,
+        data: &[u8],
+    ) -> TiffResult<()> {
+        let (nominal_rows, sample) = Self::strip_rows_and_sample(geom, strip);
+        let (snap, layout, caps) = self.prepare_chunk_io(geom, geom.width, nominal_rows, false, true)?;
 
         let row_bytes_usize = checked_usize_from_u64(layout.row_bytes, PIPELINE_MODULE)?;
         #[allow(clippy::manual_is_multiple_of)]
@@ -737,37 +715,34 @@ impl TiffPipeline {
             data.len(),
             0,
         );
-        self.write_encoded_chunk(false, n_strips, strip, sample, &snap, &chunk, data)
+        self.write_encoded_chunk(n_strips, strip, sample, &snap, &chunk, caps, data)
     }
 
-    /// Reads and decodes `tile` into `out`, returning the number of decoded bytes written.
+    /// Reads and decodes `tile` into `out`, clamping smaller caller buffers when supported by the
+    /// codec, and returning decoded bytes written.
     pub fn read_encoded_tile(&mut self, tile: u32, out: &mut [u8]) -> TiffResult<usize> {
-        let (geom, _) = self.prepare_strile_io(true, tile, false, false)?;
+        let (geom, _) = self.prepare_strile_io(true, tile, false)?;
         let (tw, rows, sample) = Self::tile_chunk_params(&geom, tile)?;
-        let (snap, layout) = self.prepare_chunk_io(&geom, tw, rows, true, false)?;
-        Self::check_decode_out_len(
-            snap.compression,
-            "Tile decode",
-            out.len(),
-            layout.expected_decoded_bytes,
-        )?;
+        let (snap, layout, caps) = self.prepare_chunk_io(&geom, tw, rows, true, false)?;
+        let target_len =
+            Self::resolve_decode_target_len(&snap, &layout, caps, "Tile decode", out.len())?;
         let chunk = ChunkInfo::from_snapshot(
             u64::from(tile),
             &snap,
             tw,
             rows,
             layout.row_bytes,
-            layout.expected_decoded_bytes,
+            target_len,
             0,
         );
-        self.read_encoded_chunk(tile, sample, &snap, &chunk, out)
+        self.read_encoded_chunk(tile, sample, &snap, &chunk, caps, out)
     }
 
-    /// Encodes `data` for `tile`, appends it to the stream, and updates `TileOffsets`/`TileByteCounts`.
+    /// Encodes `data` for `tile`, writes it to the stream, and updates `TileOffsets`/`TileByteCounts`.
     pub fn write_encoded_tile(&mut self, tile: u32, data: &[u8]) -> TiffResult<()> {
-        let (geom, n_tiles) = self.prepare_strile_io(true, tile, true, false)?;
+        let (geom, n_tiles) = self.prepare_strile_io(true, tile, true)?;
         let (tw, rows, sample) = Self::tile_chunk_params(&geom, tile)?;
-        let (snap, layout) = self.prepare_chunk_io(&geom, tw, rows, true, true)?;
+        let (snap, layout, caps) = self.prepare_chunk_io(&geom, tw, rows, true, true)?;
 
         if data.len() != layout.expected_decoded_bytes {
             return Err(TiffError::Codec {
@@ -789,7 +764,7 @@ impl TiffPipeline {
             layout.expected_decoded_bytes,
             0,
         );
-        self.write_encoded_chunk(true, n_tiles, tile, sample, &snap, &chunk, data)
+        self.write_encoded_chunk(n_tiles, tile, sample, &snap, &chunk, caps, data)
     }
 
     // =========================================================================
@@ -797,15 +772,15 @@ impl TiffPipeline {
     // =========================================================================
 
     /// Reads one scanline `(row, sample)` into `out`, caching the decoded parent strip across
-    /// consecutive scanline reads (`TIFFReadScanline`).
+    /// consecutive scanline reads (`TIFFReadScanline`) and delivering valid leading rows on
+    /// partially truncated strips.
     pub fn read_scanline(&mut self, row: u32, sample: u16, out: &mut [u8]) -> TiffResult<usize> {
         let (geom, plane, strip) = self.prepare_scanline_target(row, sample, false)?;
         let compression = self.doc.codec_snapshot().compression;
         let sb = self.ensure_scanline_cache(&geom, row, strip, plane, false)?;
         Self::check_decode_out_len(compression, "Scanline output", out.len(), sb.row_bytes)?;
-        let rel_row = (row - sb.strip_start_row) as usize;
-        let start = rel_row * sb.row_bytes;
-        out[..sb.row_bytes].copy_from_slice(&sb.buf[start..start + sb.row_bytes]);
+        let (start, end) = sb.row_range(row, "TIFFReadScanline")?;
+        out[..sb.row_bytes].copy_from_slice(&sb.buf[start..end]);
         Ok(sb.row_bytes)
     }
 
@@ -816,9 +791,8 @@ impl TiffPipeline {
         let compression = self.doc.codec_snapshot().compression;
         let sb = self.ensure_scanline_cache(&geom, row, strip, plane, true)?;
         Self::check_decode_out_len(compression, "Scanline input", buf.len(), sb.row_bytes)?;
-        let rel_row = row - sb.strip_start_row;
-        let start = (rel_row as usize) * sb.row_bytes;
-        sb.buf[start..start + sb.row_bytes].copy_from_slice(&buf[..sb.row_bytes]);
+        let (start, end) = sb.row_range(row, "TIFFWriteScanline")?;
+        sb.buf[start..end].copy_from_slice(&buf[..sb.row_bytes]);
         sb.dirty = true;
         self.doc.mark_encode_dirty();
         Ok(())
@@ -853,6 +827,143 @@ impl TiffPipeline {
     }
 
     // =========================================================================
+    // Internal Codec Adapter Access
+    // =========================================================================
+
+    fn unconfigured_codec_error(&self, scheme: u16) -> TiffError {
+        let name = match self.registry.find_codec(scheme) {
+            Some(info) => info.name.into_owned(),
+            None => format!("scheme {scheme}"),
+        };
+        TiffError::Unsupported(format!("{name} compression support is not configured"))
+    }
+
+    fn sync_adapter_settings(&mut self) {
+        let tracker_template = AllocTracker::new(self.doc.options());
+        let max_ratio = self.guard.max_ratio;
+        let hooks = self.doc.codec_hooks_mut();
+        if let Some(adapter) = hooks
+            .as_any_mut()
+            .and_then(|a| a.downcast_mut::<CodecHooksAdapter>())
+        {
+            adapter.set_tracker(tracker_template);
+            adapter.inner_mut().set_max_ratio(max_ratio);
+        }
+    }
+
+    fn sync_adapter_settings_and_tags(&mut self) {
+        self.sync_adapter_settings();
+        let replay: Vec<(u32, CodecFieldVal)> = {
+            let codec_fields = self.doc.codec_hooks().codec_fields();
+            self.doc
+                .current_dir()
+                .tags()
+                .iter()
+                .filter(|(&t, _)| {
+                    t == TIFFTAG_PREDICTOR || codec_fields.iter().any(|d| d.tag == t)
+                })
+                .filter_map(|(&t, val)| {
+                    let hint = codec_fields
+                        .iter()
+                        .find(|d| d.tag == t)
+                        .map_or(SetGetFieldType::Uint16, |d| d.set_get_type);
+                    tag_val_to_codec_field(val, hint).map(|cv| (t, cv))
+                })
+                .collect()
+        };
+        let hooks = self.doc.codec_hooks_mut();
+        for (tag, cv) in replay {
+            let _ = hooks.vset_field(tag, cv);
+        }
+    }
+
+    fn query_codec_caps(&self) -> TiffResult<CodecCaps> {
+        let hooks = self.doc.codec_hooks();
+        if let Some(adapter) = hooks
+            .as_any()
+            .and_then(|a| a.downcast_ref::<CodecHooksAdapter>())
+        {
+            Ok(codec_caps_from(adapter.inner()))
+        } else {
+            Err(self.unconfigured_codec_error(hooks.scheme()))
+        }
+    }
+
+    fn query_user_layout(
+        &self,
+        snap: &CodecDirSnapshot,
+        width: u32,
+        rows: u32,
+        is_encode: bool,
+    ) -> TiffResult<Option<UserChunkLayout>> {
+        let hooks = self.doc.codec_hooks();
+        if let Some(adapter) = hooks
+            .as_any()
+            .and_then(|a| a.downcast_ref::<CodecHooksAdapter>())
+        {
+            adapter.inner().user_layout(snap, width, rows, is_encode)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn with_adapter_mut(
+        &mut self,
+        scheme: u16,
+        f: &mut dyn FnMut(&mut CodecHooksAdapter, &mut dyn CodecIoContext) -> TiffResult<usize>,
+    ) -> TiffResult<usize> {
+        let scheme_err = self.unconfigured_codec_error(scheme);
+        self.doc.with_codec_hooks_and_io(|hooks, io_ctx| {
+            let Some(adapter) = hooks
+                .as_any_mut()
+                .and_then(|a| a.downcast_mut::<CodecHooksAdapter>())
+            else {
+                return Err(scheme_err);
+            };
+            f(adapter, io_ctx)
+        })
+    }
+
+    fn is_direct_fast(&self, caps: CodecCaps, snap: &CodecDirSnapshot, chunk: &ChunkInfo) -> bool {
+        caps.supports_direct_raw_io
+            && !(self.doc.is_byte_swapped() && chunk.bits_per_sample > 8)
+            && snap.fill_order == FILLORDER_MSB2LSB
+            && !caps.applies_generic_predictor
+    }
+
+    fn ensure_decode_ready(&mut self) -> TiffResult<CodecCaps> {
+        if self.setup_state == CodecSetupState::Decode {
+            return self.query_codec_caps();
+        }
+        self.setup_state = CodecSetupState::Unset;
+        let snap = self.doc.codec_snapshot();
+        let max_ratio = self.guard.max_ratio;
+        self.with_adapter_mut(snap.compression, &mut |adapter, io_ctx| {
+            adapter.inner_mut().set_max_ratio(max_ratio);
+            adapter.inner_mut().setup_decode(&snap, io_ctx)?;
+            Ok(0)
+        })?;
+        let caps = self.query_codec_caps()?;
+        self.setup_state = CodecSetupState::Decode;
+        Ok(caps)
+    }
+
+    fn ensure_encode_ready(&mut self) -> TiffResult<CodecCaps> {
+        if self.setup_state == CodecSetupState::Encode {
+            return self.query_codec_caps();
+        }
+        self.setup_state = CodecSetupState::Unset;
+        let snap = self.doc.codec_snapshot();
+        self.with_adapter_mut(snap.compression, &mut |adapter, _io_ctx| {
+            adapter.inner_mut().setup_encode(&snap)?;
+            Ok(0)
+        })?;
+        let caps = self.query_codec_caps()?;
+        self.setup_state = CodecSetupState::Encode;
+        Ok(caps)
+    }
+
+    // =========================================================================
     // Internal Helpers
     // =========================================================================
 
@@ -861,7 +972,6 @@ impl TiffPipeline {
         is_tiled_api: bool,
         strile: u32,
         is_write: bool,
-        release_cache_on_write: bool,
     ) -> TiffResult<(ImageGeometry, u32)> {
         if is_write {
             self.require_writable()?;
@@ -903,13 +1013,7 @@ impl TiffPipeline {
                 fmt: oob_fmt,
             });
         }
-        if is_write {
-            if release_cache_on_write {
-                self.release_scanline_buf();
-            }
-        } else {
-            self.flush_dirty_write_scanline()?;
-        }
+        self.flush_dirty_write_scanline()?;
         Ok((geom, n_striles))
     }
 
@@ -920,18 +1024,62 @@ impl TiffPipeline {
         rows: u32,
         is_tiled: bool,
         is_encode: bool,
-    ) -> TiffResult<(CodecDirSnapshot, UserChunkLayout)> {
-        if is_encode {
-            self.ensure_encode_ready()?;
+    ) -> TiffResult<(CodecDirSnapshot, UserChunkLayout, CodecCaps)> {
+        let caps = if is_encode {
+            self.ensure_encode_ready()?
         } else {
-            self.ensure_decode_ready()?;
-        }
+            self.ensure_decode_ready()?
+        };
         let mut snap = self.doc.codec_snapshot();
         let layout =
             self.compute_chunk_layout(geom, &snap, chunk_width, rows, is_tiled, is_encode)?;
         snap.bits_per_sample = layout.bits_per_sample;
         snap.sample_format = layout.sample_format;
-        Ok((snap, layout))
+        Ok((snap, layout, caps))
+    }
+
+    fn resolve_decode_target_len(
+        snap: &CodecDirSnapshot,
+        layout: &UserChunkLayout,
+        caps: CodecCaps,
+        label: &str,
+        out_len: usize,
+    ) -> TiffResult<usize> {
+        let expected = layout.expected_decoded_bytes;
+        if out_len >= expected {
+            return Ok(expected);
+        }
+        if caps.supports_partial_decode && out_len > 0 {
+            let row_bytes = checked_usize_from_u64(layout.row_bytes, PIPELINE_MODULE)?;
+            #[allow(clippy::manual_is_multiple_of)]
+            let predictor_unaligned = caps.applies_generic_predictor
+                && snap.predictor != PREDICTOR_NONE
+                && row_bytes > 0
+                && out_len % row_bytes != 0;
+            return if predictor_unaligned {
+                Err(Self::decode_too_small_err(
+                    snap.compression,
+                    label,
+                    out_len,
+                    expected,
+                ))
+            } else {
+                Ok(out_len)
+            };
+        }
+        Err(Self::decode_too_small_err(
+            snap.compression,
+            label,
+            out_len,
+            expected,
+        ))
+    }
+
+    fn decode_too_small_err(scheme: u16, label: &str, got: usize, need: usize) -> TiffError {
+        TiffError::Codec {
+            scheme,
+            message: format!("{label} buffer too small: need {need} bytes, got {got}"),
+        }
     }
 
     fn check_decode_out_len(
@@ -941,10 +1089,7 @@ impl TiffPipeline {
         need: usize,
     ) -> TiffResult<()> {
         if got < need {
-            return Err(TiffError::Codec {
-                scheme,
-                message: format!("{label} buffer too small: need {need} bytes, got {got}"),
-            });
+            return Err(Self::decode_too_small_err(scheme, label, got, need));
         }
         Ok(())
     }
@@ -1013,15 +1158,26 @@ impl TiffPipeline {
             "TIFFReadScanline"
         };
         self.flush_dirty_write_scanline()?;
-        self.release_scanline_buf();
+
+        let is_separate = geom.planar_config == PLANARCONFIG_SEPARATE;
+        if is_write && is_separate && self.flushed_scanline_strips.contains(&strip) {
+            return Err(TiffError::Codec {
+                scheme: self.doc.codec_hooks().scheme(),
+                message: "Compression algorithm does not support random access".into(),
+            });
+        }
 
         let (rows_in_strip, _) = Self::strip_rows_and_sample(geom, strip);
         let rps = Self::effective_rps(geom);
         let strip_start_row = (row / rps) * rps;
 
-        let (_, layout) =
+        let (_, layout, caps) =
             self.prepare_chunk_io(geom, geom.width, rows_in_strip, false, is_write)?;
         let row_bytes = checked_usize_from_u64(layout.row_bytes, module)?;
+
+        if !is_write {
+            self.validate_read_strile(strip, false, layout.expected_decoded_bytes)?;
+        }
 
         let before = self.doc.tracker().current_cumulated();
         let mut strip_buf = self
@@ -1030,22 +1186,79 @@ impl TiffPipeline {
             .alloc_bytes(layout.expected_decoded_bytes as isize, module)?;
         let tracked = temp_tracked_delta(self.doc.tracker(), before);
 
+        let mut trunc = None;
         if !is_write {
-            if let Err(err) = self.read_encoded_strip(strip, &mut strip_buf) {
-                self.doc.tracker_mut().record_free(tracked);
-                return Err(err);
+            if let Err(err) = self.read_encoded_strip_internal(geom, strip, &mut strip_buf) {
+                let recovered = self.try_recover_truncated_scanlines(
+                    geom,
+                    strip,
+                    rows_in_strip,
+                    row_bytes,
+                    caps,
+                    &mut strip_buf,
+                );
+                if recovered > 0 {
+                    let good_bytes = (recovered as usize).saturating_mul(row_bytes);
+                    if good_bytes < strip_buf.len() {
+                        strip_buf[good_bytes..].fill(0);
+                    }
+                    trunc = Some((recovered, err));
+                } else {
+                    self.doc.tracker_mut().record_free(tracked);
+                    return Err(err);
+                }
             }
         }
         Ok(self.scanline_buf.insert(ScanlineBuffer {
             strip,
             plane,
             is_write,
+            is_separate,
             row_bytes,
             strip_start_row,
+            trunc,
             dirty: false,
             buf: strip_buf,
             tracked_bytes: tracked,
         }))
+    }
+
+    fn try_recover_truncated_scanlines(
+        &mut self,
+        geom: &ImageGeometry,
+        strip: u32,
+        rows_in_strip: u32,
+        row_bytes: usize,
+        caps: CodecCaps,
+        strip_buf: &mut [u8],
+    ) -> u32 {
+        if !caps.supports_partial_decode || rows_in_strip <= 1 || row_bytes == 0 {
+            return 0;
+        }
+        let mut lo = 0_u32;
+        let mut hi = rows_in_strip - 1;
+        let mut last_probe_ok = false;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let want = (mid as usize).saturating_mul(row_bytes);
+            if want <= strip_buf.len()
+                && self
+                    .read_encoded_strip_internal(geom, strip, &mut strip_buf[..want])
+                    .is_ok()
+            {
+                lo = mid;
+                last_probe_ok = true;
+            } else {
+                hi = mid - 1;
+                last_probe_ok = false;
+            }
+        }
+        // A failing higher probe zeros `strip_buf[..want]`; re-decode `lo` rows when needed.
+        if lo > 0 && !last_probe_ok {
+            let want = (lo as usize).saturating_mul(row_bytes);
+            let _ = self.read_encoded_strip_internal(geom, strip, &mut strip_buf[..want]);
+        }
+        lo
     }
 
     fn resolve_spatial_tile(
@@ -1149,168 +1362,48 @@ impl TiffPipeline {
         (tile / tiles_per_plane) as u16
     }
 
-    fn cleanup_codec(&mut self) {
-        if let Some(mut codec) = self.active_codec.take() {
-            codec.cleanup();
-        }
-        self.setup_state = CodecSetupState::Unset;
+    fn release_scratch_buffers(&mut self) {
+        self.scratch_buf = Vec::new();
+        self.compressed_buf = Vec::new();
     }
 
-    fn release_scanline_buf(&mut self) {
-        if let Some(sb) = self.scanline_buf.take() {
-            self.doc.tracker_mut().record_free(sb.tracked_bytes);
-        }
+    fn reset_pipeline_cache(&mut self) {
+        self.setup_state = CodecSetupState::Unset;
+        self.flushed_scanline_strips.clear();
+        self.release_scratch_buffers();
+    }
+
+    fn cleanup_codec_and_hooks(&mut self) {
+        self.reset_pipeline_cache();
+        self.doc.codec_hooks_mut().cleanup();
     }
 
     fn flush_dirty_write_scanline(&mut self) -> TiffResult<()> {
-        let should_flush = self
-            .scanline_buf
-            .as_ref()
-            .is_some_and(|sb| sb.is_write && sb.dirty);
-        if should_flush {
-            self.flush_data()?;
+        let Some(sb) = self.scanline_buf.take() else {
+            return Ok(());
+        };
+        if !sb.is_write || !sb.dirty {
+            self.doc.tracker_mut().record_free(sb.tracked_bytes);
+            return Ok(());
         }
-        Ok(())
+        let res = (|| -> TiffResult<()> {
+            let geom = self.doc.geometry()?;
+            let n_strips = geom.number_of_strips()?;
+            self.write_encoded_strip_internal(&geom, n_strips, sb.strip, &sb.buf)?;
+            if sb.is_separate {
+                self.flushed_scanline_strips.insert(sb.strip);
+            }
+            Ok(())
+        })();
+        self.doc.tracker_mut().record_free(sb.tracked_bytes);
+        drop(sb);
+        res
     }
 
     fn prepare_dir_switch(&mut self) -> TiffResult<()> {
-        self.flush_dirty_write_scanline()?;
-        self.release_scanline_buf();
-        self.cleanup_codec();
+        self.flush_data()?;
+        self.reset_pipeline_cache();
         Ok(())
-    }
-
-    fn take_active_codec(&mut self) -> TiffResult<Box<dyn CompressionCodec>> {
-        match self.active_codec.take() {
-            Some(codec) => Ok(codec),
-            None => Err(TiffError::InvalidIfd("Missing active codec".into())),
-        }
-    }
-
-    fn ensure_codec(&mut self) -> TiffResult<()> {
-        let scheme = self.doc.codec_hooks().scheme();
-        if self
-            .active_codec
-            .as_ref()
-            .is_some_and(|c| c.scheme() == scheme)
-        {
-            return Ok(());
-        }
-        let Some(mut codec) = self.registry.create_codec(scheme) else {
-            let name = match self.registry.find_codec(scheme) {
-                Some(info) => info.name.into_owned(),
-                None => format!("scheme {scheme}"),
-            };
-            return Err(TiffError::Unsupported(format!(
-                "{name} compression support is not configured"
-            )));
-        };
-
-        // Replay directory tags and active codec pseudo-tags onto the pipeline codec.
-        for (&tag, val) in self.doc.current_dir().tags() {
-            let sg_hint = self
-                .doc
-                .registry()
-                .field_with_tag(tag)
-                .map(|d| d.set_get_type);
-            if let Some(cval) = tag_value_to_codec_field_val(val, sg_hint) {
-                let _ = codec.vset_field(tag, cval);
-            }
-        }
-        for desc in codec.codec_fields() {
-            if let Some(cval) = self.doc.codec_hooks().vget_field(desc.tag) {
-                let _ = codec.vset_field(desc.tag, cval);
-            }
-        }
-        self.active_codec = Some(codec);
-        self.setup_state = CodecSetupState::Unset;
-        Ok(())
-    }
-
-    fn ensure_decode_ready(&mut self) -> TiffResult<()> {
-        self.ensure_codec()?;
-        if self.setup_state == CodecSetupState::Decode {
-            return Ok(());
-        }
-        let snap = self.doc.codec_snapshot();
-        let mut codec = self.take_active_codec()?;
-        let res = {
-            let mut io_ctx = PipelineCodecIo { doc: &mut self.doc };
-            codec.setup_decode(&snap, &mut io_ctx)
-        };
-        self.active_codec = Some(codec);
-        res?;
-        self.setup_state = CodecSetupState::Decode;
-        Ok(())
-    }
-
-    fn ensure_encode_ready(&mut self) -> TiffResult<()> {
-        self.ensure_codec()?;
-        if self.setup_state == CodecSetupState::Encode {
-            return Ok(());
-        }
-        let snap = self.doc.codec_snapshot();
-        let mut codec = self.take_active_codec()?;
-        let res = codec.setup_encode(&snap);
-        self.active_codec = Some(codec);
-        res?;
-        self.setup_state = CodecSetupState::Encode;
-        Ok(())
-    }
-
-    fn lookup_codec_tag_i32(&self, tag: u32) -> Option<i32> {
-        let from_codec = match self.active_codec.as_deref() {
-            Some(codec) => match codec.vget_field(tag) {
-                Some(CodecFieldVal::I32(raw)) => Some(raw),
-                _ => None,
-            },
-            None => None,
-        };
-        match from_codec {
-            Some(raw) => Some(raw),
-            None => self
-                .doc
-                .current_dir()
-                .tags()
-                .get(&tag)
-                .and_then(TagValue::as_i32),
-        }
-    }
-
-    fn resolve_sgilog_fmt(&self, snap: &CodecDirSnapshot) -> SgiLogDataFmt {
-        let explicit = match self.lookup_codec_tag_i32(TIFFTAG_SGILOGDATAFMT) {
-            Some(raw) => SgiLogDataFmt::from_i32(raw, snap.compression).ok(),
-            None => None,
-        };
-        if let Some(fmt) = explicit {
-            fmt
-        } else if snap.sample_format == SAMPLEFORMAT_IEEEFP {
-            SgiLogDataFmt::Float
-        } else if snap.bits_per_sample == 32 && snap.sample_format == SAMPLEFORMAT_UINT {
-            SgiLogDataFmt::Raw
-        } else if snap.bits_per_sample == 32 {
-            SgiLogDataFmt::Float
-        } else if snap.bits_per_sample == 8 {
-            SgiLogDataFmt::Bit8
-        } else {
-            SgiLogDataFmt::Bit16
-        }
-    }
-
-    fn resolve_pixarlog_fmt(&self, snap: &CodecDirSnapshot) -> PixarLogDataFmt {
-        let explicit = match self.lookup_codec_tag_i32(TIFFTAG_PIXARLOGDATAFMT) {
-            Some(raw) => PixarLogDataFmt::from_i32(raw).ok(),
-            None => None,
-        };
-        if let Some(fmt) = explicit {
-            fmt
-        } else if snap.sample_format == SAMPLEFORMAT_IEEEFP || snap.bits_per_sample == 32 {
-            PixarLogDataFmt::Float
-        } else if snap.bits_per_sample == 16 {
-            PixarLogDataFmt::Bit16
-        } else {
-            PixarLogDataFmt::Bit8
-        }
     }
 
     fn compute_chunk_layout(
@@ -1322,53 +1415,12 @@ impl TiffPipeline {
         is_tiled_chunk: bool,
         is_encode: bool,
     ) -> TiffResult<UserChunkLayout> {
-        let scheme = snap.compression;
-        if matches!(scheme, COMPRESSION_SGILOG | COMPRESSION_SGILOG24) {
-            let photometric = snap.photometric;
-            let data_fmt = self.resolve_sgilog_fmt(snap);
-            let cfg = SgiLogConfig::new(scheme, photometric).with_data_fmt(data_fmt);
-            let bpp = cfg.user_bytes_per_pixel(is_encode)?;
-            let row_bytes = checked_mul_u64(u64::from(chunk_width), bpp as u64, PIPELINE_MODULE)?;
-            let total = checked_mul_u64(row_bytes, u64::from(rows), PIPELINE_MODULE)?;
-            let expected = checked_usize_from_u64(total, PIPELINE_MODULE)?;
-            let (bps, sf) = match data_fmt {
-                SgiLogDataFmt::Float => (32, SAMPLEFORMAT_IEEEFP),
-                SgiLogDataFmt::Bit16 => (16, SAMPLEFORMAT_INT),
-                SgiLogDataFmt::Raw => (32, SAMPLEFORMAT_UINT),
-                SgiLogDataFmt::Bit8 => (8, SAMPLEFORMAT_UINT),
-            };
-            return Ok(UserChunkLayout {
-                row_bytes,
-                expected_decoded_bytes: expected,
-                bits_per_sample: bps,
-                sample_format: sf,
-            });
-        }
-
-        if scheme == COMPRESSION_PIXARLOG {
-            let fmt = self.resolve_pixarlog_fmt(snap);
-            let spp_in_plane = if snap.planar_config == PLANARCONFIG_SEPARATE {
-                1_u64
-            } else {
-                u64::from(snap.samples_per_pixel.max(1))
-            };
-            let bps_bytes = fmt.bytes_per_sample() as u64;
-            let width_spp = checked_mul_u64(u64::from(chunk_width), spp_in_plane, PIPELINE_MODULE)?;
-            let row_bytes = checked_mul_u64(width_spp, bps_bytes, PIPELINE_MODULE)?;
-            let total = checked_mul_u64(row_bytes, u64::from(rows), PIPELINE_MODULE)?;
-            let expected = checked_usize_from_u64(total, PIPELINE_MODULE)?;
-            let bps = (bps_bytes * 8) as u16;
-            let sf = if fmt == PixarLogDataFmt::Float {
-                SAMPLEFORMAT_IEEEFP
-            } else {
-                SAMPLEFORMAT_UINT
-            };
-            return Ok(UserChunkLayout {
-                row_bytes,
-                expected_decoded_bytes: expected,
-                bits_per_sample: bps,
-                sample_format: sf,
-            });
+        if let Some(custom) = self.query_user_layout(snap, chunk_width, rows, is_encode)? {
+            let _ = checked_usize_from_u64(custom.row_bytes, PIPELINE_MODULE)?;
+            if custom.expected_decoded_bytes > TIFF_TMSIZE_T_MAX {
+                return Err(TiffError::integer_overflow(PIPELINE_MODULE.to_owned()));
+            }
+            return Ok(custom);
         }
 
         let row_bytes = if is_tiled_chunk {
@@ -1416,74 +1468,25 @@ impl TiffPipeline {
         Ok(needed)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn read_encoded_chunk_inner(
+    fn validate_read_strile(
         &mut self,
         strile: u32,
-        sample: u16,
-        offset: u64,
-        compressed: &mut [u8],
-        snap: &CodecDirSnapshot,
-        chunk: &ChunkInfo,
-        out: &mut [u8],
-    ) -> TiffResult<usize> {
-        let target_len = chunk.expected_decoded_bytes;
-        self.doc.read_raw_at(offset, compressed)?;
-        if !codec_handles_fill_order_internally(snap.compression)
-            && snap.fill_order == FILLORDER_LSB2MSB
-        {
-            reverse_bits(compressed);
-        }
-
-        let mut codec = self.take_active_codec()?;
-        let codec_res = invoke_codec_decode(
-            codec.as_mut(),
-            compressed,
-            &mut out[..target_len],
-            sample,
-            snap,
-            chunk,
-            self.doc.tracker_mut(),
-        );
-        self.active_codec = Some(codec);
-        let (decoded, supports_pred) = codec_res?;
-
-        if target_len > 0 && decoded < target_len {
-            return Err(TiffError::Codec {
-                scheme: snap.compression,
-                message: format!(
-                    "Short decoded strile {strile}: got {decoded} of {target_len} bytes"
-                ),
-            });
-        }
-
-        if supports_pred && snap.predictor != PREDICTOR_NONE {
-            let pred = PredictorContext::from_chunk(snap.predictor, chunk)?;
-            pred.decode_chunk(&mut out[..decoded], self.doc.tracker_mut())?;
-        } else if self.doc.is_byte_swapped()
-            && !codec_uses_native_endian_user_buf(snap.compression)
-        {
-            swab_samples_in_place(&mut out[..decoded], chunk.bits_per_sample);
-        }
-        Ok(decoded)
-    }
-
-    fn read_encoded_chunk(
-        &mut self,
-        strile: u32,
-        sample: u16,
-        snap: &CodecDirSnapshot,
-        chunk: &ChunkInfo,
-        out: &mut [u8],
-    ) -> TiffResult<usize> {
+        is_tiled: bool,
+        target_len: usize,
+    ) -> TiffResult<(u64, usize)> {
         let offset = self.doc.get_strile_offset_with_err(strile)?;
         let byte_count = self.doc.get_strile_byte_count_with_err(strile)?;
-        let target_len = chunk.expected_decoded_bytes;
         if byte_count == 0 || offset == 0 {
-            out[..target_len].fill(0);
-            return Ok(target_len);
+            let msg = if is_tiled {
+                format!("TIFFFillTile: Invalid tile byte count {byte_count}, tile {strile}")
+            } else {
+                format!("TIFFFillStrip: Invalid strip byte count {byte_count}, strip {strile}")
+            };
+            return Err(TiffError::Codec {
+                scheme: self.doc.codec_hooks().scheme(),
+                message: msg,
+            });
         }
-
         let compressed_len = checked_usize_from_u64(byte_count, PIPELINE_MODULE)?;
         self.guard
             .check_output(compressed_len, target_len as u64)?;
@@ -1498,184 +1501,257 @@ impl TiffPipeline {
                 ),
             });
         }
+        Ok((offset, compressed_len))
+    }
 
-        let before_temp = self.doc.tracker().current_cumulated();
-        let mut compressed = self
-            .doc
-            .tracker_mut()
-            .alloc_bytes(compressed_len as isize, PIPELINE_MODULE)?;
+    fn read_encoded_chunk_inner(
+        &mut self,
+        target: (u32, u16),
+        raw_loc: (u64, usize),
+        snap: &CodecDirSnapshot,
+        chunk: &ChunkInfo,
+        caps: CodecCaps,
+        out: &mut [u8],
+    ) -> TiffResult<usize> {
+        let (strile, sample) = target;
+        let (offset, compressed_len) = raw_loc;
+        let target_len = chunk.expected_decoded_bytes;
+        let mut compressed = std::mem::take(&mut self.compressed_buf);
+        compressed.clear();
+        let alloc_res = (|| -> TiffResult<()> {
+            self.doc
+                .tracker_mut()
+                .record_alloc(compressed_len as isize, PIPELINE_MODULE)?;
+            compressed.resize(compressed_len, 0);
+            Ok(())
+        })();
+        if let Err(err) = alloc_res {
+            cap_buffer_for_reuse(&mut compressed, self.doc.tracker());
+            self.compressed_buf = compressed;
+            return Err(err);
+        }
 
-        let decode_res = self.read_encoded_chunk_inner(
-            strile,
-            sample,
-            offset,
-            &mut compressed,
-            snap,
-            chunk,
-            out,
-        );
-        drop(compressed);
-        let temp_delta = temp_tracked_delta(self.doc.tracker(), before_temp);
-        self.doc.tracker_mut().record_free(temp_delta);
+        let decode_res = (|| -> TiffResult<usize> {
+            self.doc.read_raw_at(offset, &mut compressed[..compressed_len])?;
+            if !caps.handles_fill_order && snap.fill_order == FILLORDER_LSB2MSB {
+                reverse_bits(&mut compressed[..compressed_len]);
+            }
+
+            let max_ratio = self.guard.max_ratio;
+            let decoded = self.with_adapter_mut(snap.compression, &mut |adapter, io_ctx| {
+                adapter.inner_mut().set_max_ratio(max_ratio);
+                invoke_codec_decode(
+                    adapter.inner_mut(),
+                    &compressed[..compressed_len],
+                    &mut out[..target_len],
+                    sample,
+                    snap,
+                    chunk,
+                    io_ctx.tracker(),
+                )
+            })?;
+
+            if decoded > target_len {
+                return Err(TiffError::Codec {
+                    scheme: snap.compression,
+                    message: format!(
+                        "Decoded byte count {decoded} exceeds target buffer length {target_len} for strile {strile}"
+                    ),
+                });
+            }
+            if target_len > 0 && decoded < target_len {
+                out[decoded..target_len].fill(0);
+                return Err(TiffError::Codec {
+                    scheme: snap.compression,
+                    message: format!(
+                        "Short decoded strile {strile}: got {decoded} of {target_len} bytes"
+                    ),
+                });
+            }
+
+            if caps.applies_generic_predictor && snap.predictor != PREDICTOR_NONE {
+                let pred_chunk = predictor_chunk(chunk, caps.native_endian_user_buf);
+                let pred = PredictorContext::from_chunk(snap.predictor, &pred_chunk)?;
+                pred.decode_chunk(&mut out[..decoded], self.doc.tracker_mut())?;
+            } else if self.doc.is_byte_swapped() && !caps.native_endian_user_buf {
+                swab_samples_in_place(&mut out[..decoded], chunk.bits_per_sample);
+            }
+            Ok(decoded)
+        })();
+
+        self.doc.tracker_mut().record_free(compressed_len);
+        cap_buffer_for_reuse(&mut compressed, self.doc.tracker());
+        self.compressed_buf = compressed;
+
+        if decode_res.is_err() {
+            out[..target_len].fill(0);
+        }
         decode_res
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn encode_encoded_chunk_inner(
+    fn read_encoded_chunk(
         &mut self,
+        strile: u32,
         sample: u16,
         snap: &CodecDirSnapshot,
         chunk: &ChunkInfo,
-        data: &[u8],
-        scratch: &mut Vec<u8>,
-        compressed: &mut Vec<u8>,
-    ) -> TiffResult<()> {
-        let is_byte_swapped = self.doc.is_byte_swapped();
-        let mut codec = self.take_active_codec()?;
-        let codec_res = invoke_codec_encode(
-            codec.as_mut(),
-            sample,
+        caps: CodecCaps,
+        out: &mut [u8],
+    ) -> TiffResult<usize> {
+        let target_len = chunk.expected_decoded_bytes;
+        let (offset, compressed_len) =
+            self.validate_read_strile(strile, chunk.is_tiled, target_len)?;
+
+        if self.is_direct_fast(caps, snap, chunk) {
+            self.with_adapter_mut(snap.compression, &mut |adapter, _io_ctx| {
+                adapter.inner_mut().pre_decode(sample, snap)?;
+                Ok(0)
+            })?;
+            let to_read = compressed_len.min(target_len);
+            if let Err(err) = self.doc.read_raw_at(offset, &mut out[..to_read]) {
+                out[..target_len].fill(0);
+                return Err(err);
+            }
+            if to_read < target_len {
+                out[to_read..target_len].fill(0);
+                return Err(TiffError::Codec {
+                    scheme: snap.compression,
+                    message: format!(
+                        "DumpModeDecode: Not enough data for strile {strile}: got {to_read} of {target_len} bytes"
+                    ),
+                });
+            }
+            return Ok(target_len);
+        }
+
+        self.read_encoded_chunk_inner(
+            (strile, sample),
+            (offset, compressed_len),
             snap,
             chunk,
-            data,
-            is_byte_swapped,
-            scratch,
-            compressed,
-            self.doc.tracker_mut(),
-        );
-        self.active_codec = Some(codec);
-        codec_res?;
-
-        if !codec_handles_fill_order_internally(snap.compression)
-            && snap.fill_order == FILLORDER_LSB2MSB
-        {
-            reverse_bits(compressed);
-        }
-        Ok(())
+            caps,
+            out,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn write_encoded_chunk(
         &mut self,
-        is_tiled: bool,
         n_striles: u32,
         strile: u32,
         sample: u16,
         snap: &CodecDirSnapshot,
         chunk: &ChunkInfo,
+        caps: CodecCaps,
         data: &[u8],
     ) -> TiffResult<()> {
-        let before_temp = self.doc.tracker().current_cumulated();
-        let mut scratch: Vec<u8> = Vec::new();
-        let mut compressed: Vec<u8> = Vec::new();
+        if self.is_direct_fast(caps, snap, chunk) {
+            self.with_adapter_mut(snap.compression, &mut |adapter, _io_ctx| {
+                adapter.inner_mut().pre_encode(sample, snap)?;
+                Ok(0)
+            })?;
+            self.commit_strile_bytes(n_striles, strile, data)?;
+            self.doc.mark_encode_dirty();
+            return Ok(());
+        }
 
-        let encode_res = self.encode_encoded_chunk_inner(
-            sample,
-            snap,
-            chunk,
-            data,
-            &mut scratch,
-            &mut compressed,
-        );
-        drop(scratch);
-        let byte_count = compressed.len() as u64;
-        let write_res = match encode_res {
-            Ok(()) => {
-                if byte_count == 0 {
-                    Ok(0_u64)
-                } else {
-                    self.doc.append_data(&compressed)
-                }
-            }
-            Err(e) => Err(e),
-        };
-        drop(compressed);
+        let before_temp = self.doc.tracker().current_cumulated();
+        let mut scratch = std::mem::take(&mut self.scratch_buf);
+        let mut compressed = std::mem::take(&mut self.compressed_buf);
+        scratch.clear();
+        compressed.clear();
+
+        let is_byte_swapped = self.doc.is_byte_swapped();
+        let encode_res = self.with_adapter_mut(snap.compression, &mut |adapter, io_ctx| {
+            invoke_codec_encode(
+                adapter.inner_mut(),
+                sample,
+                snap,
+                chunk,
+                data,
+                is_byte_swapped,
+                &mut scratch,
+                &mut compressed,
+                io_ctx.tracker(),
+            )?;
+            Ok(0)
+        });
+
+        cap_buffer_for_reuse(&mut scratch, self.doc.tracker());
+        self.scratch_buf = scratch;
+
+        if let Err(err) = encode_res {
+            cap_buffer_for_reuse(&mut compressed, self.doc.tracker());
+            self.compressed_buf = compressed;
+            let temp_delta = temp_tracked_delta(self.doc.tracker(), before_temp);
+            self.doc.tracker_mut().record_free(temp_delta);
+            return Err(err);
+        }
+
+        if !caps.handles_fill_order && snap.fill_order == FILLORDER_LSB2MSB {
+            reverse_bits(&mut compressed);
+        }
+
+        let write_res = self.commit_strile_bytes(n_striles, strile, &compressed);
+
+        cap_buffer_for_reuse(&mut compressed, self.doc.tracker());
+        self.compressed_buf = compressed;
         let temp_delta = temp_tracked_delta(self.doc.tracker(), before_temp);
         self.doc.tracker_mut().record_free(temp_delta);
 
-        let offset = write_res?;
-        self.update_strile_slot(is_tiled, n_striles, strile, offset, byte_count)?;
+        write_res?;
         self.doc.mark_encode_dirty();
         Ok(())
     }
 
-    fn write_raw_strile_slot(
+    fn lookup_prev_strile_slot(&mut self, strile: u32) -> TiffResult<(u64, u64)> {
+        let dir = self.doc.current_dir();
+        let idx = strile as usize;
+        let has_off = dir.strip_offsets().is_some_and(|v| idx < v.len())
+            || dir
+                .strile_offsets_loc()
+                .is_some_and(|l| u64::from(strile) < l.count);
+        let has_cnt = dir.strip_byte_counts().is_some_and(|v| idx < v.len())
+            || dir
+                .strile_bytecounts_loc()
+                .is_some_and(|l| u64::from(strile) < l.count);
+        let prev_offset = if has_off {
+            self.doc.get_strile_offset_with_err(strile)?
+        } else {
+            0
+        };
+        let prev_byte_count = if has_cnt {
+            self.doc.get_strile_byte_count_with_err(strile)?
+        } else {
+            0
+        };
+        Ok((prev_offset, prev_byte_count))
+    }
+
+    fn commit_strile_bytes(
         &mut self,
-        is_tiled: bool,
         n_striles: u32,
         strile: u32,
         data: &[u8],
     ) -> TiffResult<()> {
-        let (offset, byte_count) = if data.is_empty() {
-            (0_u64, 0_u64)
-        } else {
-            let off = self.doc.append_data(data)?;
-            (off, data.len() as u64)
-        };
-        self.update_strile_slot(is_tiled, n_striles, strile, offset, byte_count)
-    }
-
-    fn update_strile_slot(
-        &mut self,
-        is_tiled: bool,
-        n_striles: u32,
-        strile: u32,
-        offset: u64,
-        byte_count: u64,
-    ) -> TiffResult<()> {
-        let (off_tag, cnt_tag) = if is_tiled {
-            (TIFFTAG_TILEOFFSETS, TIFFTAG_TILEBYTECOUNTS)
-        } else {
-            (TIFFTAG_STRIPOFFSETS, TIFFTAG_STRIPBYTECOUNTS)
-        };
-        let n = n_striles as usize;
-        let idx = strile as usize;
-
-        let mut offsets = self.load_or_init_strile_vec(true, n)?;
-        let mut counts = self.load_or_init_strile_vec(false, n)?;
-        offsets[idx] = offset;
-        counts[idx] = byte_count;
-
-        self.doc.set_field(off_tag, TagValue::Long8(offsets))?;
-        self.doc.set_field(cnt_tag, TagValue::Long8(counts))?;
-        Ok(())
-    }
-
-    fn load_or_init_strile_vec(&mut self, is_offset: bool, len: usize) -> TiffResult<Vec<u64>> {
-        let cached = if is_offset {
-            self.doc.current_dir().strip_offsets().map(<[u64]>::to_vec)
+        let byte_count = data.len() as u64;
+        let (prev_offset, prev_byte_count) = self.lookup_prev_strile_slot(strile)?;
+        let offset = if byte_count == 0 {
+            0
         } else {
             self.doc
-                .current_dir()
-                .strip_byte_counts()
-                .map(<[u64]>::to_vec)
+                .write_strile_data(prev_offset, prev_byte_count, data)?
         };
-        if let Some(mut v) = cached {
-            if v.len() < len {
-                v.resize(len, 0);
-            }
-            return Ok(v);
-        }
+        self.doc
+            .set_strile(strile as usize, offset, byte_count, n_striles as usize)
+    }
 
-        let has_lazy_loc = if is_offset {
-            self.doc.current_dir().strile_offsets_loc().is_some()
-        } else {
-            self.doc.current_dir().strile_bytecounts_loc().is_some()
-        };
-        let mut out = vec![0_u64; len];
-        if has_lazy_loc {
-            for (i, slot) in out.iter_mut().enumerate() {
-                let idx = i as u32;
-                let res = if is_offset {
-                    self.doc.get_strile_offset_with_err(idx)
-                } else {
-                    self.doc.get_strile_byte_count_with_err(idx)
-                };
-                if let Ok(v) = res {
-                    *slot = v;
-                }
-            }
-        }
-        Ok(out)
+    fn write_raw_strile_slot(
+        &mut self,
+        n_striles: u32,
+        strile: u32,
+        data: &[u8],
+    ) -> TiffResult<()> {
+        self.commit_strile_bytes(n_striles, strile, data)
     }
 }

@@ -27,8 +27,12 @@
 
 #![deny(unsafe_code)]
 
+use tiff_core::alloc::AllocTracker;
 use tiff_core::error::{TiffError, TiffResult};
 use tiff_core::tags::COMPRESSION_NEXT;
+use tiff_io::codec_hooks::{CodecDirSnapshot, CodecIoContext};
+
+use crate::codec::{check_out_capacity, ChunkInfo, CompressionCodec};
 
 #[cfg(test)]
 #[path = "next_tests.rs"]
@@ -161,4 +165,81 @@ pub fn decode_next_row(
         }
     }
     Ok(())
+}
+
+/// [`CompressionCodec`] implementation wrapping the NeXT 2-bit grayscale decoder
+/// (`COMPRESSION_NEXT = 32766`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NextCodec;
+
+impl CompressionCodec for NextCodec {
+    fn scheme(&self) -> u16 {
+        COMPRESSION_NEXT
+    }
+
+    fn name(&self) -> &str {
+        "NeXT"
+    }
+
+    fn can_encode(&self) -> bool {
+        false
+    }
+
+    fn setup_decode(
+        &mut self,
+        dir: &CodecDirSnapshot,
+        _io: &mut dyn CodecIoContext,
+    ) -> TiffResult<()> {
+        if dir.bits_per_sample != 2 {
+            return Err(next_err(format!(
+                "NeXT requires 2 bits per sample, got {}",
+                dir.bits_per_sample
+            )));
+        }
+        Ok(())
+    }
+
+    fn setup_encode(&mut self, _dir: &CodecDirSnapshot) -> TiffResult<()> {
+        Err(TiffError::Unsupported(
+            "NeXT encoding is not supported".into(),
+        ))
+    }
+
+    fn decode_chunk(
+        &mut self,
+        input: &[u8],
+        out: &mut [u8],
+        chunk: &ChunkInfo,
+        _tracker: &mut AllocTracker,
+    ) -> TiffResult<usize> {
+        if chunk.bits_per_sample != 2 {
+            return Err(next_err(format!(
+                "NeXT requires 2 bits per sample, got {}",
+                chunk.bits_per_sample
+            )));
+        }
+        check_out_capacity(
+            COMPRESSION_NEXT,
+            self.name(),
+            out.len(),
+            chunk.expected_decoded_bytes,
+        )?;
+        decode_next(input, out, chunk.width, chunk.rows)
+    }
+
+    fn encode_chunk(
+        &mut self,
+        _input: &[u8],
+        _out: &mut Vec<u8>,
+        _chunk: &ChunkInfo,
+        _tracker: &mut AllocTracker,
+    ) -> TiffResult<()> {
+        Err(TiffError::Unsupported(
+            "NeXT encoding is not supported".into(),
+        ))
+    }
+
+    fn clone_codec(&self) -> Box<dyn CompressionCodec> {
+        Box::new(*self)
+    }
 }

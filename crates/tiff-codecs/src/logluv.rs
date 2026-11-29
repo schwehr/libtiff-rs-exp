@@ -38,10 +38,17 @@ use tiff_core::color::{
 use tiff_core::error::{TiffError, TiffResult};
 use tiff_core::tags::{
     COMPRESSION_SGILOG, COMPRESSION_SGILOG24, PHOTOMETRIC_LOGL, PHOTOMETRIC_LOGLUV,
+    PLANARCONFIG_CONTIG, SAMPLEFORMAT_IEEEFP, SAMPLEFORMAT_INT, SAMPLEFORMAT_UINT,
     SGILOGDATAFMT_16BIT, SGILOGDATAFMT_8BIT, SGILOGDATAFMT_FLOAT, SGILOGDATAFMT_RAW,
     TIFFTAG_SGILOGDATAFMT, TIFFTAG_SGILOGENCODE,
 };
-use tiff_io::codec_hooks::CodecFieldVal;
+use tiff_io::codec_hooks::{CodecDirSnapshot, CodecFieldVal, CodecIoContext};
+use tiff_io::field::{codec_fields_for_scheme, FieldDescriptor};
+
+use crate::codec::{
+    apply_tracked_field, check_out_capacity, host_is_big_endian, ChunkInfo, CompressionCodec,
+    UserChunkLayout,
+};
 
 #[cfg(test)]
 #[path = "logluv_tests.rs"]
@@ -700,4 +707,299 @@ pub fn encode_sgilog(
 
     tracker.free_vec_bytes(chans);
     res
+}
+
+/// [`CompressionCodec`] implementation wrapping SGI LogL / LogLuv (`COMPRESSION_SGILOG` and
+/// `COMPRESSION_SGILOG24`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SgiLogCodec {
+    config: SgiLogConfig,
+    data_fmt_explicit: bool,
+    encode_mode_explicit: bool,
+    inferred_data_fmt: Option<SgiLogDataFmt>,
+    fixup_applied: bool,
+}
+
+impl SgiLogCodec {
+    /// Creates an [`SgiLogCodec`] for `COMPRESSION_SGILOG` or `COMPRESSION_SGILOG24`.
+    pub fn new(scheme: u16) -> TiffResult<Self> {
+        if !matches!(scheme, COMPRESSION_SGILOG | COMPRESSION_SGILOG24) {
+            return Err(logluv_err(
+                scheme,
+                format!("Unsupported SGILog compression scheme {scheme}"),
+            ));
+        }
+        Ok(Self {
+            config: SgiLogConfig::new(scheme, PHOTOMETRIC_LOGLUV)
+                .with_big_endian(host_is_big_endian()),
+            data_fmt_explicit: false,
+            encode_mode_explicit: false,
+            inferred_data_fmt: None,
+            fixup_applied: false,
+        })
+    }
+
+    /// Creates a `COMPRESSION_SGILOG` (32-bit RLE) codec.
+    pub fn log32() -> Self {
+        Self {
+            config: SgiLogConfig::new(COMPRESSION_SGILOG, PHOTOMETRIC_LOGLUV)
+                .with_big_endian(host_is_big_endian()),
+            data_fmt_explicit: false,
+            encode_mode_explicit: false,
+            inferred_data_fmt: None,
+            fixup_applied: false,
+        }
+    }
+
+    /// Creates a `COMPRESSION_SGILOG24` (24-bit packed) codec.
+    pub fn log24() -> Self {
+        Self {
+            config: SgiLogConfig::new(COMPRESSION_SGILOG24, PHOTOMETRIC_LOGLUV)
+                .with_big_endian(host_is_big_endian()),
+            data_fmt_explicit: false,
+            encode_mode_explicit: false,
+            inferred_data_fmt: None,
+            fixup_applied: false,
+        }
+    }
+
+    /// Returns a shared reference to the underlying [`SgiLogConfig`].
+    pub const fn config(&self) -> &SgiLogConfig {
+        &self.config
+    }
+
+    fn infer_data_fmt_from_dir(dir: &CodecDirSnapshot) -> SgiLogDataFmt {
+        if dir.sample_format == SAMPLEFORMAT_IEEEFP {
+            SgiLogDataFmt::Float
+        } else if dir.bits_per_sample == 32 && dir.sample_format == SAMPLEFORMAT_UINT {
+            SgiLogDataFmt::Raw
+        } else if dir.bits_per_sample == 32 {
+            SgiLogDataFmt::Float
+        } else if dir.bits_per_sample == 8 {
+            SgiLogDataFmt::Bit8
+        } else {
+            // SGILog IFD tags on disk store 16-bit signed data by default (`SGILOGDATAFMT_16BIT`).
+            SgiLogDataFmt::Bit16
+        }
+    }
+
+    fn effective_data_fmt(&self, dir: &CodecDirSnapshot) -> SgiLogDataFmt {
+        if self.data_fmt_explicit {
+            self.config.data_fmt
+        } else if !dir.read_mode && self.fixup_applied {
+            self.inferred_data_fmt.unwrap_or(self.config.data_fmt)
+        } else {
+            Self::infer_data_fmt_from_dir(dir)
+        }
+    }
+
+    fn validate_dir(&mut self, dir: &CodecDirSnapshot, is_encode: bool) -> TiffResult<()> {
+        if !matches!(dir.photometric, PHOTOMETRIC_LOGL | PHOTOMETRIC_LOGLUV) {
+            return Err(logluv_err(
+                self.config.scheme,
+                format!(
+                    "Inappropriate PhotometricInterpretation {} for {}",
+                    dir.photometric,
+                    self.name()
+                ),
+            ));
+        }
+        if dir.planar_config != PLANARCONFIG_CONTIG {
+            return Err(logluv_err(
+                self.config.scheme,
+                "SGILog requires PlanarConfig = CONTIG",
+            ));
+        }
+        let expected_spp = if dir.photometric == PHOTOMETRIC_LOGL {
+            1
+        } else {
+            3
+        };
+        if dir.samples_per_pixel != expected_spp {
+            return Err(logluv_err(
+                self.config.scheme,
+                format!(
+                    "SGILog expected SamplesPerPixel = {expected_spp} for photometric {}, got {}",
+                    dir.photometric, dir.samples_per_pixel
+                ),
+            ));
+        }
+        self.config.photometric = dir.photometric;
+        let fmt = self.effective_data_fmt(dir);
+        self.config.data_fmt = fmt;
+        if !self.data_fmt_explicit && !dir.read_mode && !self.fixup_applied {
+            self.inferred_data_fmt = Some(fmt);
+        }
+        self.config.user_bytes_per_pixel(is_encode)?;
+        Ok(())
+    }
+}
+
+impl CompressionCodec for SgiLogCodec {
+    fn scheme(&self) -> u16 {
+        self.config.scheme
+    }
+
+    fn name(&self) -> &str {
+        if self.config.scheme == COMPRESSION_SGILOG24 {
+            "SGILog24"
+        } else {
+            "SGILog"
+        }
+    }
+
+    fn native_endian_user_buf(&self) -> bool {
+        true
+    }
+
+    fn user_layout(
+        &self,
+        dir: &CodecDirSnapshot,
+        width: u32,
+        rows: u32,
+        is_encode: bool,
+    ) -> TiffResult<Option<UserChunkLayout>> {
+        let fmt = self.effective_data_fmt(dir);
+        let probe = SgiLogConfig {
+            scheme: self.config.scheme,
+            photometric: dir.photometric,
+            data_fmt: fmt,
+            encode_mode: self.config.encode_mode,
+            big_endian: self.config.big_endian,
+        };
+        let bpp = probe.user_bytes_per_pixel(is_encode)?;
+        let row_bytes_usize = checked_mul_err(
+            width as usize,
+            bpp,
+            self.config.scheme,
+            "SGILog row byte overflow",
+        )?;
+        let expected_decoded_bytes = checked_mul_err(
+            row_bytes_usize,
+            rows as usize,
+            self.config.scheme,
+            "SGILog chunk byte overflow",
+        )?;
+        let (bits_per_sample, sample_format) = match fmt {
+            SgiLogDataFmt::Float => (32, SAMPLEFORMAT_IEEEFP),
+            SgiLogDataFmt::Bit16 => (16, SAMPLEFORMAT_INT),
+            SgiLogDataFmt::Raw => (32, SAMPLEFORMAT_UINT),
+            SgiLogDataFmt::Bit8 => (8, SAMPLEFORMAT_UINT),
+        };
+        Ok(Some(UserChunkLayout {
+            row_bytes: row_bytes_usize as u64,
+            expected_decoded_bytes,
+            bits_per_sample,
+            sample_format,
+        }))
+    }
+
+    fn codec_fields(&self) -> &'static [FieldDescriptor] {
+        codec_fields_for_scheme(self.config.scheme)
+    }
+
+    fn setup_decode(
+        &mut self,
+        dir: &CodecDirSnapshot,
+        _io: &mut dyn CodecIoContext,
+    ) -> TiffResult<()> {
+        self.validate_dir(dir, false)
+    }
+
+    fn setup_encode(&mut self, dir: &CodecDirSnapshot) -> TiffResult<()> {
+        self.validate_dir(dir, true)
+    }
+
+    fn fixup_tags(
+        &mut self,
+        dir: &mut CodecDirSnapshot,
+        _io: &mut dyn CodecIoContext,
+    ) -> TiffResult<()> {
+        if dir.read_mode {
+            if !self.data_fmt_explicit {
+                self.config.data_fmt = Self::infer_data_fmt_from_dir(dir);
+            }
+            if matches!(dir.photometric, PHOTOMETRIC_LOGL | PHOTOMETRIC_LOGLUV) {
+                self.config.photometric = dir.photometric;
+            }
+        } else {
+            // Canonical LibTIFF on-disk representation for SGILog/SGILog24 is 16-bit signed integer.
+            if !self.data_fmt_explicit && !self.fixup_applied {
+                let fmt = Self::infer_data_fmt_from_dir(dir);
+                self.inferred_data_fmt = Some(fmt);
+                self.config.data_fmt = fmt;
+            }
+            dir.bits_per_sample = 16;
+            dir.sample_format = SAMPLEFORMAT_INT;
+            self.fixup_applied = true;
+        }
+        Ok(())
+    }
+
+    fn pre_decode(&mut self, _sample: u16, dir: &CodecDirSnapshot) -> TiffResult<()> {
+        self.validate_dir(dir, false)
+    }
+
+    fn pre_encode(&mut self, _sample: u16, dir: &CodecDirSnapshot) -> TiffResult<()> {
+        self.validate_dir(dir, true)
+    }
+
+    fn vset_field(&mut self, tag: u32, val: CodecFieldVal) -> TiffResult<bool> {
+        match tag {
+            TIFFTAG_SGILOGDATAFMT => apply_tracked_field(
+                &mut self.data_fmt_explicit,
+                self.config.vset_field(tag, &val),
+            ),
+            TIFFTAG_SGILOGENCODE => apply_tracked_field(
+                &mut self.encode_mode_explicit,
+                self.config.vset_field(tag, &val),
+            ),
+            _ => Ok(false),
+        }
+    }
+
+    fn vget_field(&self, tag: u32) -> Option<CodecFieldVal> {
+        self.config.vget_field(tag)
+    }
+
+    fn cleanup(&mut self) {
+        self.config = SgiLogConfig::new(self.config.scheme, PHOTOMETRIC_LOGLUV)
+            .with_big_endian(host_is_big_endian());
+        self.data_fmt_explicit = false;
+        self.encode_mode_explicit = false;
+        self.inferred_data_fmt = None;
+        self.fixup_applied = false;
+    }
+
+    fn decode_chunk(
+        &mut self,
+        input: &[u8],
+        out: &mut [u8],
+        chunk: &ChunkInfo,
+        tracker: &mut AllocTracker,
+    ) -> TiffResult<usize> {
+        check_out_capacity(
+            self.config.scheme,
+            self.name(),
+            out.len(),
+            chunk.expected_decoded_bytes,
+        )?;
+        self.config.photometric = chunk.photometric;
+        decode_sgilog(input, out, chunk.width, chunk.rows, &self.config, tracker)
+    }
+
+    fn encode_chunk(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        chunk: &ChunkInfo,
+        tracker: &mut AllocTracker,
+    ) -> TiffResult<()> {
+        self.config.photometric = chunk.photometric;
+        encode_sgilog(input, out, chunk.width, chunk.rows, &self.config, tracker)
+    }
+
+    fn clone_codec(&self) -> Box<dyn CompressionCodec> {
+        Box::new(self.clone())
+    }
 }

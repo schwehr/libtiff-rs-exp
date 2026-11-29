@@ -33,7 +33,7 @@ use tiff_core::tags::{
     COMPRESSION_NONE, FILLORDER_LSB2MSB, FILLORDER_MSB2LSB, TIFFTAG_FILLORDER,
 };
 
-use crate::codec::{ChunkInfo, CompressionCodec};
+use crate::codec::{check_out_capacity, ChunkInfo, CompressionCodec};
 
 #[cfg(test)]
 #[path = "dump_tests.rs"]
@@ -103,6 +103,18 @@ impl CompressionCodec for DumpCodec {
         "None"
     }
 
+    fn handles_fill_order(&self) -> bool {
+        true
+    }
+
+    fn supports_partial_decode(&self) -> bool {
+        true
+    }
+
+    fn supports_direct_raw_io(&self) -> bool {
+        true
+    }
+
     fn decode_chunk(
         &mut self,
         input: &[u8],
@@ -110,17 +122,13 @@ impl CompressionCodec for DumpCodec {
         chunk: &ChunkInfo,
         _tracker: &mut AllocTracker,
     ) -> TiffResult<usize> {
+        check_out_capacity(
+            COMPRESSION_NONE,
+            "DumpModeDecode",
+            out.len(),
+            chunk.expected_decoded_bytes,
+        )?;
         let target = if chunk.expected_decoded_bytes > 0 {
-            if out.len() < chunk.expected_decoded_bytes {
-                return Err(TiffError::Codec {
-                    scheme: COMPRESSION_NONE,
-                    message: format!(
-                        "DumpModeDecode: Output buffer {} smaller than expected {} bytes",
-                        out.len(),
-                        chunk.expected_decoded_bytes
-                    ),
-                });
-            }
             chunk.expected_decoded_bytes
         } else {
             out.len()

@@ -38,7 +38,9 @@ pub mod registry;
 pub mod thunderscan;
 pub mod zlib_raw;
 
-pub use codec::{ChunkInfo, CodecHooksAdapter, CompressionBombGuard, CompressionCodec};
+pub use codec::{
+    ChunkInfo, CodecHooksAdapter, CompressionBombGuard, CompressionCodec, UserChunkLayout,
+};
 pub use dump::DumpCodec;
 pub use lzw::LzwCodec;
 pub use packbits::PackBitsCodec;
@@ -52,7 +54,7 @@ pub use registry::{
 mod lib_tests;
 
 extern "C" {
-    fn libtiff_rs_jpeg_bridge_abi_marker() -> i32;
+    fn libtiff_rs_jpeg_bridge_abi_marker() -> std::ffi::c_int;
 }
 
 /// Smoke check confirming linkage with `tiff-io`.
