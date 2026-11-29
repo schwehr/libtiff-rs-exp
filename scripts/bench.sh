@@ -1,0 +1,288 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+SYS_LIBTIFF="/usr/lib/x86_64-linux-gnu/libtiff.so.6"
+if [ ! -e "$SYS_LIBTIFF" ]; then
+    echo "ERROR: System LibTIFF not found at $SYS_LIBTIFF" >&2
+    exit 1
+fi
+
+TMP_DIR="$(mktemp -d /tmp/libtiff_rs_bench.XXXXXX)"
+cleanup() {
+    rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+
+C_SRC="$TMP_DIR/c_bench.c"
+C_BIN="$TMP_DIR/c_bench"
+
+cat > "$C_SRC" <<'EOF'
+#define _POSIX_C_SOURCE 200809L
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <tiffio.h>
+
+typedef struct {
+    uint8_t *data;
+    toff_t size;
+    toff_t cap;
+    toff_t pos;
+} MemBuf;
+
+static tmsize_t mem_read(thandle_t h, void *buf, tmsize_t size) {
+    MemBuf *m = (MemBuf *)h;
+    if (m->pos >= m->size) return 0;
+    toff_t avail = m->size - m->pos;
+    tmsize_t n = (tmsize_t)((toff_t)size < avail ? (toff_t)size : avail);
+    memcpy(buf, m->data + m->pos, (size_t)n);
+    m->pos += (toff_t)n;
+    return n;
+}
+
+static tmsize_t mem_write(thandle_t h, void *buf, tmsize_t size) {
+    MemBuf *m = (MemBuf *)h;
+    toff_t end = m->pos + (toff_t)size;
+    if (end > m->cap) {
+        toff_t new_cap = m->cap ? m->cap * 2 : 4096;
+        while (new_cap < end) new_cap *= 2;
+        uint8_t *p = (uint8_t *)realloc(m->data, (size_t)new_cap);
+        if (!p) return -1;
+        m->data = p;
+        m->cap = new_cap;
+    }
+    memcpy(m->data + m->pos, buf, (size_t)size);
+    m->pos = end;
+    if (end > m->size) m->size = end;
+    return size;
+}
+
+static toff_t mem_seek(thandle_t h, toff_t off, int whence) {
+    MemBuf *m = (MemBuf *)h;
+    toff_t target = 0;
+    if (whence == SEEK_SET) target = off;
+    else if (whence == SEEK_CUR) target = m->pos + off;
+    else if (whence == SEEK_END) target = m->size + off;
+    m->pos = target;
+    return target;
+}
+
+static int mem_close(thandle_t h) {
+    (void)h;
+    return 0;
+}
+
+static toff_t mem_size(thandle_t h) {
+    return ((MemBuf *)h)->size;
+}
+
+static double now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static uint8_t *gen_rgb8(size_t w, size_t h, size_t *out_len) {
+    size_t n = w * h * 3;
+    uint8_t *out = (uint8_t *)malloc(n);
+    size_t idx = 0;
+    for (size_t y = 0; y < h; y++) {
+        for (size_t x = 0; x < w; x++) {
+            size_t block = ((x / 8) + (y / 4)) & 0xFF;
+            size_t smooth = ((x * 2 + y * 3) / 4) & 0xFF;
+            out[idx++] = (uint8_t)((x & 3) < 2 ? block : smooth);
+            out[idx++] = (uint8_t)((smooth + x / 16) & 0xFF);
+            out[idx++] = (uint8_t)((block ^ (y / 8)) & 0xFF);
+        }
+    }
+    *out_len = n;
+    return out;
+}
+
+static uint8_t *gen_bilevel(size_t w, size_t h, size_t *out_len) {
+    size_t rb = (w + 7) / 8;
+    size_t n = rb * h;
+    uint8_t *out = (uint8_t *)malloc(n);
+    size_t idx = 0;
+    for (size_t y = 0; y < h; y++) {
+        for (size_t xb = 0; xb < rb; xb++) {
+            uint8_t b = 0;
+            for (size_t bit = 0; bit < 8; bit++) {
+                size_t x = xb * 8 + bit;
+                if (x < w && (((x / 17) + (y / 11)) % 5 == 0 || (((x / 5) ^ (y / 7)) & 7) == 0)) {
+                    b |= (uint8_t)(0x80 >> bit);
+                }
+            }
+            out[idx++] = b;
+        }
+    }
+    *out_len = n;
+    return out;
+}
+
+static uint8_t *gen_rgb_f32(size_t w, size_t h, size_t *out_len) {
+    size_t n = w * h * 3 * sizeof(float);
+    uint8_t *out = (uint8_t *)malloc(n);
+    float *f = (float *)out;
+    size_t idx = 0;
+    for (size_t y = 0; y < h; y++) {
+        for (size_t x = 0; x < w; x++) {
+            float fx = (float)x * 0.0125f + 1.0f;
+            float fy = (float)y * 0.025f + 0.5f;
+            f[idx++] = fx + fy * 0.5f;
+            f[idx++] = fx * 0.75f + fy;
+            f[idx++] = fy * 1.25f - fx * 0.1f;
+        }
+    }
+    *out_len = n;
+    return out;
+}
+
+static void encode_c(
+    MemBuf *mb, uint32_t w, uint32_t h, uint16_t bps, uint16_t spp,
+    uint16_t photo, uint16_t sf, uint16_t comp, uint16_t pred, uint32_t rps,
+    const uint8_t *pixels, size_t pixel_len
+) {
+    mb->size = 0;
+    mb->pos = 0;
+    TIFF *t = TIFFClientOpen("bench", "wl", (thandle_t)mb,
+        mem_read, mem_write, mem_seek, mem_close, mem_size, NULL, NULL);
+    TIFFSetField(t, TIFFTAG_IMAGEWIDTH, w);
+    TIFFSetField(t, TIFFTAG_IMAGELENGTH, h);
+    TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, bps);
+    TIFFSetField(t, TIFFTAG_SAMPLESPERPIXEL, spp);
+    TIFFSetField(t, TIFFTAG_PHOTOMETRIC, photo);
+    TIFFSetField(t, TIFFTAG_SAMPLEFORMAT, sf);
+    TIFFSetField(t, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+    TIFFSetField(t, TIFFTAG_COMPRESSION, comp);
+    if (pred != PREDICTOR_NONE) TIFFSetField(t, TIFFTAG_PREDICTOR, pred);
+    TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, rps);
+
+    uint32_t nstrips = TIFFNumberOfStrips(t);
+    tsize_t stripsz = TIFFStripSize(t);
+    for (uint32_t s = 0; s < nstrips; s++) {
+        size_t start = (size_t)s * (size_t)stripsz;
+        size_t len = pixel_len - start;
+        if (len > (size_t)stripsz) len = (size_t)stripsz;
+        TIFFWriteEncodedStrip(t, s, (void *)(pixels + start), (tsize_t)len);
+    }
+    TIFFClose(t);
+}
+
+static void decode_c(MemBuf *mb, uint8_t *out, size_t out_len) {
+    mb->pos = 0;
+    TIFF *t = TIFFClientOpen("bench", "r", (thandle_t)mb,
+        mem_read, mem_write, mem_seek, mem_close, mem_size, NULL, NULL);
+    uint32_t nstrips = TIFFNumberOfStrips(t);
+    tsize_t stripsz = TIFFStripSize(t);
+    for (uint32_t s = 0; s < nstrips; s++) {
+        size_t start = (size_t)s * (size_t)stripsz;
+        size_t avail = out_len - start;
+        if (avail > (size_t)stripsz) avail = (size_t)stripsz;
+        TIFFReadEncodedStrip(t, s, out + start, (tsize_t)avail);
+    }
+    TIFFClose(t);
+}
+
+static void bench_case(
+    const char *label, uint32_t w, uint32_t h, uint16_t bps, uint16_t spp,
+    uint16_t photo, uint16_t sf, uint16_t comp, uint16_t pred, uint32_t rps,
+    size_t iters, const uint8_t *pixels, size_t len
+) {
+    MemBuf mb = { NULL, 0, 0, 0 };
+    uint8_t *dec = (uint8_t *)malloc(len);
+    encode_c(&mb, w, h, bps, spp, photo, sf, comp, pred, rps, pixels, len);
+    decode_c(&mb, dec, len);
+    if (memcmp(dec, pixels, len) != 0) {
+        fprintf(stderr, "C decode verification mismatch on %s\n", label);
+        exit(2);
+    }
+
+    double total_mb = ((double)len * (double)iters) / (1024.0 * 1024.0);
+    double t0 = now_sec();
+    for (size_t i = 0; i < iters; i++) {
+        encode_c(&mb, w, h, bps, spp, photo, sf, comp, pred, rps, pixels, len);
+    }
+    double enc_s = now_sec() - t0;
+
+    double t1 = now_sec();
+    for (size_t i = 0; i < iters; i++) {
+        decode_c(&mb, dec, len);
+    }
+    double dec_s = now_sec() - t1;
+
+    printf("%s|%.2f|%.2f|%llu\n", label, total_mb / enc_s, total_mb / dec_s,
+           (unsigned long long)mb.size);
+    free(mb.data);
+    free(dec);
+}
+
+int main(void) {
+    size_t rgb_len = 0, bw_len = 0, f32_len = 0;
+    uint8_t *rgb = gen_rgb8(1024, 512, &rgb_len);
+    uint8_t *bw = gen_bilevel(2048, 1024, &bw_len);
+    uint8_t *f32 = gen_rgb_f32(512, 512, &f32_len);
+
+    bench_case("None", 1024, 512, 8, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_UINT, COMPRESSION_NONE, PREDICTOR_NONE, 64, 30, rgb, rgb_len);
+    bench_case("PackBits", 1024, 512, 8, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_UINT, COMPRESSION_PACKBITS, PREDICTOR_NONE, 64, 30, rgb, rgb_len);
+    bench_case("LZW", 1024, 512, 8, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_UINT, COMPRESSION_LZW, PREDICTOR_NONE, 64, 20, rgb, rgb_len);
+    bench_case("CCITT G4", 2048, 1024, 1, 1, PHOTOMETRIC_MINISWHITE, SAMPLEFORMAT_UINT, COMPRESSION_CCITTFAX4, PREDICTOR_NONE, 128, 40, bw, bw_len);
+    bench_case("Predictor 2 (LZW)", 1024, 512, 8, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_UINT, COMPRESSION_LZW, PREDICTOR_HORIZONTAL, 64, 20, rgb, rgb_len);
+    bench_case("Predictor 3 (LZW f32)", 512, 512, 32, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_IEEEFP, COMPRESSION_LZW, PREDICTOR_FLOATINGPOINT, 64, 15, f32, f32_len);
+
+    free(rgb);
+    free(bw);
+    free(f32);
+    return 0;
+}
+EOF
+
+CC_BIN="${CC:-gcc}"
+echo "=== Building C comparison benchmark against $SYS_LIBTIFF ==="
+"$CC_BIN" -O3 "$C_SRC" "$SYS_LIBTIFF" -Wl,-rpath,/usr/lib/x86_64-linux-gnu -o "$C_BIN"
+
+echo "=== Building Rust release codec benchmark (tiff-codecs/examples/codec_bench.rs) ==="
+cargo build --release -p tiff-codecs --example codec_bench --quiet
+RS_BIN="$ROOT/target/release/examples/codec_bench"
+
+RS_OUT="$TMP_DIR/rs.txt"
+C_OUT="$TMP_DIR/c.txt"
+"$RS_BIN" > "$RS_OUT"
+"$C_BIN" > "$C_OUT"
+
+python3 - "$RS_OUT" "$C_OUT" <<'PY'
+import sys
+
+def parse(path):
+    rows = {}
+    order = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            label, enc, dec, sz = line.split("|")
+            rows[label] = (float(enc), float(dec), int(sz))
+            order.append(label)
+    return order, rows
+
+order, rs = parse(sys.argv[1])
+_, c = parse(sys.argv[2])
+
+print("")
+print("=== Codec Throughput Comparison: libtiff-rs vs system libtiff.so.6 ===")
+print(f"{'Codec':<24} | {'Rust Enc':>12} | {'C Enc':>12} | {'Enc Ratio':>9} | {'Rust Dec':>12} | {'C Dec':>12} | {'Dec Ratio':>9}")
+print("-" * 106)
+for label in order:
+    r_enc, r_dec, _ = rs[label]
+    c_enc, c_dec, _ = c[label]
+    enc_ratio = r_enc / c_enc if c_enc > 0 else 0.0
+    dec_ratio = r_dec / c_dec if c_dec > 0 else 0.0
+    print(f"{label:<24} | {r_enc:7.1f} MB/s | {c_enc:7.1f} MB/s | {enc_ratio:8.2f}x | {r_dec:7.1f} MB/s | {c_dec:7.1f} MB/s | {dec_ratio:8.2f}x")
+print("")
+PY

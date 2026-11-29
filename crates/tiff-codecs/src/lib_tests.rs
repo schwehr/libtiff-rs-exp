@@ -23,9 +23,19 @@
  */
 
 use super::*;
+use tiff_io::codec_hooks::CodecFactory;
 
 #[test]
 fn test_codecs_version() {
     assert_eq!(codecs_version(), "4.7.2");
     assert!(jpeg_bridge_ready());
+}
+
+#[test]
+fn test_default_registry_reexports() {
+    let reg = CodecRegistry::default_registry();
+    assert_eq!(reg.configured_codecs().len(), 12);
+    assert!(reg.is_configured(tiff_core::tags::COMPRESSION_NONE));
+    assert!(reg.is_configured(tiff_core::tags::COMPRESSION_LZW));
+    assert!(reg.is_configured(tiff_core::tags::COMPRESSION_PACKBITS));
 }

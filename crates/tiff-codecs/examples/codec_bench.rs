@@ -1,0 +1,279 @@
+/*
+ * Copyright (c) 1988-1997 Sam Leffler
+ * Copyright (c) 1991-1997 Silicon Graphics, Inc.
+ *
+ * Permission to use, copy, modify, distribute, and sell this software and
+ * its documentation for any purpose is hereby granted without fee, provided
+ * that (i) the above copyright notices and this permission notice appear in
+ * all copies of the software and related documentation, and (ii) the names of
+ * Sam Leffler and Silicon Graphics may not be used in any advertising or
+ * publicity relating to the software without the specific, prior written
+ * permission of Sam Leffler and Silicon Graphics.
+ *
+ * THE SOFTWARE IS PROVIDED "AS-IS" AND WITHOUT WARRANTY OF ANY KIND,
+ * EXPRESS, IMPLIED OR OTHERWISE, INCLUDING WITHOUT LIMITATION, ANY
+ * WARRANTY OF MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
+ *
+ * IN NO EVENT SHALL SAM LEFFLER OR SILICON GRAPHICS BE LIABLE FOR ANY
+ * SPECIAL, INCIDENTAL, INDIRECT OR CONSEQUENTIAL DAMAGES OF ANY KIND,
+ * OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+ * WHETHER OR NOT ADVISED OF THE POSSIBILITY OF DAMAGE, AND ON ANY THEORY OF
+ * LIABILITY, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE
+ * OF THIS SOFTWARE.
+ */
+
+//! Release throughput benchmark harness for `TiffPipeline` codecs (`None`, `PackBits`, `LZW`,
+//! `CCITT G4`, `Predictor 2`, `Predictor 3`).
+
+use std::hint::black_box;
+use std::time::Instant;
+
+use tiff_codecs::TiffPipeline;
+use tiff_core::tags::{
+    COMPRESSION_CCITTFAX4, COMPRESSION_LZW, COMPRESSION_NONE, COMPRESSION_PACKBITS,
+    PHOTOMETRIC_MINISWHITE, PHOTOMETRIC_RGB, PLANARCONFIG_CONTIG, PREDICTOR_FLOATINGPOINT,
+    PREDICTOR_HORIZONTAL, PREDICTOR_NONE, SAMPLEFORMAT_IEEEFP, SAMPLEFORMAT_UINT,
+    TIFFTAG_BITSPERSAMPLE, TIFFTAG_COMPRESSION, TIFFTAG_IMAGELENGTH, TIFFTAG_IMAGEWIDTH,
+    TIFFTAG_PHOTOMETRIC, TIFFTAG_PLANARCONFIG, TIFFTAG_PREDICTOR, TIFFTAG_ROWSPERSTRIP,
+    TIFFTAG_SAMPLEFORMAT, TIFFTAG_SAMPLESPERPIXEL,
+};
+use tiff_io::directory::TiffDocument;
+use tiff_io::stream::MemoryIo;
+use tiff_io::tag_value::TagValue;
+
+fn doc_to_vec(mut doc: TiffDocument) -> Vec<u8> {
+    let n = doc.io_size().expect("io size") as usize;
+    let mut out = vec![0_u8; n];
+    if n > 0 {
+        doc.read_raw_at(0, &mut out).expect("read mem doc");
+    }
+    out
+}
+
+fn gen_rgb8(w: usize, h: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            let block = ((x / 8) + (y / 4)) & 0xFF;
+            let smooth = ((x * 2 + y * 3) / 4) & 0xFF;
+            out.push(if (x & 3) < 2 { block as u8 } else { smooth as u8 });
+            out.push(((smooth.wrapping_add(x / 16)) & 0xFF) as u8);
+            out.push(((block ^ (y / 8)) & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+fn gen_bilevel(w: usize, h: usize) -> Vec<u8> {
+    let rb = w.div_ceil(8);
+    let mut out = Vec::with_capacity(rb * h);
+    for y in 0..h {
+        for xb in 0..rb {
+            let mut b = 0_u8;
+            for bit in 0..8 {
+                let x = xb * 8 + bit;
+                if x < w && (((x / 17) + (y / 11)) % 5 == 0 || ((x / 5) ^ (y / 7)) & 7 == 0) {
+                    b |= 0x80 >> bit;
+                }
+            }
+            out.push(b);
+        }
+    }
+    out
+}
+
+fn gen_rgb_f32(w: usize, h: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(w * h * 3 * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let fx = (x as f32) * 0.0125 + 1.0;
+            let fy = (y as f32) * 0.025 + 0.5;
+            out.extend_from_slice(&(fx + fy * 0.5).to_ne_bytes());
+            out.extend_from_slice(&(fx * 0.75 + fy).to_ne_bytes());
+            out.extend_from_slice(&(fy * 1.25 - fx * 0.1).to_ne_bytes());
+        }
+    }
+    out
+}
+
+struct BenchSpec<'a> {
+    label: &'a str,
+    w: u32,
+    h: u32,
+    bps: u16,
+    spp: u16,
+    photo: u16,
+    sf: u16,
+    comp: u16,
+    pred: u16,
+    rps: u32,
+    iters: usize,
+    pixels: Vec<u8>,
+}
+
+fn encode_once(spec: &BenchSpec<'_>) -> Vec<u8> {
+    let io = Box::new(MemoryIo::new("bench"));
+    let mut pipe = TiffPipeline::create(io, "wl").expect("create bench pipe");
+    pipe.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![spec.w])).unwrap();
+    pipe.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![spec.h])).unwrap();
+    pipe.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![spec.bps])).unwrap();
+    pipe.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![spec.spp])).unwrap();
+    pipe.set_field(TIFFTAG_PHOTOMETRIC, TagValue::Short(vec![spec.photo])).unwrap();
+    pipe.set_field(TIFFTAG_SAMPLEFORMAT, TagValue::Short(vec![spec.sf])).unwrap();
+    pipe.set_field(TIFFTAG_PLANARCONFIG, TagValue::Short(vec![PLANARCONFIG_CONTIG])).unwrap();
+    pipe.set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![spec.comp])).unwrap();
+    if spec.pred != PREDICTOR_NONE {
+        pipe.set_field(TIFFTAG_PREDICTOR, TagValue::Short(vec![spec.pred])).unwrap();
+    }
+    pipe.set_field(TIFFTAG_ROWSPERSTRIP, TagValue::Long(vec![spec.rps])).unwrap();
+
+    let n_strips = pipe.number_of_strips().unwrap();
+    let strip_bytes = pipe.strip_size64().unwrap() as usize;
+    for s in 0..n_strips {
+        let start = (s as usize) * strip_bytes;
+        let end = (start + strip_bytes).min(spec.pixels.len());
+        pipe.write_encoded_strip(s, &spec.pixels[start..end]).unwrap();
+    }
+    pipe.write_directory().unwrap();
+    doc_to_vec(pipe.into_document())
+}
+
+fn decode_once(encoded: &[u8], decode_buf: &mut [u8]) {
+    let io = Box::new(MemoryIo::read_only(encoded.to_vec(), "bench_r"));
+    let mut pipe = TiffPipeline::open(io, "r").expect("open bench pipe");
+    let n_strips = pipe.number_of_strips().unwrap();
+    let strip_bytes = pipe.strip_size64().unwrap() as usize;
+    for s in 0..n_strips {
+        let start = (s as usize) * strip_bytes;
+        let end = (start + strip_bytes).min(decode_buf.len());
+        let n = pipe.read_encoded_strip(s, &mut decode_buf[start..end]).unwrap();
+        black_box(n);
+    }
+}
+
+fn run_bench(spec: &BenchSpec<'_>) {
+    // Warmup
+    let encoded = encode_once(spec);
+    let mut dec_buf = vec![0_u8; spec.pixels.len()];
+    decode_once(&encoded, &mut dec_buf);
+    assert_eq!(dec_buf, spec.pixels, "parity failure for {}", spec.label);
+
+    let total_mb = (spec.pixels.len() as f64 * spec.iters as f64) / (1024.0 * 1024.0);
+
+    let t0 = Instant::now();
+    for _ in 0..spec.iters {
+        black_box(encode_once(spec));
+    }
+    let enc_s = t0.elapsed().as_secs_f64();
+
+    let t1 = Instant::now();
+    for _ in 0..spec.iters {
+        decode_once(&encoded, &mut dec_buf);
+    }
+    let dec_s = t1.elapsed().as_secs_f64();
+
+    println!(
+        "{}|{:.2}|{:.2}|{}",
+        spec.label,
+        total_mb / enc_s,
+        total_mb / dec_s,
+        encoded.len()
+    );
+}
+
+fn main() {
+    let rgb = gen_rgb8(1024, 512);
+    let bw = gen_bilevel(2048, 1024);
+    let f32s = gen_rgb_f32(512, 512);
+
+    let specs = [
+        BenchSpec {
+            label: "None",
+            w: 1024,
+            h: 512,
+            bps: 8,
+            spp: 3,
+            photo: PHOTOMETRIC_RGB,
+            sf: SAMPLEFORMAT_UINT,
+            comp: COMPRESSION_NONE,
+            pred: PREDICTOR_NONE,
+            rps: 64,
+            iters: 30,
+            pixels: rgb.clone(),
+        },
+        BenchSpec {
+            label: "PackBits",
+            w: 1024,
+            h: 512,
+            bps: 8,
+            spp: 3,
+            photo: PHOTOMETRIC_RGB,
+            sf: SAMPLEFORMAT_UINT,
+            comp: COMPRESSION_PACKBITS,
+            pred: PREDICTOR_NONE,
+            rps: 64,
+            iters: 30,
+            pixels: rgb.clone(),
+        },
+        BenchSpec {
+            label: "LZW",
+            w: 1024,
+            h: 512,
+            bps: 8,
+            spp: 3,
+            photo: PHOTOMETRIC_RGB,
+            sf: SAMPLEFORMAT_UINT,
+            comp: COMPRESSION_LZW,
+            pred: PREDICTOR_NONE,
+            rps: 64,
+            iters: 20,
+            pixels: rgb.clone(),
+        },
+        BenchSpec {
+            label: "CCITT G4",
+            w: 2048,
+            h: 1024,
+            bps: 1,
+            spp: 1,
+            photo: PHOTOMETRIC_MINISWHITE,
+            sf: SAMPLEFORMAT_UINT,
+            comp: COMPRESSION_CCITTFAX4,
+            pred: PREDICTOR_NONE,
+            rps: 128,
+            iters: 40,
+            pixels: bw,
+        },
+        BenchSpec {
+            label: "Predictor 2 (LZW)",
+            w: 1024,
+            h: 512,
+            bps: 8,
+            spp: 3,
+            photo: PHOTOMETRIC_RGB,
+            sf: SAMPLEFORMAT_UINT,
+            comp: COMPRESSION_LZW,
+            pred: PREDICTOR_HORIZONTAL,
+            rps: 64,
+            iters: 20,
+            pixels: rgb,
+        },
+        BenchSpec {
+            label: "Predictor 3 (LZW f32)",
+            w: 512,
+            h: 512,
+            bps: 32,
+            spp: 3,
+            photo: PHOTOMETRIC_RGB,
+            sf: SAMPLEFORMAT_IEEEFP,
+            comp: COMPRESSION_LZW,
+            pred: PREDICTOR_FLOATINGPOINT,
+            rps: 64,
+            iters: 15,
+            pixels: f32s,
+        },
+    ];
+
+    for spec in &specs {
+        run_bench(spec);
+    }
+}

@@ -31,10 +31,22 @@ pub mod logluv;
 pub mod lzw;
 pub mod next;
 pub mod packbits;
+pub mod pipeline;
 pub mod pixarlog;
 pub mod predictor;
+pub mod registry;
 pub mod thunderscan;
 pub mod zlib_raw;
+
+pub use codec::{ChunkInfo, CodecHooksAdapter, CompressionBombGuard, CompressionCodec};
+pub use dump::DumpCodec;
+pub use lzw::LzwCodec;
+pub use packbits::PackBitsCodec;
+pub use pipeline::TiffPipeline;
+pub use predictor::{PredictorContext, PredictorKind};
+pub use registry::{
+    CcittCodec, CodecRegistry, NextCodec, PixarLogCodec, RegistryRef, SgiLogCodec, ThunderScanCodec,
+};
 
 #[cfg(test)]
 mod lib_tests;
