@@ -1082,7 +1082,7 @@ fn test_stage4_pipeline_webp_lerc_and_jbig() {
         for (fill, mode) in [(1_u16, "wl"), (FILLORDER_LSB2MSB, "wb")] {
             let (io, buf) = SharedIo::new_rw();
             let mut pipe = TiffPipeline::create(Box::new(io), mode).unwrap();
-            configure_stripped(&mut pipe, 32, h, 1, 1, PHOTOMETRIC_MINISWHITE, SAMPLEFORMAT_UINT, COMPRESSION_JBIG, 12);
+            configure_stripped(&mut pipe, 32, h, 1, 1, PHOTOMETRIC_MINISWHITE, SAMPLEFORMAT_UINT, COMPRESSION_JBIG, h);
             pipe.set_field(tiff_core::tags::TIFFTAG_FILLORDER, TagValue::Short(vec![fill]))
                 .unwrap();
             write_all_strips(&mut pipe, &bw);

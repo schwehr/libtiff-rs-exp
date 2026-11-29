@@ -94,11 +94,11 @@ mod imp {
     type JbgDataOutFn = unsafe extern "C" fn(*mut u8, usize, *mut c_void);
 
     #[repr(C)]
-    struct JbgEncState {
+    pub(super) struct JbgEncState {
         d: c_int,
         xd: c_ulong,
         yd: c_ulong,
-        yd1: c_ulong,
+        pub(super) yd1: c_ulong,
         planes: c_int,
         dl: c_int,
         dh: c_int,
@@ -184,7 +184,7 @@ mod imp {
     };
 
     extern "C" {
-        fn jbg_enc_init(
+        pub(super) fn jbg_enc_init(
             s: *mut JbgEncState,
             x: c_ulong,
             y: c_ulong,
@@ -193,7 +193,7 @@ mod imp {
             data_out: JbgDataOutFn,
             file: *mut c_void,
         );
-        fn jbg_enc_out(s: *mut JbgEncState);
+        pub(super) fn jbg_enc_out(s: *mut JbgEncState);
         fn jbg_enc_free(s: *mut JbgEncState);
 
         fn jbg_dec_init(s: *mut JbgDecState);
@@ -205,15 +205,16 @@ mod imp {
         fn jbg_dec_getsize(s: *const JbgDecState) -> c_ulong;
         fn jbg_dec_free(s: *mut JbgDecState);
         fn jbg_strerror(errnum: c_int) -> *const c_char;
+        fn jbg_newlen(bie: *mut u8, len: usize) -> c_int;
     }
 
-    struct JbgEncGuard {
-        state: Box<JbgEncState>,
-        initialized: bool,
+    pub(super) struct JbgEncGuard {
+        pub(super) state: Box<JbgEncState>,
+        pub(super) initialized: bool,
     }
 
     impl JbgEncGuard {
-        fn new_uninit() -> Self {
+        pub(super) fn new_uninit() -> Self {
             // SAFETY: `JbgEncState` is an all-zero-valid C POD struct before `jbg_enc_init`.
             let state = Box::new(unsafe { MaybeUninit::<JbgEncState>::zeroed().assume_init() });
             Self {
@@ -336,6 +337,17 @@ mod imp {
         Ok(())
     }
 
+    pub(crate) fn validate_encode_dir(dir: &CodecDirSnapshot) -> TiffResult<()> {
+        validate_dir_layout(dir)?;
+        if dir.is_tiled {
+            return Err(jbig_err("Tiles not supported in JBIG"));
+        }
+        if dir.rows_per_strip < dir.length {
+            return Err(jbig_err("Multistrip images not supported"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_chunk_layout(chunk: &ChunkInfo) -> TiffResult<(c_ulong, c_ulong, usize)> {
         if chunk.width == 0 || chunk.rows == 0 {
             return Err(jbig_err("JBIG width and rows must be non-zero"));
@@ -370,18 +382,7 @@ mod imp {
         Ok((x, y, expected_bytes))
     }
 
-    fn validate_bih_header(raw_input: &[u8], chunk: &ChunkInfo) -> TiffResult<()> {
-        if raw_input.len() < JBIG_BIH_LEN {
-            return Err(jbig_err(format!(
-                "Truncated JBIG BIH header: need at least {JBIG_BIH_LEN} bytes, got {}",
-                raw_input.len()
-            )));
-        }
-        let mut bih = [0_u8; JBIG_BIH_LEN];
-        bih.copy_from_slice(&raw_input[..JBIG_BIH_LEN]);
-        if chunk.fill_order == FILLORDER_MSB2LSB {
-            reverse_bits(&mut bih);
-        }
+    fn validate_bih_header(bih: &[u8], chunk: &ChunkInfo) -> TiffResult<()> {
         let dl = bih[0];
         let d = bih[1];
         let planes = bih[2];
@@ -490,12 +491,29 @@ mod imp {
         guard.check_output(input.len(), expected_bytes as u64)?;
         tracker.check_limit(expected_bytes, JBIG_MODULE)?;
 
-        validate_bih_header(input, chunk)?;
+        if input.len() < JBIG_BIH_LEN {
+            return Err(jbig_err(format!(
+                "Truncated JBIG BIH header: need at least {JBIG_BIH_LEN} bytes, got {}",
+                input.len()
+            )));
+        }
 
         let mut work = tracker.alloc_bytes(input.len() as isize, JBIG_MODULE)?;
         work.copy_from_slice(input);
         if chunk.fill_order == FILLORDER_MSB2LSB {
             reverse_bits(&mut work);
+        }
+
+        // Update BIH height in-place for T.85 `JBG_VLENGTH` + `NEWLEN` streams (`tif_jbig.c` parity)
+        // before running BIH bounds validation.
+        // SAFETY: `work` holds at least `JBIG_BIH_LEN` valid mutable bytes.
+        unsafe {
+            let _ = jbg_newlen(work.as_mut_ptr(), work.len());
+        }
+
+        if let Err(err) = validate_bih_header(&work[..JBIG_BIH_LEN], chunk) {
+            tracker.free_vec_bytes(work);
+            return Err(err);
         }
 
         let mut dec = JbgDecGuard::init();
@@ -525,16 +543,20 @@ mod imp {
                 jbg_dec_getimage(&*dec.state, 0),
             )
         };
-        if actual_w != x || actual_h != y || actual_size != expected_bytes || img_ptr.is_null() {
+        if actual_w != x || actual_h > y || actual_size > expected_bytes || img_ptr.is_null() {
             return Err(jbig_err(format!(
-                "JBIG decoded image size mismatch: got {actual_w}x{actual_h} ({actual_size} bytes), expected {x}x{y} ({expected_bytes} bytes)"
+                "JBIG decoded image size mismatch: got {actual_w}x{actual_h} ({actual_size} bytes), expected at most {x}x{y} ({expected_bytes} bytes)"
             )));
         }
 
-        // SAFETY: `img_ptr` is non-null and holds `actual_size == expected_bytes` decoded bytes
+        // SAFETY: `img_ptr` is non-null and holds `actual_size <= expected_bytes` decoded bytes
         // inside `dec.state` until `dec` is dropped.
-        let decoded = unsafe { std::slice::from_raw_parts(img_ptr, expected_bytes) };
-        out[..expected_bytes].copy_from_slice(decoded);
+        let decoded = unsafe { std::slice::from_raw_parts(img_ptr, actual_size) };
+        out[..actual_size].copy_from_slice(decoded);
+        if actual_size < expected_bytes {
+            // `tif_jbig.c` parity: zero-fill remainder for valid shorter `JBG_EOK` images.
+            out[actual_size..expected_bytes].fill(0);
+        }
         Ok(expected_bytes)
     }
 }
@@ -554,6 +576,10 @@ mod imp {
     }
 
     pub(crate) fn validate_dir_layout(_dir: &CodecDirSnapshot) -> TiffResult<()> {
+        Err(jbig_unsupported())
+    }
+
+    pub(crate) fn validate_encode_dir(_dir: &CodecDirSnapshot) -> TiffResult<()> {
         Err(jbig_unsupported())
     }
 
@@ -663,7 +689,7 @@ impl CompressionCodec for JbigCodec {
     }
 
     fn setup_encode(&mut self, dir: &CodecDirSnapshot) -> TiffResult<()> {
-        imp::validate_dir_layout(dir)
+        imp::validate_encode_dir(dir)
     }
 
     fn pre_decode(&mut self, _sample: u16, dir: &CodecDirSnapshot) -> TiffResult<()> {
