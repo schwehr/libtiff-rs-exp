@@ -111,4 +111,14 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static:+whole-archive=tiff_jpeg_bridge");
     println!("cargo:rustc-link-lib=z");
+    println!("cargo:rustc-link-lib=deflate");
+    println!("cargo:rustc-link-lib=zstd");
+    println!("cargo:rustc-link-lib=lzma");
+    println!("cargo:rustc-link-lib=jpeg");
+    println!("cargo:rustc-link-lib=webp");
+    println!("cargo:rustc-link-lib=Lerc");
+    if env::var_os("CARGO_FEATURE_JBIG").is_some() {
+        println!("cargo:rustc-link-lib=jbig");
+    }
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_JBIG");
 }
