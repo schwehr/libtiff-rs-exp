@@ -71,6 +71,11 @@ fn test_codec_field_val_accessors() {
     let vs32 = CodecFieldVal::U32Slice(vec![4, 1, 0]);
     assert_eq!(vs32.as_u32_slice(), Some(&[4, 1, 0][..]));
     assert_eq!(vs32.as_u16_slice(), None);
+    assert_eq!(vs32.as_u64_slice(), None);
+
+    let vs64 = CodecFieldVal::U64Slice(vec![0x1_0000_0001, 42]);
+    assert_eq!(vs64.as_u64_slice(), Some(&[0x1_0000_0001, 42][..]));
+    assert_eq!(vs64.as_u32_slice(), None);
 
     let vsf32 = CodecFieldVal::F32Slice(vec![1.5, -2.25]);
     assert_eq!(vsf32.as_f32_slice(), Some(&[1.5_f32, -2.25][..]));
@@ -303,5 +308,299 @@ fn test_custom_codec_factory_and_hooks() {
     assert_eq!(
         hooks.vget_field(TIFFTAG_JPEGQUALITY),
         Some(CodecFieldVal::I32(95))
+    );
+
+    let snap = CodecDirSnapshot::default();
+    assert!(hooks.linked_dir_fields(TIFFTAG_JPEGQUALITY, &snap).is_empty());
+    assert!(hooks.pre_write_dir_fields(&snap).is_empty());
+    assert_eq!(hooks.max_compression_ratio(&snap), 0);
+    let hooks_with_opts = factory
+        .create_hooks_with_options(COMPRESSION_JPEG, &OpenOptions::default())
+        .unwrap();
+    assert_eq!(hooks_with_opts.scheme(), COMPRESSION_JPEG);
+    assert!(factory
+        .create_hooks_with_options(COMPRESSION_LZW, &OpenOptions::default())
+        .is_none());
+}
+
+#[test]
+fn test_codec_field_val_tag_value_round_trip_and_hints() {
+    use SetGetFieldType as SG;
+
+    let round_trips = [
+        (CodecFieldVal::U16(9), TagValue::Short(vec![9])),
+        (CodecFieldVal::U32(99), TagValue::Long(vec![99])),
+        (CodecFieldVal::I32(-5), TagValue::SLong(vec![-5])),
+        (
+            CodecFieldVal::U64(0x1_0000_0007),
+            TagValue::Long8(vec![0x1_0000_0007]),
+        ),
+        (CodecFieldVal::F64(3.25), TagValue::Double(vec![3.25])),
+        (
+            CodecFieldVal::Ascii(b"abc\0".to_vec()),
+            TagValue::Ascii(b"abc\0".to_vec()),
+        ),
+        (
+            CodecFieldVal::U16Slice(vec![1, 2]),
+            TagValue::Short(vec![1, 2]),
+        ),
+        (
+            CodecFieldVal::U32Slice(vec![4, 0]),
+            TagValue::Long(vec![4, 0]),
+        ),
+        (
+            CodecFieldVal::U64Slice(vec![10, 0x2_0000_0000]),
+            TagValue::Long8(vec![10, 0x2_0000_0000]),
+        ),
+        (
+            CodecFieldVal::F32Slice(vec![1.5, 2.5]),
+            TagValue::Float(vec![1.5, 2.5]),
+        ),
+        (
+            CodecFieldVal::F64Slice(vec![1.25, 2.5]),
+            TagValue::Double(vec![1.25, 2.5]),
+        ),
+        (
+            CodecFieldVal::Bytes(vec![0xFF, 0xD8]),
+            TagValue::Undefined(vec![0xFF, 0xD8]),
+        ),
+    ];
+    for (cv, tv) in round_trips {
+        assert_eq!(cv.into_tag_value(), tv);
+    }
+
+    // Signed integer hints.
+    for sg in [SG::Int, SG::Sint8, SG::Sint16, SG::Sint32, SG::Sint64] {
+        assert_eq!(
+            CodecFieldVal::from_tag_value(&TagValue::SLong(vec![-7]), Some(sg)),
+            Some(CodecFieldVal::I32(-7))
+        );
+    }
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Double(vec![1.5]), Some(SG::Int)),
+        Some(CodecFieldVal::F64(1.5))
+    );
+
+    // Byte / undefined hints.
+    for sg in [
+        SG::Uint8,
+        SG::C0Uint8,
+        SG::C16Uint8,
+        SG::C32Uint8,
+        SG::C0Sint8,
+        SG::C16Sint8,
+        SG::C32Sint8,
+    ] {
+        assert_eq!(
+            CodecFieldVal::from_tag_value(&TagValue::Byte(vec![1, 2]), Some(sg)),
+            Some(CodecFieldVal::Bytes(vec![1, 2]))
+        );
+        assert_eq!(
+            CodecFieldVal::from_tag_value(&TagValue::Undefined(vec![3]), Some(sg)),
+            Some(CodecFieldVal::Bytes(vec![3]))
+        );
+        assert_eq!(
+            CodecFieldVal::from_tag_value(&TagValue::SByte(vec![-1, 2]), Some(sg)),
+            Some(CodecFieldVal::Bytes(vec![0xFF, 2]))
+        );
+    }
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Short(vec![8]), Some(SG::Uint8)),
+        Some(CodecFieldVal::U16(8))
+    );
+
+    // U16 and U16-slice hints.
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Long(vec![7]), Some(SG::Uint16)),
+        Some(CodecFieldVal::U16(7))
+    );
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Long(vec![1, 2]), Some(SG::Uint16)),
+        Some(CodecFieldVal::U32Slice(vec![1, 2]))
+    );
+    for sg in [
+        SG::Uint16Pair,
+        SG::C0Uint16,
+        SG::C16Uint16,
+        SG::C32Uint16,
+        SG::C0Sint16,
+        SG::C16Sint16,
+        SG::C32Sint16,
+    ] {
+        assert_eq!(
+            CodecFieldVal::from_tag_value(&TagValue::Short(vec![2, 2]), Some(sg)),
+            Some(CodecFieldVal::U16Slice(vec![2, 2]))
+        );
+        assert_eq!(
+            CodecFieldVal::from_tag_value(&TagValue::Byte(vec![5]), Some(sg)),
+            Some(CodecFieldVal::U16Slice(vec![5]))
+        );
+    }
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Ascii(b"z\0".to_vec()), Some(SG::C16Uint16)),
+        Some(CodecFieldVal::Ascii(b"z\0".to_vec()))
+    );
+
+    // U32 and U32-slice hints.
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Short(vec![12]), Some(SG::Uint32)),
+        Some(CodecFieldVal::U32(12))
+    );
+    for sg in [
+        SG::C0Uint32,
+        SG::C16Uint32,
+        SG::C32Uint32,
+        SG::C0Sint32,
+        SG::C16Sint32,
+        SG::C32Sint32,
+    ] {
+        assert_eq!(
+            CodecFieldVal::from_tag_value(&TagValue::Ifd(vec![10, 20]), Some(sg)),
+            Some(CodecFieldVal::U32Slice(vec![10, 20]))
+        );
+        assert_eq!(
+            CodecFieldVal::from_tag_value(&TagValue::Short(vec![6]), Some(sg)),
+            Some(CodecFieldVal::U32Slice(vec![6]))
+        );
+    }
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Ascii(b"x\0".to_vec()), Some(SG::C16Uint32)),
+        Some(CodecFieldVal::Ascii(b"x\0".to_vec()))
+    );
+
+    // U64 / Ifd8 and 64-bit slice hints.
+    for sg in [SG::Uint64, SG::Ifd8] {
+        assert_eq!(
+            CodecFieldVal::from_tag_value(&TagValue::Short(vec![42]), Some(sg)),
+            Some(CodecFieldVal::U64(42))
+        );
+    }
+    for sg in [
+        SG::C0Uint64,
+        SG::C16Uint64,
+        SG::C32Uint64,
+        SG::C0Ifd8,
+        SG::C16Ifd8,
+        SG::C32Ifd8,
+        SG::C0Sint64,
+        SG::C16Sint64,
+        SG::C32Sint64,
+    ] {
+        assert_eq!(
+            CodecFieldVal::from_tag_value(&TagValue::Long8(vec![1, 0x2_0000_0000]), Some(sg)),
+            Some(CodecFieldVal::U64Slice(vec![1, 0x2_0000_0000]))
+        );
+        assert_eq!(
+            CodecFieldVal::from_tag_value(&TagValue::Ifd8(vec![3, 4]), Some(sg)),
+            Some(CodecFieldVal::U64Slice(vec![3, 4]))
+        );
+        assert_eq!(
+            CodecFieldVal::from_tag_value(&TagValue::Long(vec![7, 8]), Some(sg)),
+            Some(CodecFieldVal::U32Slice(vec![7, 8]))
+        );
+        assert_eq!(
+            CodecFieldVal::from_tag_value(&TagValue::Short(vec![9]), Some(sg)),
+            Some(CodecFieldVal::U64Slice(vec![9]))
+        );
+    }
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Ascii(b"w\0".to_vec()), Some(SG::C32Uint64)),
+        Some(CodecFieldVal::Ascii(b"w\0".to_vec()))
+    );
+
+    // Float / Double hints.
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Float(vec![2.25]), Some(SG::Float)),
+        Some(CodecFieldVal::F64(2.25))
+    );
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Rational(vec![(3, 2)]), Some(SG::Double)),
+        Some(CodecFieldVal::F64(1.5))
+    );
+    for sg in [SG::C0Float, SG::C16Float, SG::C32Float] {
+        assert_eq!(
+            CodecFieldVal::from_tag_value(&TagValue::Float(vec![1.0, 2.0]), Some(sg)),
+            Some(CodecFieldVal::F32Slice(vec![1.0, 2.0]))
+        );
+        assert_eq!(
+            CodecFieldVal::from_tag_value(&TagValue::SLong(vec![3]), Some(sg)),
+            Some(CodecFieldVal::F32Slice(vec![3.0]))
+        );
+    }
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Ascii(b"f\0".to_vec()), Some(SG::C16Float)),
+        Some(CodecFieldVal::Ascii(b"f\0".to_vec()))
+    );
+    for sg in [SG::C0Double, SG::C16Double, SG::C32Double] {
+        assert_eq!(
+            CodecFieldVal::from_tag_value(&TagValue::Double(vec![1.25, 2.5]), Some(sg)),
+            Some(CodecFieldVal::F64Slice(vec![1.25, 2.5]))
+        );
+        assert_eq!(
+            CodecFieldVal::from_tag_value(&TagValue::Byte(vec![4]), Some(sg)),
+            Some(CodecFieldVal::F64Slice(vec![4.0]))
+        );
+    }
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Ascii(b"d\0".to_vec()), Some(SG::C32Double)),
+        Some(CodecFieldVal::Ascii(b"d\0".to_vec()))
+    );
+
+    // Ascii, Undefined, and Other hints.
+    for sg in [SG::Ascii, SG::C0Ascii, SG::C16Ascii, SG::C32Ascii] {
+        assert_eq!(
+            CodecFieldVal::from_tag_value(&TagValue::Ascii(b"hi\0".to_vec()), Some(sg)),
+            Some(CodecFieldVal::Ascii(b"hi\0".to_vec()))
+        );
+    }
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Short(vec![1]), Some(SG::Ascii)),
+        Some(CodecFieldVal::U16(1))
+    );
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Short(vec![1]), Some(SG::Undefined)),
+        Some(CodecFieldVal::U16(1))
+    );
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Short(vec![2]), Some(SG::Other)),
+        Some(CodecFieldVal::U16(2))
+    );
+
+    // Unhinted fallback across all TagValue shapes + non-convertible Rational fallback.
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Short(vec![1, 2]), None),
+        Some(CodecFieldVal::U16Slice(vec![1, 2]))
+    );
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Ifd(vec![7]), None),
+        Some(CodecFieldVal::U32(7))
+    );
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Long8(vec![8]), None),
+        Some(CodecFieldVal::U64(8))
+    );
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Ifd8(vec![8, 9]), None),
+        Some(CodecFieldVal::U64Slice(vec![8, 9]))
+    );
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Double(vec![1.5, 2.5]), None),
+        Some(CodecFieldVal::F64Slice(vec![1.5, 2.5]))
+    );
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Float(vec![2.5]), None),
+        Some(CodecFieldVal::F64(2.5))
+    );
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Float(vec![2.5, 3.5]), None),
+        Some(CodecFieldVal::F32Slice(vec![2.5, 3.5]))
+    );
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Byte(vec![1, 2]), None),
+        Some(CodecFieldVal::Bytes(vec![1, 2]))
+    );
+    assert_eq!(
+        CodecFieldVal::from_tag_value(&TagValue::Rational(vec![(1, 2)]), None),
+        None
     );
 }

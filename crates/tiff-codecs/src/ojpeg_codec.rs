@@ -108,6 +108,7 @@ fn parse_u64_field(tag: u32, val: &CodecFieldVal) -> TiffResult<u64> {
 #[allow(clippy::manual_is_multiple_of)]
 fn parse_u64_offsets(tag: u32, val: &CodecFieldVal) -> TiffResult<Vec<u64>> {
     let offs: Vec<u64> = match val {
+        CodecFieldVal::U64Slice(v) => v.clone(),
         CodecFieldVal::U32Slice(v) => v.iter().map(|&x| u64::from(x)).collect(),
         CodecFieldVal::U16Slice(v) => v.iter().map(|&x| u64::from(x)).collect(),
         CodecFieldVal::U64(v) => vec![*v],

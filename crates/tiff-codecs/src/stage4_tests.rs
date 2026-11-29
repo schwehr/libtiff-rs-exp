@@ -56,7 +56,7 @@ use tiff_io::tag_value::TagValue;
 
 use crate::codec::CompressionBombGuard;
 use crate::jpeg_codec::{
-    jpeg_bridge_encode_image, ycbcr_packed_layout, JPEG_ENC_MODE_RGB, JPEG_ENC_MODE_YCBCR_FROM_RGB,
+    jpeg_bridge_encode_image, ycbcr_packed_layout, JPEG_ENC_MODE_YCBCR_FROM_RGB,
 };
 use crate::pipeline::TiffPipeline;
 use crate::registry::CodecRegistry;
@@ -735,13 +735,29 @@ fn test_stage4_pipeline_ojpeg_multistrip_interchange_and_bigtiff() {
     let (w, strip_h) = (16_u32, 16_u32);
     let rgb0 = gen_rgb_gradient(w, strip_h);
     let rgb1: Vec<u8> = rgb0.iter().map(|&b| b.wrapping_add(37)).collect();
+    let to_ycbcr = |rgb: &[u8]| -> Vec<u8> {
+        rgb.chunks_exact(3)
+            .flat_map(|p| {
+                let (r, g, b) = (f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
+                [
+                    (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0.0, 255.0) as u8,
+                    (128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b)
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
+                    (128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b)
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
+                ]
+            })
+            .collect()
+    };
     let j0 = jpeg_bridge_encode_image(
         COMPRESSION_OJPEG,
         &rgb0,
         w,
         strip_h,
         3,
-        JPEG_ENC_MODE_RGB,
+        JPEG_ENC_MODE_YCBCR_FROM_RGB,
         95,
         0,
         1,
@@ -757,7 +773,7 @@ fn test_stage4_pipeline_ojpeg_multistrip_interchange_and_bigtiff() {
         w,
         strip_h,
         3,
-        JPEG_ENC_MODE_RGB,
+        JPEG_ENC_MODE_YCBCR_FROM_RGB,
         95,
         0,
         1,
@@ -795,6 +811,7 @@ fn test_stage4_pipeline_ojpeg_multistrip_interchange_and_bigtiff() {
         }
     }
     wpipe.set_field(TIFFTAG_JPEGPROC, TagValue::Short(vec![JPEGPROC_BASELINE])).unwrap();
+    wpipe.set_field(TIFFTAG_YCBCRSUBSAMPLING, TagValue::Short(vec![1, 1])).unwrap();
     wpipe.set_field(TIFFTAG_JPEGRESTARTINTERVAL, TagValue::Short(vec![2])).unwrap();
     wpipe.set_field(TIFFTAG_JPEGQTABLES, TagValue::Long(q_offs)).unwrap();
     wpipe.set_field(TIFFTAG_JPEGDCTABLES, TagValue::Long(dc_offs)).unwrap();
@@ -802,9 +819,13 @@ fn test_stage4_pipeline_ojpeg_multistrip_interchange_and_bigtiff() {
     wpipe.write_directory().unwrap();
 
     let mut rpipe = TiffPipeline::open(Box::new(SharedIo::read_only(buf)), "r").unwrap();
+    assert_eq!(
+        rpipe.get_field(TIFFTAG_PHOTOMETRIC).and_then(|v| v.as_u16()),
+        Some(PHOTOMETRIC_YCBCR)
+    );
     let dec = read_strips_concat(&mut rpipe);
-    let mut expected = rgb0.clone();
-    expected.extend_from_slice(&rgb1);
+    let mut expected = to_ycbcr(&rgb0);
+    expected.extend_from_slice(&to_ycbcr(&rgb1));
     assert_rmse_bounded(&expected, &dec, 12.0, "OJPEG multi-strip");
 
     // 2. JPEGInterchangeFormat single-strip + scanline OJPEG + BigTIFF >4GiB sparse table offsets

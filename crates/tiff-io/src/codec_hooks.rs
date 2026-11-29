@@ -27,15 +27,16 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use tiff_core::alloc::AllocTracker;
+use tiff_core::alloc::{AllocTracker, OpenOptions};
 use tiff_core::error::{Diagnostic, TiffError, TiffResult};
 use tiff_core::tags::{
     COMPRESSION_NONE, FILLORDER_MSB2LSB, PHOTOMETRIC_MINISBLACK, PLANARCONFIG_CONTIG,
     PREDICTOR_NONE, SAMPLEFORMAT_UINT,
 };
 
-use crate::field::FieldDescriptor;
+use crate::field::{FieldDescriptor, SetGetFieldType};
 use crate::geometry::ImageGeometry;
+use crate::tag_value::TagValue;
 
 #[cfg(test)]
 #[path = "codec_hooks_tests.rs"]
@@ -60,6 +61,8 @@ pub enum CodecFieldVal {
     U16Slice(Vec<u16>),
     /// Slice of 32-bit unsigned values (e.g. `LercParameters`).
     U32Slice(Vec<u32>),
+    /// Slice of 64-bit unsigned values (e.g. BigTIFF `JpegQTables` / `JpegDcTables`).
+    U64Slice(Vec<u64>),
     /// Slice of 32-bit IEEE floating-point values.
     F32Slice(Vec<f32>),
     /// Slice of 64-bit IEEE floating-point values.
@@ -142,6 +145,14 @@ impl CodecFieldVal {
         }
     }
 
+    /// Returns the inner slice if this value is [`Self::U64Slice`].
+    pub fn as_u64_slice(&self) -> Option<&[u64]> {
+        match self {
+            Self::U64Slice(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
     /// Returns the inner slice if this value is [`Self::F32Slice`].
     pub fn as_f32_slice(&self) -> Option<&[f32]> {
         match self {
@@ -163,6 +174,127 @@ impl CodecFieldVal {
         match self {
             Self::Bytes(v) => Some(v.as_slice()),
             _ => None,
+        }
+    }
+
+    /// Converts a [`TagValue`] into a [`CodecFieldVal`] guided by an optional
+    /// [`SetGetFieldType`] hint, falling back to structural matching when the hint is absent or
+    /// incompatible.
+    pub fn from_tag_value(val: &TagValue, sg_hint: Option<SetGetFieldType>) -> Option<Self> {
+        if let Some(sg) = sg_hint {
+            let hinted = match sg {
+                SetGetFieldType::Int
+                | SetGetFieldType::Sint8
+                | SetGetFieldType::Sint16
+                | SetGetFieldType::Sint32
+                | SetGetFieldType::Sint64 => val.as_i32().map(Self::I32),
+                SetGetFieldType::Uint8
+                | SetGetFieldType::C0Uint8
+                | SetGetFieldType::C16Uint8
+                | SetGetFieldType::C32Uint8
+                | SetGetFieldType::C0Sint8
+                | SetGetFieldType::C16Sint8
+                | SetGetFieldType::C32Sint8 => match val {
+                    TagValue::Byte(v) | TagValue::Undefined(v) => Some(Self::Bytes(v.clone())),
+                    TagValue::SByte(v) => {
+                        Some(Self::Bytes(v.iter().map(|&b| b as u8).collect()))
+                    }
+                    _ => None,
+                },
+                SetGetFieldType::Uint16 => val.as_u16().map(Self::U16),
+                SetGetFieldType::Uint16Pair
+                | SetGetFieldType::C0Uint16
+                | SetGetFieldType::C16Uint16
+                | SetGetFieldType::C32Uint16
+                | SetGetFieldType::C0Sint16
+                | SetGetFieldType::C16Sint16
+                | SetGetFieldType::C32Sint16 => match val {
+                    TagValue::Short(v) => Some(Self::U16Slice(v.clone())),
+                    _ => val.as_u16().map(|v| Self::U16Slice(vec![v])),
+                },
+                SetGetFieldType::Uint32 => val.as_u32().map(Self::U32),
+                SetGetFieldType::C0Uint32
+                | SetGetFieldType::C16Uint32
+                | SetGetFieldType::C32Uint32
+                | SetGetFieldType::C0Sint32
+                | SetGetFieldType::C16Sint32
+                | SetGetFieldType::C32Sint32 => match val {
+                    TagValue::Long(v) | TagValue::Ifd(v) => Some(Self::U32Slice(v.clone())),
+                    _ => val.as_u32().map(|v| Self::U32Slice(vec![v])),
+                },
+                SetGetFieldType::Uint64 | SetGetFieldType::Ifd8 => val.as_u64().map(Self::U64),
+                SetGetFieldType::C0Uint64
+                | SetGetFieldType::C16Uint64
+                | SetGetFieldType::C32Uint64
+                | SetGetFieldType::C0Ifd8
+                | SetGetFieldType::C16Ifd8
+                | SetGetFieldType::C32Ifd8
+                | SetGetFieldType::C0Sint64
+                | SetGetFieldType::C16Sint64
+                | SetGetFieldType::C32Sint64 => match val {
+                    TagValue::Long8(v) | TagValue::Ifd8(v) => Some(Self::U64Slice(v.clone())),
+                    TagValue::Long(v) | TagValue::Ifd(v) => Some(Self::U32Slice(v.clone())),
+                    _ => val.as_u64().map(|v| Self::U64Slice(vec![v])),
+                },
+                SetGetFieldType::Float | SetGetFieldType::Double => val.as_f64().map(Self::F64),
+                SetGetFieldType::C0Float
+                | SetGetFieldType::C16Float
+                | SetGetFieldType::C32Float => match val {
+                    TagValue::Float(v) => Some(Self::F32Slice(v.clone())),
+                    _ => val.as_f64().map(|v| Self::F32Slice(vec![v as f32])),
+                },
+                SetGetFieldType::C0Double
+                | SetGetFieldType::C16Double
+                | SetGetFieldType::C32Double => match val {
+                    TagValue::Double(v) => Some(Self::F64Slice(v.clone())),
+                    _ => val.as_f64().map(|v| Self::F64Slice(vec![v])),
+                },
+                SetGetFieldType::Ascii
+                | SetGetFieldType::C0Ascii
+                | SetGetFieldType::C16Ascii
+                | SetGetFieldType::C32Ascii => match val {
+                    TagValue::Ascii(v) => Some(Self::Ascii(v.clone())),
+                    _ => None,
+                },
+                SetGetFieldType::Undefined | SetGetFieldType::Other => None,
+            };
+            if hinted.is_some() {
+                return hinted;
+            }
+        }
+        match val {
+            TagValue::Short(v) if v.len() == 1 => Some(Self::U16(v[0])),
+            TagValue::Short(v) => Some(Self::U16Slice(v.clone())),
+            TagValue::Long(v) | TagValue::Ifd(v) if v.len() == 1 => Some(Self::U32(v[0])),
+            TagValue::Long(v) | TagValue::Ifd(v) => Some(Self::U32Slice(v.clone())),
+            TagValue::SLong(v) if v.len() == 1 => Some(Self::I32(v[0])),
+            TagValue::Long8(v) | TagValue::Ifd8(v) if v.len() == 1 => Some(Self::U64(v[0])),
+            TagValue::Long8(v) | TagValue::Ifd8(v) => Some(Self::U64Slice(v.clone())),
+            TagValue::Double(v) if v.len() == 1 => Some(Self::F64(v[0])),
+            TagValue::Double(v) => Some(Self::F64Slice(v.clone())),
+            TagValue::Float(v) if v.len() == 1 => Some(Self::F64(f64::from(v[0]))),
+            TagValue::Float(v) => Some(Self::F32Slice(v.clone())),
+            TagValue::Ascii(v) => Some(Self::Ascii(v.clone())),
+            TagValue::Byte(v) | TagValue::Undefined(v) => Some(Self::Bytes(v.clone())),
+            _ => None,
+        }
+    }
+
+    /// Converts this codec field value into its canonical [`TagValue`] representation.
+    pub fn into_tag_value(self) -> TagValue {
+        match self {
+            Self::U16(v) => TagValue::Short(vec![v]),
+            Self::U32(v) => TagValue::Long(vec![v]),
+            Self::I32(v) => TagValue::SLong(vec![v]),
+            Self::U64(v) => TagValue::Long8(vec![v]),
+            Self::F64(v) => TagValue::Double(vec![v]),
+            Self::Ascii(v) => TagValue::Ascii(v),
+            Self::U16Slice(v) => TagValue::Short(v),
+            Self::U32Slice(v) => TagValue::Long(v),
+            Self::U64Slice(v) => TagValue::Long8(v),
+            Self::F32Slice(v) => TagValue::Float(v),
+            Self::F64Slice(v) => TagValue::Double(v),
+            Self::Bytes(v) => TagValue::Undefined(v),
         }
     }
 }
@@ -490,6 +622,24 @@ pub trait CodecHooks: Send + 'static {
         &[]
     }
 
+    /// Returns linked directory `(tag, value)` updates to persist after a codec/pseudo-tag
+    /// `vset_field` succeeds (e.g. LERC pseudo-tags syncing `TIFFTAG_LERC_PARAMETERS`).
+    fn linked_dir_fields(&self, _tag: u32, _dir: &CodecDirSnapshot) -> Vec<(u32, TagValue)> {
+        Vec::new()
+    }
+
+    /// Returns directory `(tag, value)` updates to persist before pre-write codec
+    /// `fixup_tags_with_io` runs when encoding/writing a directory.
+    fn pre_write_dir_fields(&self, _dir: &CodecDirSnapshot) -> Vec<(u32, TagValue)> {
+        Vec::new()
+    }
+
+    /// Returns an upper bound on compression expansion ratio for buffer sizing
+    /// (`TIFFGetMaxCompressionRatio`), or `0` when codec-unspecified.
+    fn max_compression_ratio(&self, _dir: &CodecDirSnapshot) -> u64 {
+        0
+    }
+
     /// Returns `true` if the codec upsamples subsampled output (e.g. JPEG `JPEGCOLORMODE_RGB`),
     /// causing scanline/strip/tile sizes to reflect unpacked RGB bytes (`TIFFIsUpSampled`).
     fn is_upsampled(&self) -> bool {
@@ -511,6 +661,15 @@ pub trait CodecHooks: Send + 'static {
 pub trait CodecFactory: Send + Sync {
     /// Creates a fresh [`CodecHooks`] state object for `scheme`, if supported.
     fn create_hooks(&self, scheme: u16) -> Option<Box<dyn CodecHooks>>;
+
+    /// Creates a fresh [`CodecHooks`] state object for `scheme` configured with `options`.
+    fn create_hooks_with_options(
+        &self,
+        scheme: u16,
+        _options: &OpenOptions,
+    ) -> Option<Box<dyn CodecHooks>> {
+        self.create_hooks(scheme)
+    }
 
     /// Queries metadata for `scheme` (`TIFFFindCODEC`).
     fn find_codec(&self, scheme: u16) -> Option<CodecInfo>;

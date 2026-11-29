@@ -514,6 +514,7 @@ impl TiffPipeline {
             CodecFieldVal::Ascii(v) => TagValue::Ascii(v),
             CodecFieldVal::U16Slice(v) => TagValue::Short(v),
             CodecFieldVal::U32Slice(v) => TagValue::Long(v),
+            CodecFieldVal::U64Slice(v) => TagValue::Long8(v),
             CodecFieldVal::F32Slice(v) => TagValue::Float(v),
             CodecFieldVal::F64Slice(v) => TagValue::Double(v),
             CodecFieldVal::Bytes(v) => TagValue::Undefined(v),

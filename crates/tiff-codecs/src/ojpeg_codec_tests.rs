@@ -597,10 +597,77 @@ fn test_ojpeg_interchange_format_gray_ycbcr_cmyk_separate_and_pipeline() {
     let mut tr = AllocTracker::default();
     let (w, h) = (16_u32, 16_u32);
 
-    // 1. Real TIFF file with OJPEG IFD parsed by TiffDocument + decoded through TiffPipeline
+    // 1. Real TIFF file with OJPEG IFD parsed by TiffDocument + decoded through TiffPipeline.
+    // Upstream tif_dirread.c coerces 3-spp PHOTOMETRIC_RGB in OJPEG to PHOTOMETRIC_YCBCR.
     let rgb: Vec<u8> = (0..(w * h * 3))
         .map(|i| ((i * 9 + 40) % 180 + 32) as u8)
         .collect();
+    let expected_ycbcr: Vec<u8> = rgb
+        .chunks_exact(3)
+        .flat_map(|p| {
+            let (r, g, b) = (f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
+            [
+                (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0.0, 255.0) as u8,
+                (128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b)
+                    .round()
+                    .clamp(0.0, 255.0) as u8,
+                (128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b)
+                    .round()
+                    .clamp(0.0, 255.0) as u8,
+            ]
+        })
+        .collect();
+    let full_ycbcr_jfif = jpeg_bridge_encode_image(
+        COMPRESSION_OJPEG,
+        &rgb,
+        w,
+        h,
+        3,
+        JPEG_ENC_MODE_YCBCR_FROM_RGB,
+        95,
+        0,
+        1,
+        1,
+        0,
+        -1,
+        0,
+    )
+    .unwrap();
+    let tiff_bytes = build_ojpeg_tiff_file(w, h, 3, PHOTOMETRIC_RGB, full_ycbcr_jfif.as_slice());
+
+    let doc_check = TiffDocument::open_with_options(
+        Box::new(MemoryIo::read_only(tiff_bytes.clone(), "ojpeg_ifd")),
+        "r",
+        OpenOptions::default(),
+        std::sync::Arc::new(tiff_io::stream::NoopDiagnosticHandler),
+        None,
+    )
+    .unwrap();
+    assert_eq!(doc_check.codec_snapshot().compression, COMPRESSION_OJPEG);
+    assert_eq!(doc_check.codec_snapshot().photometric, PHOTOMETRIC_YCBCR);
+
+    let reg = CodecRegistry::new();
+    reg.register_codec(Box::new(OjpegCodec::new()));
+    let mut pipe = TiffPipeline::open_with_options(
+        Box::new(MemoryIo::read_only(tiff_bytes, "ojpeg_pipe")),
+        "r",
+        OpenOptions::default(),
+        std::sync::Arc::new(tiff_io::stream::NoopDiagnosticHandler),
+        reg,
+    )
+    .unwrap();
+    assert_eq!(
+        pipe.get_field(TIFFTAG_PHOTOMETRIC).and_then(|v| v.as_u16()),
+        Some(PHOTOMETRIC_YCBCR)
+    );
+    let mut pipe_out = vec![0_u8; expected_ycbcr.len()];
+    assert_eq!(
+        pipe.read_encoded_strip(0, &mut pipe_out).unwrap(),
+        expected_ycbcr.len()
+    );
+    assert_max_diff(&expected_ycbcr, &pipe_out, 24);
+
+    // 2. JPEGInterchangeFormat preamble-only (with SOS omitted + patched height < full image length)
     let full_rgb_jfif = jpeg_bridge_encode_image(
         COMPRESSION_OJPEG,
         &rgb,
@@ -617,33 +684,6 @@ fn test_ojpeg_interchange_format_gray_ycbcr_cmyk_separate_and_pipeline() {
         0,
     )
     .unwrap();
-    let tiff_bytes = build_ojpeg_tiff_file(w, h, 3, PHOTOMETRIC_RGB, full_rgb_jfif.as_slice());
-
-    let doc_check = TiffDocument::open_with_options(
-        Box::new(MemoryIo::read_only(tiff_bytes.clone(), "ojpeg_ifd")),
-        "r",
-        OpenOptions::default(),
-        std::sync::Arc::new(tiff_io::stream::NoopDiagnosticHandler),
-        None,
-    )
-    .unwrap();
-    assert_eq!(doc_check.codec_snapshot().compression, COMPRESSION_OJPEG);
-
-    let reg = CodecRegistry::new();
-    reg.register_codec(Box::new(OjpegCodec::new()));
-    let mut pipe = TiffPipeline::open_with_options(
-        Box::new(MemoryIo::read_only(tiff_bytes, "ojpeg_pipe")),
-        "r",
-        OpenOptions::default(),
-        std::sync::Arc::new(tiff_io::stream::NoopDiagnosticHandler),
-        reg,
-    )
-    .unwrap();
-    let mut pipe_out = vec![0_u8; rgb.len()];
-    assert_eq!(pipe.read_encoded_strip(0, &mut pipe_out).unwrap(), rgb.len());
-    assert_max_diff(&rgb, &pipe_out, 24);
-
-    // 2. JPEGInterchangeFormat preamble-only (with SOS omitted + patched height < full image length)
     let j_parts = split_jpeg_stream(full_rgb_jfif.as_slice());
     let sos_pos = full_rgb_jfif
         .as_slice()

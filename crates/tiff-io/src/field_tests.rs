@@ -733,7 +733,11 @@ fn test_per_registry_and_global_tag_extenders_reentrant() {
     assert!(old.is_none());
     invoke_tag_extender(&mut reg);
 
-    set_tag_extender(Some(Arc::new(|r| {
+    let test_tid = std::thread::current().id();
+    set_tag_extender(Some(Arc::new(move |r| {
+        if std::thread::current().id() != test_tid {
+            return;
+        }
         // Re-entrantly inspect & clear global extender inside callback (must not deadlock)
         let cur = get_tag_extender();
         assert!(cur.is_some());

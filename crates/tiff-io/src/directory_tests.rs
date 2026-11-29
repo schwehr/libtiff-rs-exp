@@ -23,18 +23,20 @@
  */
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tiff_core::tags::{
-    COMPRESSION_DEFLATE, COMPRESSION_LZW, COMPRESSION_NONE, EXIFTAG_EXIFVERSION,
-    EXIFTAG_EXPOSURETIME, EXTRASAMPLE_UNASSALPHA, FILLORDER_MSB2LSB, GPSTAG_LATITUDE,
-    GPSTAG_LATITUDEREF, ORIENTATION_TOPLEFT, PHOTOMETRIC_PALETTE, PHOTOMETRIC_RGB,
-    PHOTOMETRIC_YCBCR, PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE, PREDICTOR_FLOATINGPOINT,
+    COMPRESSION_DEFLATE, COMPRESSION_JPEG, COMPRESSION_LERC, COMPRESSION_LZW, COMPRESSION_NONE,
+    COMPRESSION_OJPEG, EXIFTAG_EXIFVERSION, EXIFTAG_EXPOSURETIME, EXTRASAMPLE_UNASSALPHA,
+    FILLORDER_MSB2LSB, GPSTAG_LATITUDE, GPSTAG_LATITUDEREF, ORIENTATION_TOPLEFT,
+    PHOTOMETRIC_MINISBLACK, PHOTOMETRIC_PALETTE, PHOTOMETRIC_RGB, PHOTOMETRIC_YCBCR,
+    PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE, PREDICTOR_FLOATINGPOINT, PREDICTOR_HORIZONTAL,
     PREDICTOR_NONE, RESUNIT_INCH, SAMPLEFORMAT_IEEEFP, SAMPLEFORMAT_UINT, TIFFPRINT_STRIPS,
     TIFFTAG_ARTIST, TIFFTAG_BITSPERSAMPLE, TIFFTAG_COMPRESSION, TIFFTAG_DOTRANGE, TIFFTAG_EXIFIFD,
     TIFFTAG_EXTRASAMPLES, TIFFTAG_FILLORDER, TIFFTAG_GPSIFD, TIFFTAG_IMAGEDEPTH,
     TIFFTAG_IMAGEDESCRIPTION, TIFFTAG_IMAGELENGTH, TIFFTAG_IMAGEWIDTH, TIFFTAG_INKSET,
-    TIFFTAG_JPEGQUALITY, TIFFTAG_JPEGTABLES, TIFFTAG_MATTEING, TIFFTAG_MAXSAMPLEVALUE,
+    TIFFTAG_JPEGIFBYTECOUNT, TIFFTAG_JPEGIFOFFSET, TIFFTAG_JPEGQUALITY, TIFFTAG_JPEGTABLES,
+    TIFFTAG_LERC_PARAMETERS, TIFFTAG_LERC_VERSION, TIFFTAG_MATTEING, TIFFTAG_MAXSAMPLEVALUE,
     TIFFTAG_MINSAMPLEVALUE, TIFFTAG_NUMBEROFINKS, TIFFTAG_ORIENTATION, TIFFTAG_PHOTOMETRIC,
     TIFFTAG_PLANARCONFIG, TIFFTAG_PREDICTOR, TIFFTAG_REFERENCEBLACKWHITE, TIFFTAG_RESOLUTIONUNIT,
     TIFFTAG_ROWSPERSTRIP, TIFFTAG_SAMPLEFORMAT, TIFFTAG_SAMPLESPERPIXEL, TIFFTAG_SOFTWARE,
@@ -47,7 +49,7 @@ use tiff_core::tags::{
 
 use super::*;
 use crate::codec_hooks::{CodecFactory, CodecFieldVal, CodecHooks, CodecInfo, CodecIoContext};
-use crate::field::{set_tag_extender, FieldInfo, TagExtender, FIELD_IGNORE};
+use crate::field::{set_tag_extender, FieldInfo, SetGetFieldType, TagExtender, FIELD_IGNORE};
 use crate::stream::{ClientCallbackIo, MemoryIo, SeekOrigin, VecDiagnosticHandler};
 
 use crate::GLOBAL_EXTENDER_TEST_MUTEX;
@@ -2831,6 +2833,7 @@ fn test_directory_remaining_coverage_gaps() {
         name: "RejectPseudo".into(),
     }]).unwrap();
     assert!(pr_doc.set_field(65980, TagValue::Long8(vec![1, 2])).is_err());
+    assert!(pr_doc.set_field(65980, TagValue::Rational(vec![(1, 2)])).is_err());
     assert!(pr_doc.set_field(65980, TagValue::Short(vec![1])).is_err());
     pr_doc.set_field(66_000, TagValue::Short(vec![7])).unwrap();
     pr_doc.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8])).unwrap();
@@ -2919,12 +2922,12 @@ fn test_directory_remaining_coverage_gaps() {
     bps_dir.set_field(65702, TagValue::Byte(vec![1, 2, 3, 4]), &spp_reg).unwrap();
     bps_dir.set_field(65703, TagValue::Byte(vec![1, 2]), &spp_reg).unwrap();
 
-    // Direct tag_value_to_codec_val branches
-    assert!(matches!(tag_value_to_codec_val(&TagValue::SLong(vec![-9]), Some(SetGetFieldType::Int)), Some(CodecFieldVal::I32(-9))));
-    assert!(matches!(tag_value_to_codec_val(&TagValue::Short(vec![9]), Some(SetGetFieldType::Uint16)), Some(CodecFieldVal::U16(9))));
-    assert!(matches!(tag_value_to_codec_val(&TagValue::Long(vec![9]), Some(SetGetFieldType::Uint32)), Some(CodecFieldVal::U32(9))));
-    assert!(matches!(tag_value_to_codec_val(&TagValue::Double(vec![9.5]), Some(SetGetFieldType::Double)), Some(CodecFieldVal::F64(9.5))));
-    assert!(matches!(tag_value_to_codec_val(&TagValue::Long(vec![1, 2]), None), Some(CodecFieldVal::U32Slice(_))));
+    // Direct CodecFieldVal::from_tag_value branches
+    assert!(matches!(CodecFieldVal::from_tag_value(&TagValue::SLong(vec![-9]), Some(SetGetFieldType::Int)), Some(CodecFieldVal::I32(-9))));
+    assert!(matches!(CodecFieldVal::from_tag_value(&TagValue::Short(vec![9]), Some(SetGetFieldType::Uint16)), Some(CodecFieldVal::U16(9))));
+    assert!(matches!(CodecFieldVal::from_tag_value(&TagValue::Long(vec![9]), Some(SetGetFieldType::Uint32)), Some(CodecFieldVal::U32(9))));
+    assert!(matches!(CodecFieldVal::from_tag_value(&TagValue::Double(vec![9.5]), Some(SetGetFieldType::Double)), Some(CodecFieldVal::F64(9.5))));
+    assert!(matches!(CodecFieldVal::from_tag_value(&TagValue::Long(vec![1, 2]), None), Some(CodecFieldVal::U32Slice(_))));
 
     // Lazy 'rD' unset_field clearing strile loc + 'rD' single-strip missing bytecounts chop skip
     let mut r_def_bytes = MemoryIo::new("rd_chop_skip");
@@ -3379,19 +3382,19 @@ fn test_directory_remaining_coverage_gaps() {
         Some(1)
     );
     assert!(matches!(
-        tag_value_to_codec_val(&TagValue::Double(vec![1.5]), Some(SetGetFieldType::Int)),
+        CodecFieldVal::from_tag_value(&TagValue::Double(vec![1.5]), Some(SetGetFieldType::Int)),
         Some(CodecFieldVal::F64(_))
     ));
     assert!(matches!(
-        tag_value_to_codec_val(&TagValue::Ascii(b"x\0".to_vec()), Some(SetGetFieldType::Uint32)),
+        CodecFieldVal::from_tag_value(&TagValue::Ascii(b"x\0".to_vec()), Some(SetGetFieldType::Uint32)),
         Some(CodecFieldVal::Ascii(_))
     ));
     assert!(matches!(
-        tag_value_to_codec_val(&TagValue::Ascii(b"y\0".to_vec()), Some(SetGetFieldType::Double)),
+        CodecFieldVal::from_tag_value(&TagValue::Ascii(b"y\0".to_vec()), Some(SetGetFieldType::Double)),
         Some(CodecFieldVal::Ascii(_))
     ));
     assert!(matches!(
-        tag_value_to_codec_val(&TagValue::Ifd(vec![10, 20]), None),
+        CodecFieldVal::from_tag_value(&TagValue::Ifd(vec![10, 20]), None),
         Some(CodecFieldVal::U32Slice(_))
     ));
     assert!(!bps_dir.unset_field(TIFFTAG_STRIPOFFSETS));
@@ -4206,5 +4209,630 @@ fn test_stage3_set_strile_and_write_strile_data() {
     );
     tiled_rw.write_directory().unwrap();
     assert_eq!(tiled_rw.tracker().current_cumulated(), 0);
+}
+
+#[test]
+fn test_bug057_r_plus_load_preserves_jpeg_tables_read_mode() {
+    struct JpegReadModeHooks {
+        modes: Arc<Mutex<Vec<bool>>>,
+    }
+    impl CodecHooks for JpegReadModeHooks {
+        fn scheme(&self) -> u16 {
+            COMPRESSION_JPEG
+        }
+        fn name(&self) -> &str {
+            "MockJpegReadMode"
+        }
+        fn fixup_tags_with_io(
+            &mut self,
+            dir: &mut CodecDirSnapshot,
+            _io: &mut dyn CodecIoContext,
+        ) -> TiffResult<()> {
+            self.modes.lock().unwrap().push(dir.read_mode);
+            if !dir.read_mode {
+                dir.jpeg_tables = Some(vec![0xAA, 0xBB]);
+            }
+            Ok(())
+        }
+    }
+    struct JpegReadModeFactory {
+        modes: Arc<Mutex<Vec<bool>>>,
+    }
+    impl CodecFactory for JpegReadModeFactory {
+        fn create_hooks(&self, scheme: u16) -> Option<Box<dyn CodecHooks>> {
+            (scheme == COMPRESSION_JPEG).then(|| {
+                Box::new(JpegReadModeHooks {
+                    modes: Arc::clone(&self.modes),
+                }) as Box<dyn CodecHooks>
+            })
+        }
+        fn find_codec(&self, _scheme: u16) -> Option<CodecInfo> {
+            None
+        }
+    }
+
+    let modes = Arc::new(Mutex::new(Vec::new()));
+    let factory: Arc<dyn CodecFactory> = Arc::new(JpegReadModeFactory {
+        modes: Arc::clone(&modes),
+    });
+
+    // Build an IFD with JPEGTables on disk first without overwriting them.
+    let hdr = TiffHeader::classic(Endian::Little, 8);
+    let mut trk = AllocTracker::default();
+    let mut seed_io = MemoryIo::new("bug057_seed");
+    hdr.write_to(&mut seed_io).unwrap();
+    ifd::write_ifd(
+        &mut seed_io,
+        &hdr,
+        8,
+        &BTreeMap::from([
+            (TIFFTAG_IMAGEWIDTH as u16, TagValue::Long(vec![8])),
+            (TIFFTAG_IMAGELENGTH as u16, TagValue::Long(vec![8])),
+            (TIFFTAG_COMPRESSION as u16, TagValue::Short(vec![COMPRESSION_JPEG])),
+            (
+                TIFFTAG_JPEGTABLES as u16,
+                TagValue::Undefined(vec![0xFF, 0xD8, 0xFF, 0xD9]),
+            ),
+            (TIFFTAG_STRIPOFFSETS as u16, TagValue::Long(vec![100])),
+            (TIFFTAG_STRIPBYTECOUNTS as u16, TagValue::Long(vec![16])),
+        ]),
+        0,
+        false,
+        &mut trk,
+    )
+    .unwrap();
+    let seed_bytes = seed_io.into_vec();
+
+    // Open in "r+": load_directory_at MUST pass dir.read_mode == true and NOT clobber JPEGTables!
+    let diag_handler = Arc::new(VecDiagnosticHandler::default());
+    let mut doc = TiffDocument::open_with_options(
+        mem_io_with_bytes(seed_bytes),
+        "r+",
+        OpenOptions::default(),
+        Arc::clone(&diag_handler) as Arc<dyn DiagnosticHandler>,
+        Some(Arc::clone(&factory)),
+    )
+    .unwrap();
+    assert_eq!(&*modes.lock().unwrap(), &[true]);
+    assert_eq!(
+        doc.get_field(TIFFTAG_JPEGTABLES).unwrap().as_bytes(),
+        Some(&[0xFF, 0xD8, 0xFF, 0xD9][..])
+    );
+
+    // Verify diagnostic_handler() accessor emits to the attached sink.
+    doc.diagnostic_handler()
+        .emit(&Diagnostic::warning("Bug057Test", "diag accessor check", Vec::new()));
+    assert_eq!(diag_handler.snapshot().len(), 1);
+
+    // Rewrite directory with encode_dirty == true -> fixup_tags_with_io runs with read_mode == false.
+    doc.set_field(TIFFTAG_IMAGEDESCRIPTION, TagValue::from_str("edited"))
+        .unwrap();
+    doc.mark_encode_dirty();
+    doc.rewrite_directory().unwrap();
+    assert_eq!(&*modes.lock().unwrap(), &[true, false]);
+    assert_eq!(
+        doc.get_field(TIFFTAG_JPEGTABLES).unwrap().as_bytes(),
+        Some(&[0xAA, 0xBB][..])
+    );
+
+    // Write a fresh directory in "w" mode -> write_directory invokes fixup_tags_with_io with read_mode == false.
+    modes.lock().unwrap().clear();
+    let mut wdoc = TiffDocument::open_with_options(
+        mem_io_with_bytes(Vec::new()),
+        "w",
+        OpenOptions::default(),
+        Arc::new(NoopDiagnosticHandler),
+        Some(factory),
+    )
+    .unwrap();
+    wdoc.set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![COMPRESSION_JPEG])).unwrap();
+    wdoc.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8])).unwrap();
+    wdoc.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![8])).unwrap();
+    wdoc.set_field(TIFFTAG_JPEGTABLES, TagValue::Undefined(vec![0x11, 0x22])).unwrap();
+    wdoc.set_field(TIFFTAG_STRIPOFFSETS, TagValue::Long(vec![100])).unwrap();
+    wdoc.set_field(TIFFTAG_STRIPBYTECOUNTS, TagValue::Long(vec![16])).unwrap();
+    wdoc.mark_encode_dirty();
+    wdoc.write_directory().unwrap();
+    assert_eq!(&*modes.lock().unwrap(), &[false]);
+}
+
+#[test]
+fn test_codec_hooks_linked_pre_write_options_and_compression_purge() {
+    #[derive(Clone, Copy)]
+    enum LinkCase {
+        Normal,
+        InvalidLinkedTag,
+        FailPreWrite,
+        CommitFailLinkedTag,
+    }
+    struct ExtendedHooks {
+        scheme: u16,
+        link_case: LinkCase,
+        max_single_seen: usize,
+        pre_write_calls: usize,
+        fixup_saw_lerc_params: bool,
+    }
+    impl CodecHooks for ExtendedHooks {
+        fn scheme(&self) -> u16 {
+            self.scheme
+        }
+        fn name(&self) -> &str {
+            "ExtendedMock"
+        }
+        fn as_any(&self) -> Option<&dyn std::any::Any> {
+            Some(self)
+        }
+        fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+            Some(self)
+        }
+        fn codec_fields(&self) -> &'static [crate::field::FieldDescriptor] {
+            if self.scheme == COMPRESSION_LZW {
+                crate::field::codec_fields_for_scheme(COMPRESSION_JPEG)
+            } else {
+                &[]
+            }
+        }
+        fn max_compression_ratio(&self, dir: &CodecDirSnapshot) -> u64 {
+            u64::from(dir.samples_per_pixel) * 128
+        }
+        fn vset_field(&mut self, tag: u32, _val: CodecFieldVal) -> TiffResult<bool> {
+            Ok(matches!(
+                tag,
+                TIFFTAG_COMPRESSION | TIFFTAG_PREDICTOR | TIFFTAG_LERC_VERSION | 65111
+            ))
+        }
+        fn linked_dir_fields(&self, tag: u32, dir: &CodecDirSnapshot) -> Vec<(u32, TagValue)> {
+            if matches!(self.link_case, LinkCase::InvalidLinkedTag) {
+                return vec![(TIFFTAG_PHOTOMETRIC, TagValue::from_str("bad"))];
+            }
+            if matches!(self.link_case, LinkCase::CommitFailLinkedTag) {
+                return vec![(TIFFTAG_STRIPOFFSETS, TagValue::Long(vec![100]))];
+            }
+            match tag {
+                TIFFTAG_LERC_VERSION => vec![
+                    (TIFFTAG_LERC_PARAMETERS, TagValue::Long(vec![4, 0])),
+                    (65991, TagValue::Short(vec![9])),
+                    (65112, TagValue::Short(vec![10])),
+                    (66_002, TagValue::Short(vec![11])),
+                ],
+                TIFFTAG_PREDICTOR => vec![(65113, TagValue::Short(vec![dir.predictor]))],
+                TIFFTAG_COMPRESSION => vec![(65114, TagValue::Short(vec![dir.compression]))],
+                65111 => vec![(TIFFTAG_ROWS_LINK_HELPER_CHECK, TagValue::Short(vec![1]))],
+                _ => Vec::new(),
+            }
+        }
+        fn pre_write_dir_fields(&self, dir: &CodecDirSnapshot) -> Vec<(u32, TagValue)> {
+            if matches!(self.link_case, LinkCase::FailPreWrite) {
+                return vec![(TIFFTAG_BITSPERSAMPLE, TagValue::from_str("invalid"))];
+            }
+            if self.scheme == COMPRESSION_LERC && dir.bits_per_sample == 8 {
+                vec![(TIFFTAG_LERC_PARAMETERS, TagValue::Long(vec![4, 2]))]
+            } else {
+                Vec::new()
+            }
+        }
+        fn fixup_tags_with_io(
+            &mut self,
+            dir: &mut CodecDirSnapshot,
+            _io: &mut dyn CodecIoContext,
+        ) -> TiffResult<()> {
+            self.pre_write_calls += 1;
+            self.fixup_saw_lerc_params = dir.compression == COMPRESSION_LERC;
+            Ok(())
+        }
+    }
+    const TIFFTAG_ROWS_LINK_HELPER_CHECK: u32 = 65115;
+
+    struct ExtendedFactory {
+        link_case: Arc<Mutex<LinkCase>>,
+        max_single_seen: Arc<Mutex<Option<usize>>>,
+    }
+    impl CodecFactory for ExtendedFactory {
+        fn create_hooks(&self, _scheme: u16) -> Option<Box<dyn CodecHooks>> {
+            None
+        }
+        fn create_hooks_with_options(
+            &self,
+            scheme: u16,
+            options: &OpenOptions,
+        ) -> Option<Box<dyn CodecHooks>> {
+            *self.max_single_seen.lock().unwrap() = Some(options.max_single_mem_alloc);
+            if matches!(scheme, COMPRESSION_LERC | COMPRESSION_LZW) {
+                Some(Box::new(ExtendedHooks {
+                    scheme,
+                    link_case: *self.link_case.lock().unwrap(),
+                    max_single_seen: options.max_single_mem_alloc,
+                    pre_write_calls: 0,
+                    fixup_saw_lerc_params: false,
+                }))
+            } else {
+                None
+            }
+        }
+        fn find_codec(&self, _scheme: u16) -> Option<CodecInfo> {
+            None
+        }
+    }
+
+    let link_case = Arc::new(Mutex::new(LinkCase::Normal));
+    let max_single_seen = Arc::new(Mutex::new(None));
+    let factory: Arc<dyn CodecFactory> = Arc::new(ExtendedFactory {
+        link_case: Arc::clone(&link_case),
+        max_single_seen: Arc::clone(&max_single_seen),
+    });
+
+    let opts = OpenOptions {
+        max_single_mem_alloc: 123_456,
+        ..OpenOptions::default()
+    };
+    let mut doc = TiffDocument::open_with_options(
+        mem_io_with_bytes(Vec::new()),
+        "w",
+        opts,
+        Arc::new(NoopDiagnosticHandler),
+        Some(Arc::clone(&factory)),
+    )
+    .unwrap();
+    assert_eq!(*max_single_seen.lock().unwrap(), Some(123_456));
+    assert_eq!(doc.codec_hooks().max_compression_ratio(&doc.codec_snapshot()), 0);
+
+    // Core tags + user custom tag + LZW codec tag + pseudo-tag (> u16::MAX).
+    doc.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8])).unwrap();
+    doc.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![8])).unwrap();
+    doc.set_field(TIFFTAG_IMAGEDESCRIPTION, TagValue::from_str("keep"))
+        .unwrap();
+    doc.set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![COMPRESSION_LZW]))
+        .unwrap();
+    let hooks_ref = doc
+        .codec_hooks()
+        .as_any()
+        .unwrap()
+        .downcast_ref::<ExtendedHooks>()
+        .unwrap();
+    assert_eq!(hooks_ref.max_single_seen, 123_456);
+    assert_eq!(hooks_ref.max_compression_ratio(&doc.codec_snapshot()), 128);
+    assert_eq!(doc.get_field(65114).unwrap().as_u16(), Some(COMPRESSION_LZW));
+
+    doc.set_field(TIFFTAG_PREDICTOR, TagValue::Short(vec![PREDICTOR_HORIZONTAL]))
+        .unwrap();
+    doc.set_field(TIFFTAG_JPEGTABLES, TagValue::Undefined(vec![0xFF, 0xD8]))
+        .unwrap();
+    assert_eq!(doc.get_field(65113).unwrap().as_u16(), Some(PREDICTOR_HORIZONTAL));
+    doc.set_field(65111, TagValue::Short(vec![7])).unwrap();
+    assert_eq!(doc.get_field(TIFFTAG_ROWS_LINK_HELPER_CHECK).unwrap().as_u16(), Some(1));
+
+    // Register & set a pseudo-tag (> u16::MAX) and switch compression to COMPRESSION_LERC.
+    // Pseudo-tags (> u16::MAX) and previous-codec-only fields (Predictor + old_hook_fields JPEGTables) must be purged; core tags stay!
+    doc.merge_field_info(&[FieldInfo {
+        tag: 65991,
+        read_count: 1,
+        write_count: 1,
+        field_type: TiffDataType::Notype,
+        field_bit: FIELD_IGNORE,
+        ok_to_change: true,
+        pass_count: false,
+        name: "LinkedPseudo".into(),
+    }])
+    .unwrap();
+    doc.set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![COMPRESSION_LERC]))
+        .unwrap();
+    assert!(doc.get_field(TIFFTAG_PREDICTOR).is_none());
+    assert!(doc.get_field(TIFFTAG_JPEGTABLES).is_none());
+    assert_eq!(doc.get_field(TIFFTAG_IMAGEWIDTH).unwrap().as_u32(), Some(8));
+    assert_eq!(
+        doc.get_field(TIFFTAG_IMAGEDESCRIPTION).unwrap().as_str(),
+        Some("keep")
+    );
+    assert_eq!(doc.get_field(65111).unwrap().as_u16(), Some(7));
+
+    // Pseudo-tag LERC_VERSION triggers linked_dir_fields -> LERC_PARAMETERS (registered CUSTOM),
+    // pseudo-tag 65991, and unregistered 65112 <= u16::MAX.
+    doc.merge_field_info(&[FieldInfo {
+        tag: 65991,
+        read_count: 1,
+        write_count: 1,
+        field_type: TiffDataType::Notype,
+        field_bit: FIELD_IGNORE,
+        ok_to_change: true,
+        pass_count: false,
+        name: "LinkedPseudo".into(),
+    }])
+    .unwrap();
+    doc.set_field(TIFFTAG_LERC_VERSION, TagValue::Long(vec![4]))
+        .unwrap();
+    assert_eq!(
+        doc.get_field(TIFFTAG_LERC_PARAMETERS).unwrap().as_u32_slice(),
+        Some(&[4, 0][..])
+    );
+    assert!(doc.current_dir().custom_tags().contains(&TIFFTAG_LERC_PARAMETERS));
+    assert_eq!(doc.get_field(65991).unwrap().as_u16(), Some(9));
+    assert_eq!(doc.get_field(65112).unwrap().as_u16(), Some(10));
+    assert_eq!(doc.get_field(66_002).unwrap().as_u16(), Some(11));
+
+    // Switch back to COMPRESSION_NONE -> LERC pseudo-tags (TIFFTAG_LERC_VERSION, 65991, 66_002)
+    // AND LERC codec-only field TIFFTAG_LERC_PARAMETERS (from tags AND custom_tags) are purged!
+    doc.set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![COMPRESSION_NONE]))
+        .unwrap();
+    assert!(doc.get_field(TIFFTAG_LERC_VERSION).is_none());
+    assert!(doc.get_field(65991).is_none());
+    assert!(doc.get_field(66_002).is_none());
+    assert!(doc.get_field(TIFFTAG_LERC_PARAMETERS).is_none());
+    assert!(!doc.current_dir().custom_tags().contains(&TIFFTAG_LERC_PARAMETERS));
+
+    // Switch to LERC again and test checkpoint_directory with encode_dirty == false && dirty == true
+    // runs pre_write_dir_fields WITHOUT running fixup_tags_with_io, then write_directory with encode_dirty == true.
+    doc.set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![COMPRESSION_LERC]))
+        .unwrap();
+    doc.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8])).unwrap();
+    doc.set_field(TIFFTAG_STRIPOFFSETS, TagValue::Long(vec![200])).unwrap();
+    doc.set_field(TIFFTAG_STRIPBYTECOUNTS, TagValue::Long(vec![16])).unwrap();
+    doc.checkpoint_directory().unwrap();
+    assert_eq!(
+        doc.get_field(TIFFTAG_LERC_PARAMETERS).unwrap().as_u32_slice(),
+        Some(&[4, 2][..])
+    );
+    assert_eq!(
+        doc.codec_hooks()
+            .as_any()
+            .unwrap()
+            .downcast_ref::<ExtendedHooks>()
+            .unwrap()
+            .pre_write_calls,
+        0
+    );
+
+    doc.mark_encode_dirty();
+    doc.write_directory().unwrap();
+
+    // Error propagation from linked_dir_fields (registry validation across all 4 vset_field paths,
+    // plus commit_validated_field OOM) & pre_write_dir_fields!
+    *link_case.lock().unwrap() = LinkCase::InvalidLinkedTag;
+    let mut err_doc = TiffDocument::open_with_options(
+        mem_io_with_bytes(Vec::new()),
+        "w",
+        OpenOptions::default(),
+        Arc::new(NoopDiagnosticHandler),
+        Some(Arc::clone(&factory)),
+    )
+    .unwrap();
+    assert!(err_doc
+        .set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![COMPRESSION_LZW]))
+        .is_err());
+
+    *link_case.lock().unwrap() = LinkCase::Normal;
+    let mut err_doc2 = TiffDocument::open_with_options(
+        mem_io_with_bytes(Vec::new()),
+        "w",
+        OpenOptions {
+            max_single_mem_alloc: 4,
+            max_cumulated_mem_alloc: 4,
+            ..OpenOptions::default()
+        },
+        Arc::new(NoopDiagnosticHandler),
+        Some(Arc::clone(&factory)),
+    )
+    .unwrap();
+    err_doc2
+        .set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![COMPRESSION_LZW]))
+        .unwrap();
+    err_doc2
+        .codec_hooks_mut()
+        .as_any_mut()
+        .unwrap()
+        .downcast_mut::<ExtendedHooks>()
+        .unwrap()
+        .link_case = LinkCase::InvalidLinkedTag;
+    assert!(err_doc2
+        .set_field(TIFFTAG_LERC_VERSION, TagValue::Long(vec![4]))
+        .is_err());
+    assert!(err_doc2
+        .set_field(TIFFTAG_PREDICTOR, TagValue::Short(vec![PREDICTOR_HORIZONTAL]))
+        .is_err());
+    assert!(err_doc2.set_field(65111, TagValue::Short(vec![1])).is_err());
+    err_doc2
+        .codec_hooks_mut()
+        .as_any_mut()
+        .unwrap()
+        .downcast_mut::<ExtendedHooks>()
+        .unwrap()
+        .link_case = LinkCase::CommitFailLinkedTag;
+    assert!(err_doc2
+        .set_field(TIFFTAG_LERC_VERSION, TagValue::Long(vec![4]))
+        .is_err());
+
+    *link_case.lock().unwrap() = LinkCase::Normal;
+    let pw_flag = Arc::new(Mutex::new(LinkCase::Normal));
+    let mut pw_doc2 = TiffDocument::open_with_options(
+        mem_io_with_bytes(Vec::new()),
+        "w",
+        OpenOptions::default(),
+        Arc::new(NoopDiagnosticHandler),
+        Some(Arc::new(ExtendedFactory {
+            link_case: Arc::clone(&pw_flag),
+            max_single_seen: Arc::new(Mutex::new(None)),
+        })),
+    )
+    .unwrap();
+    pw_doc2
+        .set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![COMPRESSION_LZW]))
+        .unwrap();
+    pw_doc2
+        .codec_hooks_mut()
+        .as_any_mut()
+        .unwrap()
+        .downcast_mut::<ExtendedHooks>()
+        .unwrap()
+        .link_case = LinkCase::FailPreWrite;
+    pw_doc2.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8])).unwrap();
+    pw_doc2.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![8])).unwrap();
+    pw_doc2.set_field(TIFFTAG_STRIPOFFSETS, TagValue::Long(vec![100])).unwrap();
+    pw_doc2.set_field(TIFFTAG_STRIPBYTECOUNTS, TagValue::Long(vec![8])).unwrap();
+    assert!(pw_doc2.write_directory().is_err());
+}
+
+#[test]
+fn test_validate_post_read_ojpeg_fixups_and_interchange_fallback() {
+    let hdr = TiffHeader::classic(Endian::Little, 8);
+    let mut trk = AllocTracker::default();
+    let mut make_ifd_doc = |tags: BTreeMap<u16, TagValue>| -> Vec<u8> {
+        let mut io = MemoryIo::new("ojpeg_val");
+        hdr.write_to(&mut io).unwrap();
+        ifd::write_ifd(&mut io, &hdr, 8, &tags, 0, false, &mut trk).unwrap();
+        io.into_vec()
+    };
+
+    // 1. RGB -> YCbCr coercion + single-strip SEPARATE -> CONTIG collapse + warnings.
+    let bytes1 = make_ifd_doc(BTreeMap::from([
+        (TIFFTAG_IMAGEWIDTH as u16, TagValue::Long(vec![16])),
+        (TIFFTAG_IMAGELENGTH as u16, TagValue::Long(vec![16])),
+        (TIFFTAG_BITSPERSAMPLE as u16, TagValue::Short(vec![8, 8, 8])),
+        (TIFFTAG_COMPRESSION as u16, TagValue::Short(vec![COMPRESSION_OJPEG])),
+        (TIFFTAG_PHOTOMETRIC as u16, TagValue::Short(vec![PHOTOMETRIC_RGB])),
+        (TIFFTAG_SAMPLESPERPIXEL as u16, TagValue::Short(vec![3])),
+        (TIFFTAG_ROWSPERSTRIP as u16, TagValue::Long(vec![32])),
+        (TIFFTAG_PLANARCONFIG as u16, TagValue::Short(vec![PLANARCONFIG_SEPARATE])),
+        (TIFFTAG_STRIPOFFSETS as u16, TagValue::Long(vec![200])),
+        (TIFFTAG_STRIPBYTECOUNTS as u16, TagValue::Long(vec![64])),
+    ]));
+    let diag1 = Arc::new(VecDiagnosticHandler::default());
+    let doc1 = TiffDocument::open_with_options(
+        mem_io_with_bytes(bytes1),
+        "r",
+        OpenOptions::default(),
+        Arc::clone(&diag1) as Arc<dyn DiagnosticHandler>,
+        None,
+    )
+    .unwrap();
+    assert_eq!(doc1.get_field(TIFFTAG_PHOTOMETRIC).unwrap().as_u16(), Some(PHOTOMETRIC_YCBCR));
+    assert_eq!(doc1.get_field(TIFFTAG_PLANARCONFIG).unwrap().as_u16(), Some(PLANARCONFIG_CONTIG));
+    let w1 = diag1.snapshot();
+    assert!(w1.iter().any(|d| d.fmt.contains("instead of RGB")));
+    assert!(w1.iter().any(|d| d.fmt.contains("instead of chunky")));
+
+    // 2. Missing Photometric (spp=3 -> YCbCr warning) + multi-strip SEPARATE preserved +
+    //    missing StripOffsets & StripByteCounts rescued by JPEGIFOFFSET + JPEGIFBYTECOUNT!
+    let bytes2 = make_ifd_doc(BTreeMap::from([
+        (TIFFTAG_IMAGEWIDTH as u16, TagValue::Long(vec![16])),
+        (TIFFTAG_IMAGELENGTH as u16, TagValue::Long(vec![16])),
+        (TIFFTAG_BITSPERSAMPLE as u16, TagValue::Short(vec![8, 8, 8])),
+        (TIFFTAG_COMPRESSION as u16, TagValue::Short(vec![COMPRESSION_OJPEG])),
+        (TIFFTAG_SAMPLESPERPIXEL as u16, TagValue::Short(vec![3])),
+        (TIFFTAG_ROWSPERSTRIP as u16, TagValue::Long(vec![8])),
+        (TIFFTAG_PLANARCONFIG as u16, TagValue::Short(vec![PLANARCONFIG_SEPARATE])),
+        (TIFFTAG_JPEGIFOFFSET as u16, TagValue::Long(vec![300])),
+        (TIFFTAG_JPEGIFBYTECOUNT as u16, TagValue::Long(vec![128])),
+    ]));
+    let diag2 = Arc::new(VecDiagnosticHandler::default());
+    let doc2 = TiffDocument::open_with_options(
+        mem_io_with_bytes(bytes2),
+        "r",
+        OpenOptions::default(),
+        Arc::clone(&diag2) as Arc<dyn DiagnosticHandler>,
+        None,
+    )
+    .unwrap();
+    assert_eq!(doc2.get_field(TIFFTAG_PHOTOMETRIC).unwrap().as_u16(), Some(PHOTOMETRIC_YCBCR));
+    assert_eq!(
+        doc2.get_field(TIFFTAG_PLANARCONFIG).unwrap().as_u16(),
+        Some(PLANARCONFIG_SEPARATE)
+    );
+    assert_eq!(doc2.get_field(TIFFTAG_STRIPOFFSETS).unwrap().as_u32(), Some(300));
+    assert_eq!(doc2.get_field(TIFFTAG_STRIPBYTECOUNTS).unwrap().as_u32(), Some(128));
+    let w2 = diag2.snapshot();
+    assert!(w2.iter().any(|d| d.fmt.contains("Photometric tag is missing")));
+    assert!(!w2.iter().any(|d| d.fmt.contains("Planarconfig")));
+
+    // 3. StripOffsets present, StripByteCounts missing, JPEGIFOFFSET + JPEGIFBYTECOUNT present.
+    let bytes3 = make_ifd_doc(BTreeMap::from([
+        (TIFFTAG_IMAGEWIDTH as u16, TagValue::Long(vec![16])),
+        (TIFFTAG_IMAGELENGTH as u16, TagValue::Long(vec![16])),
+        (TIFFTAG_BITSPERSAMPLE as u16, TagValue::Short(vec![8])),
+        (TIFFTAG_COMPRESSION as u16, TagValue::Short(vec![COMPRESSION_OJPEG])),
+        (TIFFTAG_PHOTOMETRIC as u16, TagValue::Short(vec![PHOTOMETRIC_MINISBLACK])),
+        (TIFFTAG_SAMPLESPERPIXEL as u16, TagValue::Short(vec![1])),
+        (TIFFTAG_STRIPOFFSETS as u16, TagValue::Long(vec![300])),
+        (TIFFTAG_JPEGIFOFFSET as u16, TagValue::Long(vec![300])),
+        (TIFFTAG_JPEGIFBYTECOUNT as u16, TagValue::Long(vec![99])),
+    ]));
+    let doc3 = TiffDocument::open(mem_io_with_bytes(bytes3), "r").unwrap();
+    assert_eq!(doc3.get_field(TIFFTAG_PHOTOMETRIC).unwrap().as_u16(), Some(PHOTOMETRIC_MINISBLACK));
+    assert_eq!(doc3.get_field(TIFFTAG_STRIPBYTECOUNTS).unwrap().as_u32(), Some(99));
+
+    // 4. Incomplete OJPEG interchange (only JPEGIFOFFSET without JPEGIFBYTECOUNT) still errors
+    //    missing StripOffsets, and valid 3-spp YCbCr stays YCbCr without warning.
+    let bytes_err = make_ifd_doc(BTreeMap::from([
+        (TIFFTAG_IMAGEWIDTH as u16, TagValue::Long(vec![16])),
+        (TIFFTAG_IMAGELENGTH as u16, TagValue::Long(vec![16])),
+        (TIFFTAG_COMPRESSION as u16, TagValue::Short(vec![COMPRESSION_OJPEG])),
+        (TIFFTAG_JPEGIFOFFSET as u16, TagValue::Long(vec![300])),
+    ]));
+    assert!(TiffDocument::open(mem_io_with_bytes(bytes_err), "r").is_err());
+
+    let bytes_ycbcr = make_ifd_doc(BTreeMap::from([
+        (TIFFTAG_IMAGEWIDTH as u16, TagValue::Long(vec![16])),
+        (TIFFTAG_IMAGELENGTH as u16, TagValue::Long(vec![16])),
+        (TIFFTAG_BITSPERSAMPLE as u16, TagValue::Short(vec![8, 8, 8])),
+        (TIFFTAG_COMPRESSION as u16, TagValue::Short(vec![COMPRESSION_OJPEG])),
+        (TIFFTAG_PHOTOMETRIC as u16, TagValue::Short(vec![PHOTOMETRIC_YCBCR])),
+        (TIFFTAG_SAMPLESPERPIXEL as u16, TagValue::Short(vec![3])),
+        (TIFFTAG_STRIPOFFSETS as u16, TagValue::Long(vec![200])),
+        (TIFFTAG_STRIPBYTECOUNTS as u16, TagValue::Long(vec![64])),
+    ]));
+    let diag_y = Arc::new(VecDiagnosticHandler::default());
+    let _doc_y = TiffDocument::open_with_options(
+        mem_io_with_bytes(bytes_ycbcr),
+        "r",
+        OpenOptions::default(),
+        Arc::clone(&diag_y) as Arc<dyn DiagnosticHandler>,
+        None,
+    )
+    .unwrap();
+    assert!(diag_y.snapshot().is_empty());
+
+    // 5. Missing ImageLength after OJPEG interchange StripOffsets reservation cleans up tracker cleanly,
+    //    and exact AllocTracker OOM during set_single_strile_vec cleans up without leaks.
+    let bytes_no_len = make_ifd_doc(BTreeMap::from([
+        (TIFFTAG_IMAGEWIDTH as u16, TagValue::Long(vec![16])),
+        (TIFFTAG_COMPRESSION as u16, TagValue::Short(vec![COMPRESSION_OJPEG])),
+        (TIFFTAG_JPEGIFOFFSET as u16, TagValue::Long(vec![300])),
+        (TIFFTAG_JPEGIFBYTECOUNT as u16, TagValue::Long(vec![128])),
+    ]));
+    assert!(TiffDocument::open(mem_io_with_bytes(bytes_no_len), "r").is_err());
+
+    let oom_bytes = make_ifd_doc(BTreeMap::from([
+        (TIFFTAG_IMAGEWIDTH as u16, TagValue::Long(vec![16])),
+        (TIFFTAG_IMAGELENGTH as u16, TagValue::Long(vec![16])),
+        (TIFFTAG_BITSPERSAMPLE as u16, TagValue::Short(vec![8, 8, 8])),
+        (TIFFTAG_COMPRESSION as u16, TagValue::Short(vec![COMPRESSION_OJPEG])),
+        (TIFFTAG_PHOTOMETRIC as u16, TagValue::Short(vec![PHOTOMETRIC_YCBCR])),
+        (TIFFTAG_SAMPLESPERPIXEL as u16, TagValue::Short(vec![3])),
+        (TIFFTAG_JPEGIFOFFSET as u16, TagValue::Long(vec![300])),
+        (TIFFTAG_JPEGIFBYTECOUNT as u16, TagValue::Long(vec![128])),
+    ]));
+    let ok_doc = TiffDocument::open(mem_io_with_bytes(oom_bytes.clone()), "r").unwrap();
+    let total_tracked = ok_doc.tracker().current_cumulated();
+    assert!(total_tracked >= 16);
+    assert!(TiffDocument::open_with_options(
+        mem_io_with_bytes(oom_bytes.clone()),
+        "r",
+        OpenOptions {
+            max_cumulated_mem_alloc: total_tracked - 9,
+            ..OpenOptions::default()
+        },
+        Arc::new(NoopDiagnosticHandler),
+        None,
+    )
+    .is_err());
+    assert!(TiffDocument::open_with_options(
+        mem_io_with_bytes(oom_bytes),
+        "r",
+        OpenOptions {
+            max_cumulated_mem_alloc: total_tracked - 1,
+            ..OpenOptions::default()
+        },
+        Arc::new(NoopDiagnosticHandler),
+        None,
+    )
+    .is_err());
 }
 

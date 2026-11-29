@@ -36,12 +36,13 @@ use tiff_core::alloc::{AllocTracker, OpenOptions};
 use tiff_core::error::{DiagArg, Diagnostic, TiffError, TiffResult, FMT_IFD_LOOP, FMT_MISSING_TAG};
 use tiff_core::math::{add_64, cast_u64_to_ssize};
 use tiff_core::tags::{
-    TiffDataType, COMPRESSION_NONE, FILLORDER_LSB2MSB, FILLORDER_MSB2LSB, INKSET_CMYK,
-    ORIENTATION_TOPLEFT, PHOTOMETRIC_MINISBLACK, PHOTOMETRIC_PALETTE, PHOTOMETRIC_YCBCR,
-    PLANARCONFIG_CONTIG, PREDICTOR_NONE, RESUNIT_INCH, SAMPLEFORMAT_UINT, THRESHHOLD_BILEVEL,
-    TIFFTAG_BITSPERSAMPLE, TIFFTAG_COMPRESSION, TIFFTAG_DOTRANGE, TIFFTAG_EXTRASAMPLES,
-    TIFFTAG_FILLORDER, TIFFTAG_IMAGEDEPTH, TIFFTAG_IMAGELENGTH, TIFFTAG_IMAGEWIDTH,
-    TIFFTAG_INKSET, TIFFTAG_JPEGTABLES, TIFFTAG_MATTEING, TIFFTAG_MAXSAMPLEVALUE,
+    TiffDataType, COMPRESSION_NONE, COMPRESSION_OJPEG, FILLORDER_LSB2MSB, FILLORDER_MSB2LSB,
+    INKSET_CMYK, ORIENTATION_TOPLEFT, PHOTOMETRIC_MINISBLACK, PHOTOMETRIC_PALETTE, PHOTOMETRIC_RGB,
+    PHOTOMETRIC_YCBCR, PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE, PREDICTOR_NONE, RESUNIT_INCH,
+    SAMPLEFORMAT_UINT, THRESHHOLD_BILEVEL, TIFFTAG_BITSPERSAMPLE, TIFFTAG_COMPRESSION,
+    TIFFTAG_DOTRANGE, TIFFTAG_EXTRASAMPLES, TIFFTAG_FILLORDER, TIFFTAG_IMAGEDEPTH,
+    TIFFTAG_IMAGELENGTH, TIFFTAG_IMAGEWIDTH, TIFFTAG_INKSET, TIFFTAG_JPEGIFBYTECOUNT,
+    TIFFTAG_JPEGIFOFFSET, TIFFTAG_JPEGTABLES, TIFFTAG_MATTEING, TIFFTAG_MAXSAMPLEVALUE,
     TIFFTAG_MINSAMPLEVALUE, TIFFTAG_NUMBEROFINKS, TIFFTAG_ORIENTATION, TIFFTAG_PHOTOMETRIC,
     TIFFTAG_PLANARCONFIG, TIFFTAG_PREDICTOR, TIFFTAG_REFERENCEBLACKWHITE, TIFFTAG_RESOLUTIONUNIT,
     TIFFTAG_ROWSPERSTRIP, TIFFTAG_SAMPLEFORMAT, TIFFTAG_SAMPLESPERPIXEL, TIFFTAG_SMAXSAMPLEVALUE,
@@ -995,71 +996,13 @@ impl TiffDirectory {
     }
 }
 
-fn tag_value_to_codec_val(
-    val: &TagValue,
-    sg_hint: Option<SetGetFieldType>,
-) -> Option<CodecFieldVal> {
-    if let Some(sg) = sg_hint {
-        match sg {
-            SetGetFieldType::Int => {
-                if let Some(v) = val.as_i32() {
-                    return Some(CodecFieldVal::I32(v));
-                }
-            }
-            SetGetFieldType::Uint16 => {
-                if let Some(v) = val.as_u16() {
-                    return Some(CodecFieldVal::U16(v));
-                }
-            }
-            SetGetFieldType::Uint32 => {
-                if let Some(v) = val.as_u32() {
-                    return Some(CodecFieldVal::U32(v));
-                }
-            }
-            SetGetFieldType::Double => {
-                if let Some(v) = val.as_f64() {
-                    return Some(CodecFieldVal::F64(v));
-                }
-            }
-            _ => {}
-        }
-    }
-    match val {
-        TagValue::Short(v) if v.len() == 1 => Some(CodecFieldVal::U16(v[0])),
-        TagValue::Short(v) => Some(CodecFieldVal::U16Slice(v.clone())),
-        TagValue::Long(v) | TagValue::Ifd(v) if v.len() == 1 => Some(CodecFieldVal::U32(v[0])),
-        TagValue::Long(v) | TagValue::Ifd(v) => Some(CodecFieldVal::U32Slice(v.clone())),
-        TagValue::SLong(v) if v.len() == 1 => Some(CodecFieldVal::I32(v[0])),
-        TagValue::Long8(v) | TagValue::Ifd8(v) if v.len() == 1 => Some(CodecFieldVal::U64(v[0])),
-        TagValue::Double(v) if v.len() == 1 => Some(CodecFieldVal::F64(v[0])),
-        TagValue::Double(v) => Some(CodecFieldVal::F64Slice(v.clone())),
-        TagValue::Float(v) if v.len() == 1 => Some(CodecFieldVal::F64(f64::from(v[0]))),
-        TagValue::Float(v) => Some(CodecFieldVal::F32Slice(v.clone())),
-        TagValue::Ascii(v) => Some(CodecFieldVal::Ascii(v.clone())),
-        TagValue::Byte(v) | TagValue::Undefined(v) => Some(CodecFieldVal::Bytes(v.clone())),
-        _ => None,
-    }
-}
-
-fn codec_val_to_tag_value(val: CodecFieldVal) -> TagValue {
-    match val {
-        CodecFieldVal::U16(v) => TagValue::Short(vec![v]),
-        CodecFieldVal::U32(v) => TagValue::Long(vec![v]),
-        CodecFieldVal::I32(v) => TagValue::SLong(vec![v]),
-        CodecFieldVal::U64(v) => TagValue::Long8(vec![v]),
-        CodecFieldVal::F64(v) => TagValue::Double(vec![v]),
-        CodecFieldVal::U16Slice(v) => TagValue::Short(v),
-        CodecFieldVal::U32Slice(v) => TagValue::Long(v),
-        CodecFieldVal::F32Slice(v) => TagValue::Float(v),
-        CodecFieldVal::F64Slice(v) => TagValue::Double(v),
-        CodecFieldVal::Ascii(v) => TagValue::Ascii(v),
-        CodecFieldVal::Bytes(v) => TagValue::Undefined(v),
-    }
-}
-
-fn make_codec_hooks(factory: Option<&Arc<dyn CodecFactory>>, scheme: u16) -> Box<dyn CodecHooks> {
+fn make_codec_hooks(
+    factory: Option<&Arc<dyn CodecFactory>>,
+    scheme: u16,
+    options: &OpenOptions,
+) -> Box<dyn CodecHooks> {
     if let Some(fac) = factory {
-        if let Some(hooks) = fac.create_hooks(scheme) {
+        if let Some(hooks) = fac.create_hooks_with_options(scheme, options) {
             return hooks;
         }
         if let Some(info) = fac.find_codec(scheme) {
@@ -1323,7 +1266,7 @@ impl TiffDocument {
         };
 
         let fill_order = mode.fill_order.as_tag_value();
-        let codec_hooks = make_codec_hooks(codec_factory.as_ref(), COMPRESSION_NONE);
+        let codec_hooks = make_codec_hooks(codec_factory.as_ref(), COMPRESSION_NONE, &options);
         let current_dir = TiffDirectory::new_with_fill_order(fill_order, header.is_big_tiff());
 
         let mut doc = Self {
@@ -1434,6 +1377,11 @@ impl TiffDocument {
     /// Returns the diagnostic sink attached to this document.
     pub fn diag(&self) -> &Arc<dyn DiagnosticHandler> {
         &self.diag
+    }
+
+    /// Returns a trait-object view of the diagnostic sink attached to this document.
+    pub fn diagnostic_handler(&self) -> &dyn DiagnosticHandler {
+        &*self.diag
     }
 
     /// Returns the active [`FieldRegistry`].
@@ -1559,7 +1507,8 @@ impl TiffDocument {
     /// codec state, and per-directory `defer_strile_writing` (`TIFFDefaultDirectory`).
     pub fn default_directory(&mut self) -> TiffResult<()> {
         let staged_reg = self.prepare_main_registry()?;
-        let staged_hooks = make_codec_hooks(self.codec_factory.as_ref(), COMPRESSION_NONE);
+        let staged_hooks =
+            make_codec_hooks(self.codec_factory.as_ref(), COMPRESSION_NONE, &self.options);
         self.codec_hooks.cleanup();
         self.codec_hooks = staged_hooks;
         self.active_custom_registry = None;
@@ -1713,7 +1662,7 @@ impl TiffDocument {
     /// Retrieves a tag value from the current directory or active codec hooks (`TIFFGetField`).
     pub fn get_field(&self, tag: u32) -> Option<Cow<'_, TagValue>> {
         if let Some(codec_val) = self.codec_hooks.vget_field(tag) {
-            return Some(Cow::Owned(codec_val_to_tag_value(codec_val)));
+            return Some(Cow::Owned(codec_val.into_tag_value()));
         }
         if matches!(tag, TIFFTAG_STRIPOFFSETS | TIFFTAG_TILEOFFSETS) {
             if let Some(offs) = self.current_dir.strip_offsets.as_deref() {
@@ -1755,6 +1704,38 @@ impl TiffDocument {
             .map(Cow::Owned)
     }
 
+    fn apply_codec_dir_fields(&mut self, fields: Vec<(u32, TagValue)>) -> TiffResult<()> {
+        for (dir_tag, val) in fields {
+            if let Some(desc) = self.active_registry().field_with_tag(dir_tag).cloned() {
+                let is_pseudo = desc.is_ignored() && desc.field_type == TiffDataType::Notype;
+                if is_pseudo || dir_tag > u32::from(u16::MAX) {
+                    self.current_dir.tags.insert(dir_tag, val);
+                } else {
+                    self.current_dir
+                        .validate_field_candidate(dir_tag, &val, &desc)?;
+                    self.current_dir.commit_validated_field(
+                        dir_tag,
+                        val,
+                        desc.field_bit == FIELD_CUSTOM,
+                        &mut self.tracker,
+                    )?;
+                }
+            } else {
+                self.current_dir.tags.insert(dir_tag, val);
+                if dir_tag <= u32::from(u16::MAX) {
+                    self.current_dir.dirty = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_linked_codec_fields(&mut self, tag: u32) -> TiffResult<()> {
+        let snap = self.codec_snapshot();
+        let linked = self.codec_hooks.linked_dir_fields(tag, &snap);
+        self.apply_codec_dir_fields(linked)
+    }
+
     /// Sets `tag` to `val` on the current directory (`TIFFSetField`), validating type, count,
     /// and codec/pseudo-tag ownership BEFORE switching `CodecHooks` or mutating directory state.
     pub fn set_field(&mut self, tag: u32, val: TagValue) -> TiffResult<()> {
@@ -1776,34 +1757,58 @@ impl TiffDocument {
                 });
             };
             if scheme != self.codec_hooks.scheme() {
-                let new_hooks = make_codec_hooks(self.codec_factory.as_ref(), scheme);
+                let new_hooks = make_codec_hooks(self.codec_factory.as_ref(), scheme, &self.options);
+                let old_scheme = self.codec_hooks.scheme();
+                let old_hook_fields = self.codec_hooks.codec_fields();
+                let core_reg = FieldRegistry::core_tiff();
                 if self.active_custom_registry.is_none() {
                     let mut next_reg = self.prepare_main_registry()?;
                     next_reg.merge_descriptors(codec_fields_for_scheme(scheme));
                     next_reg.merge_descriptors(new_hooks.codec_fields());
                     self.registry = next_reg;
                 }
+                let old_scheme_fields = codec_fields_for_scheme(old_scheme);
+                self.current_dir.tags.retain(|&t, _| {
+                    if t > u32::from(u16::MAX) {
+                        return false;
+                    }
+                    if core_reg.field_with_tag(t).is_some() {
+                        return true;
+                    }
+                    let is_old_codec_field = old_scheme_fields.iter().any(|d| d.tag == t)
+                        || old_hook_fields.iter().any(|d| d.tag == t);
+                    !is_old_codec_field
+                });
+                let retained = &self.current_dir.tags;
+                self.current_dir
+                    .custom_tags
+                    .retain(|t| retained.contains_key(t));
                 self.codec_hooks.cleanup();
                 self.codec_hooks = new_hooks;
             }
+            let mut comp_accepted = false;
             let sg_hint = self.active_registry().field_with_tag(tag).map(|d| d.set_get_type);
-            if let Some(cval) = tag_value_to_codec_val(&val, sg_hint) {
-                self.codec_hooks.vset_field(tag, cval)?;
+            if let Some(cval) = CodecFieldVal::from_tag_value(&val, sg_hint) {
+                comp_accepted = self.codec_hooks.vset_field(tag, cval)?;
             }
             let is_custom_bit = self
                 .active_registry()
                 .field_with_tag(tag)
                 .is_some_and(|d| d.field_bit == FIELD_CUSTOM);
-            return self
-                .current_dir
-                .commit_validated_field(tag, val, is_custom_bit, &mut self.tracker);
+            self.current_dir
+                .commit_validated_field(tag, val, is_custom_bit, &mut self.tracker)?;
+            if comp_accepted {
+                self.apply_linked_codec_fields(tag)?;
+            }
+            return Ok(());
         }
 
         let reg_entry = self.active_registry().field_with_tag(tag).cloned();
         if let Some(desc) = reg_entry {
             let is_pseudo = desc.is_ignored() && desc.field_type == TiffDataType::Notype;
             if is_pseudo || tag > u32::from(u16::MAX) {
-                let Some(cval) = tag_value_to_codec_val(&val, Some(desc.set_get_type)) else {
+                let Some(cval) = CodecFieldVal::from_tag_value(&val, Some(desc.set_get_type))
+                else {
                     return Err(TiffError::InvalidTagValue {
                         tag,
                         message: format!("Unsupported value for pseudo-tag {}", desc.name),
@@ -1811,29 +1816,36 @@ impl TiffDocument {
                 };
                 if self.codec_hooks.vset_field(tag, cval)? {
                     self.current_dir.tags.insert(tag, val);
+                    self.apply_linked_codec_fields(tag)?;
                     return Ok(());
                 }
                 return Err(unknown_tag_error(self.identity.diagnostic_name(), tag));
             }
 
             self.current_dir.validate_field_candidate(tag, &val, &desc)?;
-            if let Some(cval) = tag_value_to_codec_val(&val, Some(desc.set_get_type)) {
-                self.codec_hooks.vset_field(tag, cval)?;
+            let mut codec_accepted = false;
+            if let Some(cval) = CodecFieldVal::from_tag_value(&val, Some(desc.set_get_type)) {
+                codec_accepted = self.codec_hooks.vset_field(tag, cval)?;
             }
-            return self.current_dir.commit_validated_field(
+            self.current_dir.commit_validated_field(
                 tag,
                 val,
                 desc.field_bit == FIELD_CUSTOM,
                 &mut self.tracker,
-            );
+            )?;
+            if codec_accepted {
+                self.apply_linked_codec_fields(tag)?;
+            }
+            return Ok(());
         }
 
-        if let Some(cval) = tag_value_to_codec_val(&val, None) {
+        if let Some(cval) = CodecFieldVal::from_tag_value(&val, None) {
             if self.codec_hooks.vset_field(tag, cval)? {
                 self.current_dir.tags.insert(tag, val);
                 if tag <= u32::from(u16::MAX) {
                     self.current_dir.dirty = true;
                 }
+                self.apply_linked_codec_fields(tag)?;
                 return Ok(());
             }
         }
@@ -1845,7 +1857,11 @@ impl TiffDocument {
     pub fn unset_field(&mut self, tag: u32) -> bool {
         if tag == TIFFTAG_COMPRESSION && self.codec_hooks.scheme() != COMPRESSION_NONE {
             self.codec_hooks.cleanup();
-            self.codec_hooks = make_codec_hooks(self.codec_factory.as_ref(), COMPRESSION_NONE);
+            self.codec_hooks = make_codec_hooks(
+                self.codec_factory.as_ref(),
+                COMPRESSION_NONE,
+                &self.options,
+            );
             if self.active_custom_registry.is_none() {
                 if let Ok(next_reg) = self.prepare_main_registry() {
                     self.registry = next_reg;
@@ -1947,22 +1963,104 @@ impl TiffDocument {
         self.codec_hooks.print_dir(out, flags)
     }
 
+    fn set_single_strile_vec(
+        tracker: &mut AllocTracker,
+        slot: &mut Option<Vec<u64>>,
+        tracked: &mut usize,
+        value: u64,
+    ) -> TiffResult<()> {
+        let mut v = Vec::new();
+        let delta = tracker.try_reserve_vec(&mut v, 1, "TIFFReadDirectory")?;
+        v.push(value);
+        *slot = Some(v);
+        *tracked = delta;
+        Ok(())
+    }
+
+    fn apply_ojpeg_read_fixups(&self, dir: &mut TiffDirectory, length: u32) {
+        if dir.first_u16(TIFFTAG_SAMPLESPERPIXEL, 1) == 3 {
+            match dir.tags.get(&TIFFTAG_PHOTOMETRIC).and_then(TagValue::as_u16) {
+                None => {
+                    self.diag.emit(&Diagnostic::warning(
+                        "TIFFReadDirectory",
+                        "Photometric tag is missing, assuming data is YCbCr",
+                        Vec::new(),
+                    ));
+                    dir.tags
+                        .insert(TIFFTAG_PHOTOMETRIC, TagValue::Short(vec![PHOTOMETRIC_YCBCR]));
+                }
+                Some(PHOTOMETRIC_RGB) => {
+                    self.diag.emit(&Diagnostic::warning(
+                        "TIFFReadDirectory",
+                        "Photometric tag value assumed incorrect, assuming data is YCbCr instead of RGB",
+                        Vec::new(),
+                    ));
+                    dir.tags
+                        .insert(TIFFTAG_PHOTOMETRIC, TagValue::Short(vec![PHOTOMETRIC_YCBCR]));
+                }
+                Some(_) => {}
+            }
+        }
+        if !dir.is_tiled
+            && dir.first_u16(TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG) == PLANARCONFIG_SEPARATE
+        {
+            let rps = dir
+                .tags
+                .get(&TIFFTAG_ROWSPERSTRIP)
+                .and_then(TagValue::as_u32)
+                .unwrap_or(u32::MAX);
+            if rps >= length {
+                self.diag.emit(&Diagnostic::warning(
+                    "TIFFReadDirectory",
+                    "Planarconfig tag value assumed incorrect, assuming data is contig instead of chunky",
+                    Vec::new(),
+                ));
+                dir.tags
+                    .insert(TIFFTAG_PLANARCONFIG, TagValue::Short(vec![PLANARCONFIG_CONTIG]));
+            }
+        }
+    }
+
     fn validate_post_read_image_dir(&mut self, dir: &mut TiffDirectory) -> TiffResult<()> {
         let is_deferred_placeholder = dir
             .strile_offsets_loc
             .as_ref()
             .is_some_and(|l| l.data_type == TiffDataType::Notype && l.count == 0);
 
+        let comp = dir.first_u16(TIFFTAG_COMPRESSION, COMPRESSION_NONE);
+        let ojpeg_if = if comp == COMPRESSION_OJPEG && !dir.is_tiled {
+            match (
+                dir.tags.get(&TIFFTAG_JPEGIFOFFSET).and_then(TagValue::as_u64),
+                dir.tags
+                    .get(&TIFFTAG_JPEGIFBYTECOUNT)
+                    .and_then(TagValue::as_u64),
+            ) {
+                (Some(off), Some(cnt)) => Some((off, cnt)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         let length_opt = dir.tags.get(&TIFFTAG_IMAGELENGTH).and_then(TagValue::as_u32);
         let has_offsets = dir.strile_offsets_loc.is_some() || dir.strip_offsets.is_some();
 
         if !has_offsets {
-            let req_name = if dir.is_tiled {
-                "TileOffsets"
+            if let Some((off, _)) = ojpeg_if {
+                Self::set_single_strile_vec(
+                    &mut self.tracker,
+                    &mut dir.strip_offsets,
+                    &mut dir.strip_offsets_tracked,
+                    off,
+                )?;
             } else {
-                "StripOffsets"
-            };
-            return Err(missing_required_error(req_name));
+                let req_name = if dir.is_tiled {
+                    "TileOffsets"
+                } else {
+                    "StripOffsets"
+                };
+                return Err(missing_required_error(req_name));
+            }
         }
 
         match length_opt {
@@ -1977,7 +2075,11 @@ impl TiffDocument {
                     vec![DiagArg::Str(kind.to_owned())],
                 )));
             }
-            Some(_) => {}
+            Some(length) => {
+                if comp == COMPRESSION_OJPEG {
+                    self.apply_ojpeg_read_fixups(dir, length);
+                }
+            }
         }
 
         if is_deferred_placeholder {
@@ -1987,8 +2089,16 @@ impl TiffDocument {
         let has_bytecounts =
             dir.strile_bytecounts_loc.is_some() || dir.strip_byte_counts.is_some();
         if !has_bytecounts {
+            if let Some((_, cnt)) = ojpeg_if {
+                Self::set_single_strile_vec(
+                    &mut self.tracker,
+                    &mut dir.strip_byte_counts,
+                    &mut dir.strip_byte_counts_tracked,
+                    cnt,
+                )?;
+                return Ok(());
+            }
             let geom = dir.geometry()?;
-            let comp = geom.compression;
             let nstrips = if dir.is_tiled {
                 0
             } else {
@@ -2002,13 +2112,12 @@ impl TiffDocument {
                             "TIFF directory is missing required \"StripByteCounts\" field, calculating from imagelength",
                             Vec::new(),
                         ));
-                        let mut v = Vec::new();
-                        let delta =
-                            self.tracker
-                                .try_reserve_vec(&mut v, 1, "TIFFReadDirectory")?;
-                        v.push(est);
-                        dir.strip_byte_counts = Some(v);
-                        dir.strip_byte_counts_tracked = delta;
+                        Self::set_single_strile_vec(
+                            &mut self.tracker,
+                            &mut dir.strip_byte_counts,
+                            &mut dir.strip_byte_counts_tracked,
+                            est,
+                        )?;
                         return Ok(());
                     }
                 }
@@ -2146,7 +2255,7 @@ impl TiffDocument {
         );
 
         let scheme = dir.first_u16(TIFFTAG_COMPRESSION, COMPRESSION_NONE);
-        let mut new_hooks = make_codec_hooks(self.codec_factory.as_ref(), scheme);
+        let mut new_hooks = make_codec_hooks(self.codec_factory.as_ref(), scheme, &self.options);
         if !is_custom {
             staged_reg.merge_descriptors(codec_fields_for_scheme(scheme));
             staged_reg.merge_descriptors(new_hooks.codec_fields());
@@ -2158,7 +2267,7 @@ impl TiffDocument {
                 if new_hooks.can_decode() {
                     let snap_before = dir.codec_snapshot_with_upsampled(
                         self.header.endian.is_big_endian(),
-                        self.identity.mode.access.is_read_only(),
+                        true,
                         new_hooks.is_upsampled(),
                     );
                     let mut snap_after = snap_before.clone();
@@ -2503,7 +2612,8 @@ impl TiffDocument {
 
     /// Initializes a blank custom directory backed by `custom_registry` (`TIFFCreateCustomDirectory`).
     pub fn create_custom_directory(&mut self, custom_registry: &FieldRegistry) -> TiffResult<()> {
-        let new_hooks = make_codec_hooks(self.codec_factory.as_ref(), COMPRESSION_NONE);
+        let new_hooks =
+            make_codec_hooks(self.codec_factory.as_ref(), COMPRESSION_NONE, &self.options);
         self.codec_hooks.cleanup();
         self.codec_hooks = new_hooks;
         self.active_custom_registry = Some(custom_registry.clone());
@@ -2859,6 +2969,11 @@ impl TiffDocument {
     }
 
     fn run_pre_write_codec_hooks(&mut self) -> TiffResult<()> {
+        if (self.encode_dirty || self.current_dir.dirty) && self.codec_hooks.can_encode() {
+            let snap_before = self.codec_snapshot();
+            let pre_write = self.codec_hooks.pre_write_dir_fields(&snap_before);
+            self.apply_codec_dir_fields(pre_write)?;
+        }
         if !self.encode_dirty {
             return Ok(());
         }
