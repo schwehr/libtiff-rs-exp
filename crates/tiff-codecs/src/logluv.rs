@@ -27,11 +27,13 @@
 
 #![deny(unsafe_code)]
 
+use std::cell::Cell;
+
 use tiff_core::alloc::AllocTracker;
 use tiff_core::color::{
-    linear_to_rgb24_byte, logl10_from_y, logl10_to_y, logl16_from_y, logl16_to_y,
-    logluv24_from_xyz, logluv24_to_xyz, logluv32_from_xyz, logluv32_to_xyz, uv_decode, uv_encode,
-    xyz_to_rgb24, SGILOGENCODE_NODITHER, SGILOGENCODE_RANDITHER, UVSCALE, U_NEU, V_NEU,
+    linear_to_rgb24_byte, logl16_from_y, logl16_to_y, logluv24_from_xyz, logluv24_to_xyz,
+    logluv32_from_xyz, logluv32_to_xyz, uv_decode, uv_encode, xyz_to_rgb24, SGILOGENCODE_NODITHER,
+    SGILOGENCODE_RANDITHER, UVSCALE,
 };
 use tiff_core::error::{TiffError, TiffResult};
 use tiff_core::tags::{
@@ -131,14 +133,18 @@ pub struct SgiLogConfig {
 }
 
 impl SgiLogConfig {
-    /// Creates a default [`SgiLogConfig`] (`SGILOGDATAFMT_FLOAT`, `SGILOGENCODE_NODITHER`,
-    /// native little-endian output).
+    /// Creates a default [`SgiLogConfig`] (`SGILOGDATAFMT_FLOAT`, `SGILOGENCODE_RANDITHER` for
+    /// `COMPRESSION_SGILOG24` and `SGILOGENCODE_NODITHER` for `COMPRESSION_SGILOG`, little-endian).
     pub const fn new(scheme: u16, photometric: u16) -> Self {
         Self {
             scheme,
             photometric,
             data_fmt: SgiLogDataFmt::Float,
-            encode_mode: SgiLogEncodeMode::NoDither,
+            encode_mode: if scheme == COMPRESSION_SGILOG24 {
+                SgiLogEncodeMode::RanDither
+            } else {
+                SgiLogEncodeMode::NoDither
+            },
             big_endian: false,
         }
     }
@@ -300,29 +306,23 @@ fn decode_rle_channel(
         *pos += 1;
         if code < 128 {
             if code == 0 {
-                return Err(logluv_err(scheme, "SGILog RLE invalid zero literal count"));
+                continue;
             }
-            let count = usize::from(code);
-            let end = out_pos + count;
-            if end > out.len() {
-                return Err(logluv_err(scheme, "SGILog RLE literal overrun"));
-            }
-            if input.len() - *pos < count {
+            let take = usize::from(code).min(out.len() - out_pos);
+            if input.len() - *pos < take {
                 return Err(logluv_err(scheme, "SGILog RLE truncated literal payload"));
             }
-            out[out_pos..end].copy_from_slice(&input[*pos..*pos + count]);
-            *pos += count;
+            let end = out_pos + take;
+            out[out_pos..end].copy_from_slice(&input[*pos..*pos + take]);
+            *pos += take;
             out_pos = end;
         } else {
-            let count = usize::from(code) - 126;
-            let end = out_pos + count;
-            if end > out.len() {
-                return Err(logluv_err(scheme, "SGILog RLE repeat overrun"));
-            }
             let val = *input
                 .get(*pos)
                 .ok_or_else(|| logluv_err(scheme, "SGILog RLE truncated repeat value"))?;
             *pos += 1;
+            let count = (usize::from(code) - 126).min(out.len() - out_pos);
+            let end = out_pos + count;
             out[out_pos..end].fill(val);
             out_pos = end;
         }
@@ -379,6 +379,20 @@ fn decode_logl_pixel(l16: u16, out: &mut [u8], cfg: &SgiLogConfig) {
     }
 }
 
+thread_local! {
+    static DITHER_LCG: Cell<u32> = const { Cell::new(0x1357_9bdf) };
+}
+
+#[inline]
+fn itrunc_randither(x: f64) -> i32 {
+    let jitter = DITHER_LCG.with(|cell| {
+        let next = cell.get().wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        cell.set(next);
+        (((next >> 16) & 0x7fff) as f64) * (1.0 / 32_767.0) - 0.5
+    });
+    (x + jitter) as i32
+}
+
 fn decode_logluv32_pixel(raw: u32, out: &mut [u8], cfg: &SgiLogConfig) {
     match cfg.data_fmt {
         SgiLogDataFmt::Raw => write_u32(out, raw, cfg.big_endian),
@@ -393,8 +407,8 @@ fn decode_logluv32_pixel(raw: u32, out: &mut [u8], cfg: &SgiLogConfig) {
             let u = ((((raw >> 8) & 0xff) as f64) + 0.5) / UVSCALE;
             let v = (((raw & 0xff) as f64) + 0.5) / UVSCALE;
             write_u16(&mut out[0..2], l16, cfg.big_endian);
-            write_u16(&mut out[2..4], (u * 32768.0).round() as i16 as u16, cfg.big_endian);
-            write_u16(&mut out[4..6], (v * 32768.0).round() as i16 as u16, cfg.big_endian);
+            write_u16(&mut out[2..4], (u * 32768.0) as i16 as u16, cfg.big_endian);
+            write_u16(&mut out[4..6], (v * 32768.0) as i16 as u16, cfg.big_endian);
         }
         SgiLogDataFmt::Bit8 => {
             let rgb = xyz_to_rgb24(&logluv32_to_xyz(raw));
@@ -413,16 +427,11 @@ fn decode_logluv24_pixel(raw24: u32, out: &mut [u8], cfg: &SgiLogConfig) {
             write_f32(&mut out[8..12], xyz[2], cfg.big_endian);
         }
         SgiLogDataFmt::Bit16 => {
-            let l10 = ((raw24 >> 14) & 0x3ff) as i32;
-            let l16 = if l10 == 0 {
-                0_u16
-            } else {
-                logl16_from_y(logl10_to_y(l10), SGILOGENCODE_NODITHER) as u16
-            };
-            let (u, v) = uv_decode((raw24 & 0x3fff) as i32).unwrap_or((U_NEU, V_NEU));
+            let l16 = (((raw24 >> 12) & 0xffd) + 13314) as u16;
+            let (u, v) = uv_decode((raw24 & 0x3fff) as i32).unwrap_or((4.0 / 19.0, 9.0 / 19.0));
             write_u16(&mut out[0..2], l16, cfg.big_endian);
-            write_u16(&mut out[2..4], (u * 32768.0).round() as i16 as u16, cfg.big_endian);
-            write_u16(&mut out[4..6], (v * 32768.0).round() as i16 as u16, cfg.big_endian);
+            write_u16(&mut out[2..4], (u * 32768.0) as i16 as u16, cfg.big_endian);
+            write_u16(&mut out[4..6], (v * 32768.0) as i16 as u16, cfg.big_endian);
         }
         SgiLogDataFmt::Bit8 => {
             let rgb = xyz_to_rgb24(&logluv24_to_xyz(raw24));
@@ -454,12 +463,19 @@ fn encode_logluv32_pixel(src: &[u8], cfg: &SgiLogConfig) -> u32 {
         }
         SgiLogDataFmt::Bit16 | SgiLogDataFmt::Bit8 => {
             let l16 = read_i16(&src[0..2], cfg.big_endian) as u16 as u32;
-            let u_s16 = read_i16(&src[2..4], cfg.big_endian);
-            let v_s16 = read_i16(&src[4..6], cfg.big_endian);
-            let u_code = (((f64::from(u_s16)) * (UVSCALE / 32768.0)).floor() as i32)
-                .clamp(0, 255) as u32;
-            let v_code = (((f64::from(v_s16)) * (UVSCALE / 32768.0)).floor() as i32)
-                .clamp(0, 255) as u32;
+            let u_s16 = i32::from(read_i16(&src[2..4], cfg.big_endian));
+            let v_s16 = i32::from(read_i16(&src[4..6], cfg.big_endian));
+            let (u_code, v_code) = if cfg.encode_mode == SgiLogEncodeMode::NoDither {
+                (
+                    (((u_s16 * 410) >> 15) & 0xff) as u32,
+                    (((v_s16 * 410) >> 15) & 0xff) as u32,
+                )
+            } else {
+                (
+                    (itrunc_randither(f64::from(u_s16) * (UVSCALE / 32768.0)) & 0xff) as u32,
+                    (itrunc_randither(f64::from(v_s16) * (UVSCALE / 32768.0)) & 0xff) as u32,
+                )
+            };
             (l16 << 16) | (u_code << 8) | v_code
         }
     }
@@ -478,18 +494,28 @@ fn encode_logluv24_pixel(src: &[u8], cfg: &SgiLogConfig) -> u32 {
             logluv24_from_xyz(&xyz, em)
         }
         SgiLogDataFmt::Bit16 | SgiLogDataFmt::Bit8 => {
-            let l16 = i32::from(read_i16(&src[0..2], cfg.big_endian) as u16);
-            let u_s16 = read_i16(&src[2..4], cfg.big_endian);
-            let v_s16 = read_i16(&src[4..6], cfg.big_endian);
-            let l10 = logl10_from_y(logl16_to_y(l16), em) as u32;
-            let uv = uv_encode(
-                f64::from(u_s16) / 32768.0,
-                f64::from(v_s16) / 32768.0,
-                em,
-            ) as u32;
-            ((l10 & 0x3ff) << 14) | (uv & 0x3fff)
+            let l16 = i32::from(read_i16(&src[0..2], cfg.big_endian));
+            let u_s16 = f64::from(read_i16(&src[2..4], cfg.big_endian));
+            let v_s16 = f64::from(read_i16(&src[4..6], cfg.big_endian));
+            let l10 = if l16 <= 0 {
+                0_u32
+            } else if l16 > 0x1cf1 {
+                0x3ff_u32
+            } else if cfg.encode_mode == SgiLogEncodeMode::NoDither {
+                (((l16 - 3314) >> 2) & 0x3ff) as u32
+            } else {
+                (itrunc_randither(f64::from(l16 - 3314) * 0.25) & 0x3ff) as u32
+            };
+            let u = (u_s16 + 0.5) * (1.0 / 32768.0);
+            let v = (v_s16 + 0.5) * (1.0 / 32768.0);
+            let uv = uv_encode(u, v, em) as u32;
+            (l10 << 14) | (uv & 0x3fff)
         }
     }
+}
+
+fn checked_mul_err(a: usize, b: usize, scheme: u16, msg: &'static str) -> TiffResult<usize> {
+    a.checked_mul(b).ok_or_else(|| logluv_err(scheme, msg))
 }
 
 fn checked_pixel_dims(
@@ -497,21 +523,21 @@ fn checked_pixel_dims(
     rows: u32,
     bpp: usize,
     scheme: u16,
-) -> TiffResult<(usize, usize, usize, usize)> {
+) -> TiffResult<(usize, usize, usize, usize, usize)> {
     if width == 0 {
         return Err(logluv_err(scheme, "SGILog width must be non-zero"));
     }
     let w = width as usize;
-    let row_bytes = w * bpp;
-    let total_u128 = (row_bytes as u128) * u128::from(rows);
-    let total_px = u128::from(width) * u128::from(rows);
-    let needed24 = total_px * 3;
-    if total_u128 > (usize::MAX as u128)
-        || (scheme == COMPRESSION_SGILOG24 && needed24 > (usize::MAX as u128))
-    {
-        return Err(logluv_err(scheme, "SGILog byte size overflow"));
-    }
-    Ok((w, row_bytes, total_u128 as usize, needed24 as usize))
+    let r = rows as usize;
+    let row_bytes = checked_mul_err(w, bpp, scheme, "SGILog byte size overflow")?;
+    let total_bytes = checked_mul_err(row_bytes, r, scheme, "SGILog byte size overflow")?;
+    let total_pixels = checked_mul_err(w, r, scheme, "SGILog byte size overflow")?;
+    let needed24 = if scheme == COMPRESSION_SGILOG24 {
+        checked_mul_err(total_pixels, 3, scheme, "SGILog byte size overflow")?
+    } else {
+        0
+    };
+    Ok((w, row_bytes, total_bytes, total_pixels, needed24))
 }
 
 /// Decodes `rows` scanlines (`width` pixels per row) of `COMPRESSION_SGILOG` or
@@ -525,7 +551,8 @@ pub fn decode_sgilog(
     tracker: &mut AllocTracker,
 ) -> TiffResult<usize> {
     let bpp = cfg.user_bytes_per_pixel(false)?;
-    let (w, row_bytes, total_bytes, needed_in) = checked_pixel_dims(width, rows, bpp, cfg.scheme)?;
+    let (w, row_bytes, total_bytes, total_pixels, needed_in) =
+        checked_pixel_dims(width, rows, bpp, cfg.scheme)?;
     if rows == 0 {
         return Ok(0);
     }
@@ -540,7 +567,6 @@ pub fn decode_sgilog(
     }
 
     if cfg.scheme == COMPRESSION_SGILOG24 {
-        let total_pixels = w * (rows as usize);
         if input.len() < needed_in {
             return Err(logluv_err(
                 cfg.scheme,
@@ -565,7 +591,8 @@ pub fn decode_sgilog(
     } else {
         4_usize
     };
-    let mut chans = tracker.alloc_bytes((w * n_chans) as isize, "decode_sgilog")?;
+    let chan_bytes = checked_mul_err(w, n_chans, cfg.scheme, "SGILog channel buffer overflow")?;
+    let mut chans = tracker.alloc_bytes(chan_bytes as isize, "decode_sgilog")?;
 
     let res = (|| -> TiffResult<()> {
         let mut pos = 0_usize;
@@ -611,7 +638,8 @@ pub fn encode_sgilog(
 ) -> TiffResult<()> {
     const MOD: &str = "encode_sgilog";
     let bpp = cfg.user_bytes_per_pixel(true)?;
-    let (w, row_bytes, total_bytes, needed_out) = checked_pixel_dims(width, rows, bpp, cfg.scheme)?;
+    let (w, row_bytes, total_bytes, total_pixels, needed_out) =
+        checked_pixel_dims(width, rows, bpp, cfg.scheme)?;
     if rows == 0 {
         return Ok(());
     }
@@ -626,7 +654,6 @@ pub fn encode_sgilog(
     }
 
     if cfg.scheme == COMPRESSION_SGILOG24 {
-        let total_pixels = w * (rows as usize);
         tracker.try_reserve_vec(out, needed_out, MOD)?;
         for i in 0..total_pixels {
             let v = encode_logluv24_pixel(&input[i * bpp..(i + 1) * bpp], cfg);
@@ -642,7 +669,8 @@ pub fn encode_sgilog(
     } else {
         4_usize
     };
-    let mut chans = tracker.alloc_bytes((w * n_chans) as isize, MOD)?;
+    let chan_bytes = checked_mul_err(w, n_chans, cfg.scheme, "SGILog channel buffer overflow")?;
+    let mut chans = tracker.alloc_bytes(chan_bytes as isize, MOD)?;
 
     let res = (|| -> TiffResult<()> {
         for row in 0..(rows as usize) {

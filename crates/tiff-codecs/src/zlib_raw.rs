@@ -165,6 +165,21 @@ fn check_z_ok(stream: &ZStream, op: &str, rc: c_int) -> TiffResult<()> {
     }
 }
 
+fn clear_stream_io(stream: &mut ZStream) {
+    stream.next_in = ptr::null();
+    stream.avail_in = 0;
+    stream.next_out = ptr::null_mut();
+    stream.avail_out = 0;
+}
+
+struct StreamIoGuard<'a>(&'a mut ZStream);
+
+impl Drop for StreamIoGuard<'_> {
+    fn drop(&mut self) {
+        clear_stream_io(self.0);
+    }
+}
+
 /// Returns the runtime system `libz` version string reported by `zlibVersion()`.
 pub fn libz_version() -> &'static str {
     // SAFETY: `zlibVersion()` takes no arguments and returns a static NUL-terminated C string.
@@ -208,10 +223,11 @@ impl DeflateEncoder {
 
     /// Resets the deflate stream so it can compress a new independent payload without reallocating.
     pub fn reset(&mut self) -> TiffResult<()> {
-        self.needs_reset = false;
         // SAFETY: `self.stream` was successfully initialized by `deflateInit_`.
         let rc = unsafe { deflateReset(&mut *self.stream) };
-        check_z_ok(&self.stream, "deflateReset", rc)
+        check_z_ok(&self.stream, "deflateReset", rc).inspect(|()| {
+            self.needs_reset = false;
+        })
     }
 
     /// Compresses `input` into `out`, tracking all newly reserved output capacity in `tracker`.
@@ -242,22 +258,23 @@ impl DeflateEncoder {
         let cap = in_chunk_cap.clamp(1, DEFLATE_CHUNK_CAP);
         let stage_cap = stage.len().min(DEFLATE_CHUNK_CAP);
         let mut in_off = 0usize;
+        let guard = StreamIoGuard(&mut self.stream);
 
         loop {
             let in_take = (input.len() - in_off).min(cap);
             let is_last = in_off + in_take == input.len();
             let flush = if is_last { Z_FINISH } else { Z_NO_FLUSH };
 
-            self.stream.next_in = input[in_off..].as_ptr();
-            self.stream.avail_in = in_take as c_uint;
-            self.stream.next_out = stage.as_mut_ptr();
-            self.stream.avail_out = stage_cap as c_uint;
+            guard.0.next_in = input[in_off..].as_ptr();
+            guard.0.avail_in = in_take as c_uint;
+            guard.0.next_out = stage.as_mut_ptr();
+            guard.0.avail_out = stage_cap as c_uint;
 
-            // SAFETY: `self.stream` is initialized; `next_in` points to `in_take` readable bytes
+            // SAFETY: `guard.0` is initialized; `next_in` points to `in_take` readable bytes
             // and `next_out` points to `stage_cap` writable bytes for the duration of `deflate`.
-            let rc = unsafe { deflate(&mut *self.stream, flush) };
-            let consumed = in_take - (self.stream.avail_in as usize);
-            let produced = stage_cap - (self.stream.avail_out as usize);
+            let rc = unsafe { deflate(&mut *guard.0, flush) };
+            let consumed = in_take - (guard.0.avail_in as usize);
+            let produced = stage_cap - (guard.0.avail_out as usize);
             in_off += consumed;
 
             if produced > 0 {
@@ -268,7 +285,7 @@ impl DeflateEncoder {
             match rc {
                 Z_STREAM_END => return Ok(()),
                 Z_OK => {}
-                _ => return Err(z_err(&self.stream, "deflate", rc)),
+                _ => return Err(z_err(guard.0, "deflate", rc)),
             }
         }
     }
@@ -317,10 +334,11 @@ impl InflateDecoder {
 
     /// Resets the inflate stream so it can decode another independent payload without reallocating.
     pub fn reset(&mut self) -> TiffResult<()> {
-        self.needs_reset = false;
         // SAFETY: `self.stream` was successfully initialized by `inflateInit_`.
         let rc = unsafe { inflateReset(&mut *self.stream) };
-        check_z_ok(&self.stream, "inflateReset", rc)
+        check_z_ok(&self.stream, "inflateReset", rc).inspect(|()| {
+            self.needs_reset = false;
+        })
     }
 
     /// Decompresses `input` directly into `out`, rejecting outputs exceeding `out.len()` or
@@ -359,31 +377,32 @@ impl InflateDecoder {
         let cap = in_chunk_cap.clamp(1, DEFLATE_CHUNK_CAP);
         let mut in_off = 0usize;
         let mut out_off = 0usize;
+        let guard = StreamIoGuard(&mut self.stream);
 
         loop {
             let in_take = (input.len() - in_off).min(cap);
             let flush = Z_NO_FLUSH;
             let out_avail = (effective_cap - out_off).min(DEFLATE_CHUNK_CAP);
 
-            self.stream.next_in = input[in_off..].as_ptr();
-            self.stream.avail_in = in_take as c_uint;
+            guard.0.next_in = input[in_off..].as_ptr();
+            guard.0.avail_in = in_take as c_uint;
 
             let rc = if out_avail > 0 {
-                self.stream.next_out = out[out_off..].as_mut_ptr();
-                self.stream.avail_out = out_avail as c_uint;
-                // SAFETY: `self.stream` is initialized; `next_in` covers `in_take` bytes and
+                guard.0.next_out = out[out_off..].as_mut_ptr();
+                guard.0.avail_out = out_avail as c_uint;
+                // SAFETY: `guard.0` is initialized; `next_in` covers `in_take` bytes and
                 // `next_out` covers `out_avail` mutable bytes within `out`.
-                let rc = unsafe { inflate(&mut *self.stream, flush) };
-                out_off += out_avail - (self.stream.avail_out as usize);
+                let rc = unsafe { inflate(&mut *guard.0, flush) };
+                out_off += out_avail - (guard.0.avail_out as usize);
                 rc
             } else {
                 let mut probe = [0_u8; 1];
-                self.stream.next_out = probe.as_mut_ptr();
-                self.stream.avail_out = 1;
-                // SAFETY: `self.stream` is initialized; `next_in` covers `in_take` bytes and
+                guard.0.next_out = probe.as_mut_ptr();
+                guard.0.avail_out = 1;
+                // SAFETY: `guard.0` is initialized; `next_in` covers `in_take` bytes and
                 // `next_out` points to the 1-byte `probe` buffer.
-                let rc = unsafe { inflate(&mut *self.stream, flush) };
-                if self.stream.avail_out == 0 {
+                let rc = unsafe { inflate(&mut *guard.0, flush) };
+                if guard.0.avail_out == 0 {
                     let decoded = (out_off as u64).saturating_add(1);
                     return Err(match ratio_limit {
                         Some(lim) if decoded > lim => {
@@ -398,19 +417,19 @@ impl InflateDecoder {
                 rc
             };
 
-            in_off += in_take - (self.stream.avail_in as usize);
+            in_off += in_take - (guard.0.avail_in as usize);
 
             match rc {
                 Z_STREAM_END => return Ok(out_off),
                 Z_OK => {
-                    if in_off == input.len() && out_avail > 0 && self.stream.avail_out > 0 {
+                    if in_off == input.len() && out_avail > 0 && guard.0.avail_out > 0 {
                         return Err(codec_err("truncated zlib stream".to_owned()));
                     }
                 }
                 Z_BUF_ERROR => {
                     return Err(codec_err("incomplete or truncated zlib stream".to_owned()));
                 }
-                _ => return Err(z_err(&self.stream, "inflate", rc)),
+                _ => return Err(z_err(guard.0, "inflate", rc)),
             }
         }
     }

@@ -76,8 +76,8 @@ impl CcittConfig {
     /// Creates a [`CcittConfig`] with upstream LibTIFF defaults for `scheme`.
     pub const fn new(scheme: u16) -> Self {
         let fax_mode = match scheme {
-            COMPRESSION_CCITTRLE => FAXMODE_NOEOL | FAXMODE_BYTEALIGN,
-            COMPRESSION_CCITTRLEW => FAXMODE_NOEOL | FAXMODE_WORDALIGN,
+            COMPRESSION_CCITTRLE => FAXMODE_NORTC | FAXMODE_NOEOL | FAXMODE_BYTEALIGN,
+            COMPRESSION_CCITTRLEW => FAXMODE_NORTC | FAXMODE_NOEOL | FAXMODE_WORDALIGN,
             _ => FAXMODE_CLASSF,
         };
         Self {
@@ -127,6 +127,12 @@ impl CcittConfig {
     /// Builder setter for [`Self::g3_2d_k`].
     pub const fn with_g3_2d_k(mut self, k: u32) -> Self {
         self.g3_2d_k = if k == 0 { 1 } else { k };
+        self
+    }
+
+    /// Sets [`Self::g3_2d_k`] from vertical resolution in DPI (`4` when `> 150.0`, else `2`).
+    pub const fn with_y_resolution(mut self, y_resolution_dpi: f64) -> Self {
+        self.g3_2d_k = if y_resolution_dpi > 150.0 { 4 } else { 2 };
         self
     }
 
@@ -241,7 +247,9 @@ impl CcittConfig {
     }
 
     const fn row_alignment(&self) -> usize {
-        if self.scheme == COMPRESSION_CCITTRLEW || (self.fax_mode & FAXMODE_WORDALIGN) != 0 {
+        if self.scheme == COMPRESSION_CCITTFAX4 || self.is_g3_2d() {
+            0
+        } else if self.scheme == COMPRESSION_CCITTRLEW || (self.fax_mode & FAXMODE_WORDALIGN) != 0 {
             2
         } else if self.scheme == COMPRESSION_CCITTRLE || (self.fax_mode & FAXMODE_BYTEALIGN) != 0 {
             1
@@ -479,94 +487,115 @@ const EXT_MAKEUP: [HuffCode; 13] = [
 ];
 
 #[derive(Clone, Copy)]
-enum Sym {
-    Run { len: u16, is_makeup: bool },
+enum LutAction {
+    Invalid,
+    Sym { len: u8, run: u16, is_makeup: bool },
+    Sub { base: u16 },
+}
+
+enum HuffResult {
+    Sym { len: u16, is_makeup: bool },
     Eol,
+    PrematureEof,
+    InvalidCode,
 }
 
-#[derive(Clone, Copy)]
-struct TrieNode {
-    child: [u16; 2],
-    sym: Option<Sym>,
+struct HuffLut {
+    primary: [LutAction; 512],
+    sub: Vec<LutAction>,
 }
 
-impl TrieNode {
-    const fn empty() -> Self {
-        Self {
-            child: [0, 0],
-            sym: None,
-        }
-    }
-}
-
-struct HuffTrie {
-    nodes: Vec<TrieNode>,
-}
-
-impl HuffTrie {
+impl HuffLut {
     fn build(term: &[HuffCode; 64], makeup: &[HuffCode; 27]) -> Self {
-        let mut nodes = vec![TrieNode::empty()];
-        let insert = |nodes: &mut Vec<TrieNode>, code: HuffCode, sym: Sym| {
-            let mut cur = 0_usize;
-            for shift in (0..code.len).rev() {
-                let bit = ((code.bits >> shift) & 1) as usize;
-                let mut next = nodes[cur].child[bit] as usize;
-                if next == 0 {
-                    next = nodes.len();
-                    nodes.push(TrieNode::empty());
-                    nodes[cur].child[bit] = next as u16;
-                }
-                cur = next;
-            }
-            nodes[cur].sym = Some(sym);
-        };
+        let mut primary = [LutAction::Invalid; 512];
+        let mut sub = Vec::new();
+        let mut sub_map = [u16::MAX; 512];
 
+        let mut entries: Vec<(HuffCode, u16, bool)> =
+            Vec::with_capacity(term.len() + makeup.len() + EXT_MAKEUP.len());
         for (i, &c) in term.iter().enumerate() {
-            insert(
-                &mut nodes,
-                c,
-                Sym::Run {
-                    len: i as u16,
-                    is_makeup: false,
-                },
-            );
+            entries.push((c, i as u16, false));
         }
         for (i, &c) in makeup.iter().enumerate() {
-            insert(
-                &mut nodes,
-                c,
-                Sym::Run {
-                    len: ((i + 1) * 64) as u16,
-                    is_makeup: true,
-                },
-            );
+            entries.push((c, ((i + 1) * 64) as u16, true));
         }
         for (i, &c) in EXT_MAKEUP.iter().enumerate() {
-            insert(
-                &mut nodes,
-                c,
-                Sym::Run {
-                    len: (1792 + i * 64) as u16,
-                    is_makeup: true,
-                },
-            );
+            entries.push((c, (1792 + i * 64) as u16, true));
         }
-        insert(&mut nodes, HuffCode { bits: 0x01, len: 12 }, Sym::Eol);
-        Self { nodes }
+
+        for (c, run, is_makeup) in entries {
+            let act = LutAction::Sym {
+                len: c.len,
+                run,
+                is_makeup,
+            };
+            if c.len <= 9 {
+                let shift = 9 - c.len;
+                let base = usize::from(c.bits) << shift;
+                let count = 1_usize << shift;
+                for slot in &mut primary[base..base + count] {
+                    *slot = act;
+                }
+            } else {
+                let extra = c.len - 9;
+                let p9 = usize::from(c.bits >> extra);
+                let sub_base = if sub_map[p9] == u16::MAX {
+                    let b = sub.len() as u16;
+                    sub.resize(sub.len() + 16, LutAction::Invalid);
+                    sub_map[p9] = b;
+                    primary[p9] = LutAction::Sub { base: b };
+                    b
+                } else {
+                    sub_map[p9]
+                };
+                let low = usize::from(c.bits) & ((1_usize << extra) - 1);
+                let shift = 4 - extra;
+                let idx = usize::from(sub_base) + (low << shift);
+                let count = 1_usize << shift;
+                for slot in &mut sub[idx..idx + count] {
+                    *slot = act;
+                }
+            }
+        }
+
+        Self { primary, sub }
     }
 
-    fn decode_sym(&self, br: &mut BitReader<'_>) -> Option<Sym> {
-        let mut cur = 0_usize;
-        loop {
-            let bit = br.read_bit()? as usize;
-            let next = self.nodes[cur].child[bit] as usize;
-            if next == 0 {
-                return None;
+    #[inline]
+    fn decode_sym(&self, br: &mut BitReader<'_>) -> HuffResult {
+        if br.bits_rem == 0 {
+            br.fill();
+            if br.bits_rem == 0 {
+                return HuffResult::PrematureEof;
             }
-            cur = next;
-            if let Some(sym) = self.nodes[cur].sym {
-                return Some(sym);
+        }
+        if br.bits_rem < 13 {
+            br.fill();
+        }
+        let bits13 = br.peek_u13();
+        if (bits13 >> 5) == 0 {
+            return br.finish_eol_after_zeros();
+        }
+        let act = match self.primary[usize::from(bits13 >> 4)] {
+            LutAction::Sub { base } => self.sub[usize::from(base) + usize::from(bits13 & 0x0f)],
+            other => other,
+        };
+        match act {
+            LutAction::Sym {
+                len,
+                run,
+                is_makeup,
+            } => {
+                if br.bits_rem < len {
+                    return HuffResult::PrematureEof;
+                }
+                br.consume(len);
+                HuffResult::Sym {
+                    len: run,
+                    is_makeup,
+                }
             }
+            LutAction::Invalid | LutAction::Sub { .. } => HuffResult::InvalidCode,
         }
     }
 }
@@ -580,71 +609,117 @@ enum Mode2D {
     Eol,
 }
 
-fn white_trie() -> &'static HuffTrie {
-    static WHITE: OnceLock<HuffTrie> = OnceLock::new();
-    WHITE.get_or_init(|| HuffTrie::build(&WHITE_TERM, &WHITE_MAKEUP))
+#[derive(Clone, Copy)]
+enum Mode2DAction {
+    Emit(Mode2D, u8),
+    UncompOrInvalid,
+    EolOrInvalid,
 }
 
-fn black_trie() -> &'static HuffTrie {
-    static BLACK: OnceLock<HuffTrie> = OnceLock::new();
-    BLACK.get_or_init(|| HuffTrie::build(&BLACK_TERM, &BLACK_MAKEUP))
+enum Mode2DResult {
+    Ok(Mode2D),
+    Eof,
+    Invalid,
 }
 
-fn decode_2d_mode(br: &mut BitReader<'_>) -> Option<Mode2D> {
-    if br.read_bit()? == 1 {
-        return Some(Mode2D::Vert(0));
-    }
-    if br.read_bit()? == 1 {
-        return Some(if br.read_bit()? == 1 {
-            Mode2D::Vert(1)
-        } else {
-            Mode2D::Vert(-1)
-        });
-    }
-    if br.read_bit()? == 1 {
-        return Some(Mode2D::Horizontal);
-    }
-    if br.read_bit()? == 1 {
-        return Some(Mode2D::Pass);
-    }
-    if br.read_bit()? == 1 {
-        return Some(if br.read_bit()? == 1 {
-            Mode2D::Vert(2)
-        } else {
-            Mode2D::Vert(-2)
-        });
-    }
-    if br.read_bit()? == 1 {
-        return Some(if br.read_bit()? == 1 {
-            Mode2D::Vert(3)
-        } else {
-            Mode2D::Vert(-3)
-        });
-    }
-    // At least 6 zeros seen (`000000`).
-    if br.read_bit()? == 1 {
-        // `0000001`: uncompressed escape is `0000001111`.
-        let b1 = br.read_bit()?;
-        let b2 = br.read_bit()?;
-        let b3 = br.read_bit()?;
-        return if b1 == 1 && b2 == 1 && b3 == 1 {
-            Some(Mode2D::Uncompressed)
-        } else {
-            None
-        };
-    }
-    // 7+ zeros: consume remaining zeros up to `1` to recognize EOL (`>= 11` zeros + `1`).
-    let mut zeros = 7_u32;
-    loop {
-        let b = br.read_bit()?;
-        if b == 0 {
-            zeros = zeros.saturating_add(1);
-        } else {
-            return if zeros >= 11 {
-                Some(Mode2D::Eol)
+const MODE2D_LUT: [Mode2DAction; 128] = {
+    let mut tbl = [Mode2DAction::EolOrInvalid; 128];
+    let mut i = 0_usize;
+    while i < 128 {
+        tbl[i] = if (i & 0x40) != 0 {
+            Mode2DAction::Emit(Mode2D::Vert(0), 1)
+        } else if (i & 0x20) != 0 {
+            if (i & 0x10) != 0 {
+                Mode2DAction::Emit(Mode2D::Vert(1), 3)
             } else {
-                None
-            };
+                Mode2DAction::Emit(Mode2D::Vert(-1), 3)
+            }
+        } else if (i & 0x10) != 0 {
+            Mode2DAction::Emit(Mode2D::Horizontal, 3)
+        } else if (i & 0x08) != 0 {
+            Mode2DAction::Emit(Mode2D::Pass, 4)
+        } else if (i & 0x04) != 0 {
+            if (i & 0x02) != 0 {
+                Mode2DAction::Emit(Mode2D::Vert(2), 6)
+            } else {
+                Mode2DAction::Emit(Mode2D::Vert(-2), 6)
+            }
+        } else if (i & 0x02) != 0 {
+            if (i & 0x01) != 0 {
+                Mode2DAction::Emit(Mode2D::Vert(3), 7)
+            } else {
+                Mode2DAction::Emit(Mode2D::Vert(-3), 7)
+            }
+        } else if (i & 0x01) != 0 {
+            Mode2DAction::UncompOrInvalid
+        } else {
+            Mode2DAction::EolOrInvalid
+        };
+        i += 1;
+    }
+    tbl
+};
+
+fn white_lut() -> &'static HuffLut {
+    static WHITE: OnceLock<HuffLut> = OnceLock::new();
+    WHITE.get_or_init(|| HuffLut::build(&WHITE_TERM, &WHITE_MAKEUP))
+}
+
+fn black_lut() -> &'static HuffLut {
+    static BLACK: OnceLock<HuffLut> = OnceLock::new();
+    BLACK.get_or_init(|| HuffLut::build(&BLACK_TERM, &BLACK_MAKEUP))
+}
+
+#[inline]
+fn decode_2d_mode(br: &mut BitReader<'_>) -> Mode2DResult {
+    if br.bits_rem == 0 {
+        br.fill();
+        if br.bits_rem == 0 {
+            return Mode2DResult::Eof;
+        }
+    }
+    if br.bits_rem < 7 {
+        br.fill();
+    }
+    let bits7 = br.peek_u7();
+    match MODE2D_LUT[usize::from(bits7)] {
+        Mode2DAction::Emit(mode, len) => {
+            if br.bits_rem < len {
+                return Mode2DResult::Eof;
+            }
+            br.consume(len);
+            Mode2DResult::Ok(mode)
+        }
+        Mode2DAction::UncompOrInvalid => {
+            br.consume(7);
+            for _ in 0..3 {
+                let Some(b) = br.read_bit() else {
+                    return Mode2DResult::Eof;
+                };
+                if b == 0 {
+                    return Mode2DResult::Invalid;
+                }
+            }
+            Mode2DResult::Ok(Mode2D::Uncompressed)
+        }
+        Mode2DAction::EolOrInvalid => {
+            if br.bits_rem < 7 {
+                return Mode2DResult::Eof;
+            }
+            br.consume(7);
+            let mut zeros = 7_u32;
+            loop {
+                let Some(b) = br.read_bit() else {
+                    return Mode2DResult::Eof;
+                };
+                if b == 0 {
+                    zeros = zeros.saturating_add(1);
+                } else if zeros >= 11 {
+                    return Mode2DResult::Ok(Mode2D::Eol);
+                } else {
+                    return Mode2DResult::Invalid;
+                }
+            }
         }
     }
 }
@@ -656,8 +731,8 @@ fn decode_2d_mode(br: &mut BitReader<'_>) -> Option<Mode2D> {
 struct BitReader<'a> {
     data: &'a [u8],
     byte_idx: usize,
-    bit_pos: u8, // 0..8 bits remaining in `cur_byte`, shifted MSB-first
-    cur_byte: u8,
+    acc: u64,
+    bits_rem: u8,
     lsb_first: bool,
 }
 
@@ -666,30 +741,113 @@ impl<'a> BitReader<'a> {
         Self {
             data,
             byte_idx: 0,
-            bit_pos: 0,
-            cur_byte: 0,
+            acc: 0,
+            bits_rem: 0,
             lsb_first,
         }
     }
 
     #[inline]
-    fn read_bit(&mut self) -> Option<u8> {
-        if self.bit_pos == 0 {
-            let raw = *self.data.get(self.byte_idx)?;
+    fn fill(&mut self) {
+        if self.bits_rem <= 32 && self.data.len() - self.byte_idx >= 4 {
+            let p = self.byte_idx;
+            let chunk = if self.lsb_first {
+                u32::from_le_bytes([
+                    self.data[p],
+                    self.data[p + 1],
+                    self.data[p + 2],
+                    self.data[p + 3],
+                ])
+                .reverse_bits()
+            } else {
+                u32::from_be_bytes([
+                    self.data[p],
+                    self.data[p + 1],
+                    self.data[p + 2],
+                    self.data[p + 3],
+                ])
+            };
+            self.acc |= u64::from(chunk) << (32 - self.bits_rem);
+            self.byte_idx = p + 4;
+            self.bits_rem += 32;
+        }
+        while self.bits_rem <= 56 && self.byte_idx < self.data.len() {
+            let raw = self.data[self.byte_idx];
             self.byte_idx += 1;
-            self.cur_byte = if self.lsb_first {
+            let b = if self.lsb_first {
                 BIT_REV_TABLE[usize::from(raw)]
             } else {
                 raw
             };
-            self.bit_pos = 8;
+            self.acc |= u64::from(b) << (56 - self.bits_rem);
+            self.bits_rem += 8;
         }
-        self.bit_pos -= 1;
-        Some((self.cur_byte >> self.bit_pos) & 1)
+    }
+
+    #[inline]
+    fn peek_u13(&self) -> u16 {
+        (self.acc >> 51) as u16
+    }
+
+    #[inline]
+    fn peek_u7(&self) -> u8 {
+        (self.acc >> 57) as u8
+    }
+
+    #[inline]
+    fn consume(&mut self, n: u8) {
+        self.acc <<= n;
+        self.bits_rem -= n;
+    }
+
+    #[inline]
+    fn read_bit(&mut self) -> Option<u8> {
+        if self.bits_rem == 0 {
+            self.fill();
+            if self.bits_rem == 0 {
+                return None;
+            }
+        }
+        let bit = (self.acc >> 63) as u8;
+        self.acc <<= 1;
+        self.bits_rem -= 1;
+        Some(bit)
+    }
+
+    #[cold]
+    fn finish_eol_after_zeros(&mut self) -> HuffResult {
+        let mut zeros = 0_u32;
+        loop {
+            if self.bits_rem == 0 {
+                self.fill();
+                if self.bits_rem == 0 {
+                    return HuffResult::PrematureEof;
+                }
+            }
+            let lz = self.acc.leading_zeros().min(u32::from(self.bits_rem));
+            if lz == u32::from(self.bits_rem) {
+                zeros = zeros.saturating_add(lz);
+                self.acc = 0;
+                self.bits_rem = 0;
+            } else {
+                let total_zeros = zeros.saturating_add(lz);
+                let step = (lz + 1) as u8;
+                self.bits_rem -= step;
+                self.acc = if step == 64 { 0 } else { self.acc << step };
+                return if total_zeros >= 11 {
+                    HuffResult::Eol
+                } else {
+                    HuffResult::InvalidCode
+                };
+            }
+        }
     }
 
     fn align_to_bytes(&mut self, align: usize) {
-        self.bit_pos = 0;
+        let unconsumed_bytes = usize::from(self.bits_rem >> 3);
+        self.byte_idx -= unconsumed_bytes;
+        self.acc = 0;
+        self.bits_rem = 0;
         if align == 2 && (self.byte_idx & 1) != 0 && self.byte_idx < self.data.len() {
             self.byte_idx += 1;
         }
@@ -702,14 +860,25 @@ impl<'a> BitReader<'a> {
         let mut zeros = 0_u32;
         let mut clean = true;
         loop {
-            let Some(b) = self.read_bit() else {
-                return Err(());
-            };
-            if b == 0 {
-                zeros = zeros.saturating_add(1);
-            } else if zeros >= 11 {
-                return Ok(clean);
+            if self.bits_rem == 0 {
+                self.fill();
+                if self.bits_rem == 0 {
+                    return Err(());
+                }
+            }
+            let lz = self.acc.leading_zeros().min(u32::from(self.bits_rem));
+            if lz == u32::from(self.bits_rem) {
+                zeros = zeros.saturating_add(lz);
+                self.acc = 0;
+                self.bits_rem = 0;
             } else {
+                let total_zeros = zeros.saturating_add(lz);
+                let step = (lz + 1) as u8;
+                self.bits_rem -= step;
+                self.acc = if step == 64 { 0 } else { self.acc << step };
+                if total_zeros >= 11 {
+                    return Ok(clean);
+                }
                 clean = false;
                 zeros = 0;
             }
@@ -720,42 +889,59 @@ impl<'a> BitReader<'a> {
 struct BitWriter<'a> {
     out: &'a mut Vec<u8>,
     tracker: &'a mut AllocTracker,
-    acc: u8,
+    acc: u64,
     bits_used: u8,
     start_len: usize,
+    max_hint: usize,
 }
 
 impl<'a> BitWriter<'a> {
-    fn new(out: &'a mut Vec<u8>, tracker: &'a mut AllocTracker) -> Self {
+    fn new(out: &'a mut Vec<u8>, max_hint: usize, tracker: &'a mut AllocTracker) -> Self {
         let start_len = out.len();
+        if max_hint > 0 && out.capacity() - start_len < max_hint {
+            let _ = tracker.try_reserve_vec(out, max_hint, "ccitt_encode");
+        }
         Self {
             out,
             tracker,
             acc: 0,
             bits_used: 0,
             start_len,
+            max_hint,
         }
     }
 
-    fn write_bits(&mut self, bits: u16, len: u8) -> TiffResult<()> {
+    fn push_bytes(&mut self, bytes: &[u8]) -> TiffResult<()> {
         const MOD: &str = "ccitt_encode";
-        for shift in (0..len).rev() {
-            let bit = ((bits >> shift) & 1) as u8;
-            self.acc = (self.acc << 1) | bit;
-            self.bits_used += 1;
-            if self.bits_used == 8 {
-                self.tracker.try_reserve_vec(self.out, 1, MOD)?;
-                self.out.push(self.acc);
-                self.acc = 0;
-                self.bits_used = 0;
+        if self.out.capacity() - self.out.len() < bytes.len() {
+            let step = self.out.len().max(64).min(self.max_hint.max(bytes.len()));
+            if step <= bytes.len() || self.tracker.try_reserve_vec(self.out, step, MOD).is_err() {
+                self.tracker.try_reserve_vec(self.out, bytes.len(), MOD)?;
+            }
+        }
+        self.out.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_bits(&mut self, bits: u16, len: u8) -> TiffResult<()> {
+        self.acc = (self.acc << len) | u64::from(bits);
+        self.bits_used += len;
+        if self.bits_used >= 32 {
+            self.bits_used -= 32;
+            let bytes = ((self.acc >> self.bits_used) as u32).to_be_bytes();
+            if self.out.len() + 4 <= self.out.capacity() {
+                self.out.extend_from_slice(&bytes);
+            } else {
+                self.push_bytes(&bytes)?;
             }
         }
         Ok(())
     }
 
+    #[inline]
     fn write_eol(&mut self, fill_bits: bool) -> TiffResult<()> {
         if fill_bits {
-            // Pad with 0 bits so the 12-bit EOL ends on a byte boundary.
             let rem = (usize::from(self.bits_used) + 12) & 7;
             if rem != 0 {
                 self.write_bits(0, (8 - rem) as u8)?;
@@ -765,18 +951,26 @@ impl<'a> BitWriter<'a> {
     }
 
     fn flush_align(&mut self, align: usize) -> TiffResult<()> {
-        const MOD: &str = "ccitt_encode";
+        let mut buf = [0_u8; 9];
+        let mut n = 0_usize;
+        while self.bits_used >= 8 {
+            self.bits_used -= 8;
+            buf[n] = (self.acc >> self.bits_used) as u8;
+            n += 1;
+        }
         if self.bits_used > 0 {
             let pad = 8 - self.bits_used;
-            self.acc <<= pad;
-            self.tracker.try_reserve_vec(self.out, 1, MOD)?;
-            self.out.push(self.acc);
-            self.acc = 0;
+            buf[n] = (self.acc << pad) as u8;
+            n += 1;
             self.bits_used = 0;
         }
-        if align == 2 && ((self.out.len() - self.start_len) & 1) != 0 {
-            self.tracker.try_reserve_vec(self.out, 1, MOD)?;
-            self.out.push(0);
+        self.acc = 0;
+        if align == 2 && ((self.out.len() + n - self.start_len) & 1) != 0 {
+            buf[n] = 0;
+            n += 1;
+        }
+        if n > 0 {
+            self.push_bytes(&buf[..n])?;
         }
         Ok(())
     }
@@ -846,37 +1040,70 @@ fn fill_run(row: &mut [u8], start: usize, end: usize, black: bool) {
     }
 }
 
+#[inline]
 fn find_run_end(row: &[u8], start: usize, width: usize, color: bool) -> usize {
-    let mut x = start;
-    while x < width && get_pixel(row, x) == color {
-        x += 1;
+    if start >= width {
+        return width;
     }
-    x
+    let xor_byte = if color { 0xff_u8 } else { 0x00_u8 };
+    let xor_word = if color { u64::MAX } else { 0_u64 };
+
+    let mut byte_idx = start >> 3;
+    let bit_in_byte = start & 7;
+    if bit_in_byte != 0 {
+        let v = (row[byte_idx] ^ xor_byte) & (0xff_u8 >> bit_in_byte);
+        if v != 0 {
+            return (byte_idx * 8 + (v.leading_zeros() as usize)).min(width);
+        }
+        byte_idx += 1;
+    }
+
+    let full_bytes = width >> 3;
+    while byte_idx + 8 <= full_bytes {
+        let word = u64::from_be_bytes([
+            row[byte_idx],
+            row[byte_idx + 1],
+            row[byte_idx + 2],
+            row[byte_idx + 3],
+            row[byte_idx + 4],
+            row[byte_idx + 5],
+            row[byte_idx + 6],
+            row[byte_idx + 7],
+        ]) ^ xor_word;
+        if word != 0 {
+            return byte_idx * 8 + (word.leading_zeros() as usize);
+        }
+        byte_idx += 8;
+    }
+
+    while (byte_idx << 3) < width {
+        let v = row[byte_idx] ^ xor_byte;
+        if v != 0 {
+            return (byte_idx * 8 + (v.leading_zeros() as usize)).min(width);
+        }
+        byte_idx += 1;
+    }
+    width
 }
 
 /// Finds `b1`: the first changing pixel on `ref_row` strictly to the right of `a0` whose color
 /// is opposite to `a0`'s color (`!cur_color`). Returns `width` if none exists.
+#[inline]
 fn find_b1(ref_row: &[u8], a0: isize, width: usize, cur_color: bool) -> usize {
     let target = !cur_color;
     let mut x = if a0 < 0 { 0 } else { (a0 + 1) as usize };
     if x >= width {
         return width;
     }
-    // Check if `x` itself is a changing pixel (from pixel `x-1`, where `x=0` is preceded by white `false`).
     let prev = if x == 0 { false } else { get_pixel(ref_row, x - 1) };
-    if prev != target && get_pixel(ref_row, x) == target {
+    let cur = get_pixel(ref_row, x);
+    if prev != target && cur == target {
         return x;
     }
-    // Advance past any run of `target` first so we land on a true transition to `target`.
-    if get_pixel(ref_row, x) == target {
-        while x < width && get_pixel(ref_row, x) == target {
-            x += 1;
-        }
+    if cur == target {
+        x = find_run_end(ref_row, x, width, target);
     }
-    while x < width && get_pixel(ref_row, x) != target {
-        x += 1;
-    }
-    x
+    find_run_end(ref_row, x, width, !target)
 }
 
 // =============================================================================
@@ -895,7 +1122,7 @@ fn encode_run(bw: &mut BitWriter<'_>, mut run: usize, black: bool) -> TiffResult
         run -= 2560;
     }
     if run >= 64 {
-        let code = if run <= 1728 {
+        let code = if run < 1792 {
             makeup[(run / 64) - 1]
         } else {
             EXT_MAKEUP[(run - 1792) / 64]
@@ -974,6 +1201,125 @@ fn encode_2d_row(
     Ok(())
 }
 
+#[inline]
+fn checked_mul_err(a: usize, b: usize, scheme: u16) -> TiffResult<usize> {
+    a.checked_mul(b)
+        .ok_or_else(|| ccitt_err(scheme, "CCITT byte size overflow"))
+}
+
+#[inline]
+fn checked_ccitt_total(width: u32, rows: u32, scheme: u16) -> TiffResult<(usize, usize, usize)> {
+    if width == 0 {
+        return Err(ccitt_err(scheme, "CCITT image width must be non-zero"));
+    }
+    let w = width as usize;
+    let row_bytes = w.div_ceil(8);
+    let total_bytes = checked_mul_err(row_bytes, rows as usize, scheme)?;
+    Ok((w, row_bytes, total_bytes))
+}
+
+/// Encodes `rows` scanlines (`width` pixels per row, packed MSB-first 1 bit per pixel) using the
+/// configured CCITT scheme, appending compressed bytes onto `out` and emitting RTC/EOFB only when
+/// `emit_rtc` is true.
+pub fn encode_ccitt_strip(
+    input: &[u8],
+    out: &mut Vec<u8>,
+    width: u32,
+    rows: u32,
+    cfg: &CcittConfig,
+    emit_rtc: bool,
+    tracker: &mut AllocTracker,
+) -> TiffResult<()> {
+    cfg.validate()?;
+    let (w, row_bytes, total_bytes) = checked_ccitt_total(width, rows, cfg.scheme)?;
+    if input.len() < total_bytes {
+        return Err(ccitt_err(
+            cfg.scheme,
+            format!(
+                "CCITT input buffer too small: need {total_bytes} bytes, got {}",
+                input.len()
+            ),
+        ));
+    }
+    if rows == 0 {
+        return Ok(());
+    }
+
+    let white_ref = if cfg.scheme == COMPRESSION_CCITTFAX4 {
+        tracker.alloc_bytes(row_bytes as isize, "encode_ccitt")?
+    } else {
+        Vec::new()
+    };
+
+    let res = (|| -> TiffResult<()> {
+        let has_eol = cfg.has_eol();
+        let fill_bits = cfg.fill_bits();
+        let align = cfg.row_alignment();
+        let lsb_first = cfg.fill_order == FILLORDER_LSB2MSB;
+        let is_g3_2d = cfg.is_g3_2d();
+        let k = cfg.g3_2d_k.max(1);
+
+        let hint = (total_bytes / 2).max(32) + (rows as usize) * 2;
+        let mut bw = BitWriter::new(out, hint, tracker);
+
+        for r in 0..(rows as usize) {
+            let cur_row = &input[r * row_bytes..(r + 1) * row_bytes];
+            if has_eol {
+                bw.write_eol(fill_bits)?;
+            }
+            if cfg.scheme == COMPRESSION_CCITTFAX4 {
+                let ref_row = if r == 0 {
+                    &white_ref
+                } else {
+                    &input[(r - 1) * row_bytes..r * row_bytes]
+                };
+                encode_2d_row(&mut bw, cur_row, ref_row, w)?;
+            } else if is_g3_2d {
+                #[allow(clippy::manual_is_multiple_of)]
+                let is_1d = (r as u32) % k == 0;
+                bw.write_bits(u16::from(is_1d), 1)?;
+                if is_1d {
+                    encode_1d_row(&mut bw, cur_row, w)?;
+                } else {
+                    let ref_row = &input[(r - 1) * row_bytes..r * row_bytes];
+                    encode_2d_row(&mut bw, cur_row, ref_row, w)?;
+                }
+            } else {
+                encode_1d_row(&mut bw, cur_row, w)?;
+            }
+
+            if align > 0 {
+                bw.flush_align(align)?;
+            }
+        }
+
+        if emit_rtc {
+            if cfg.scheme == COMPRESSION_CCITTFAX4 {
+                bw.write_eol(false)?;
+                bw.write_eol(false)?;
+            } else if cfg.scheme == COMPRESSION_CCITTFAX3 && (cfg.fax_mode & FAXMODE_NORTC) == 0 {
+                bw.flush_align(1)?;
+                if is_g3_2d {
+                    for _ in 0..6 {
+                        bw.write_bits(0x03, 13)?;
+                    }
+                    bw.flush_align(1)?;
+                } else {
+                    for _ in 0..6 {
+                        bw.write_bits(0x01, 12)?;
+                    }
+                    bw.write_bits(0, 8)?;
+                }
+            }
+        }
+
+        bw.finish(lsb_first)
+    })();
+
+    tracker.free_vec_bytes(white_ref);
+    res
+}
+
 /// Encodes `rows` scanlines (`width` pixels per row, packed MSB-first 1 bit per pixel) using the
 /// configured CCITT scheme, appending compressed bytes onto `out`.
 pub fn encode_ccitt(
@@ -984,100 +1330,19 @@ pub fn encode_ccitt(
     cfg: &CcittConfig,
     tracker: &mut AllocTracker,
 ) -> TiffResult<()> {
-    cfg.validate()?;
-    if width == 0 {
-        return Err(ccitt_err(cfg.scheme, "CCITT image width must be non-zero"));
-    }
-    let w = width as usize;
-    let row_bytes = w.div_ceil(8);
-    let total_u64 = (row_bytes as u64) * u64::from(rows);
-    if (input.len() as u64) < total_u64 {
-        return Err(ccitt_err(
-            cfg.scheme,
-            format!(
-                "CCITT input buffer too small: need {total_u64} bytes, got {}",
-                input.len()
-            ),
-        ));
-    }
-    if rows == 0 {
-        return Ok(());
-    }
-
-    let white_ref = vec![0_u8; row_bytes];
-    let has_eol = cfg.has_eol();
-    let fill_bits = cfg.fill_bits();
-    let align = cfg.row_alignment();
-    let lsb_first = cfg.fill_order == FILLORDER_LSB2MSB;
-    let is_g3_2d = cfg.is_g3_2d();
-    let k = cfg.g3_2d_k.max(1);
-
-    let mut bw = BitWriter::new(out, tracker);
-
-    for r in 0..(rows as usize) {
-        let cur_row = &input[r * row_bytes..(r + 1) * row_bytes];
-        if has_eol {
-            bw.write_eol(fill_bits)?;
-        }
-        if cfg.scheme == COMPRESSION_CCITTFAX4 {
-            let ref_row = if r == 0 {
-                &white_ref
-            } else {
-                &input[(r - 1) * row_bytes..r * row_bytes]
-            };
-            encode_2d_row(&mut bw, cur_row, ref_row, w)?;
-        } else if is_g3_2d {
-            #[allow(clippy::manual_is_multiple_of)]
-            let is_1d = (r as u32) % k == 0;
-            bw.write_bits(u16::from(is_1d), 1)?;
-            if is_1d {
-                encode_1d_row(&mut bw, cur_row, w)?;
-            } else {
-                let ref_row = &input[(r - 1) * row_bytes..r * row_bytes];
-                encode_2d_row(&mut bw, cur_row, ref_row, w)?;
-            }
-        } else {
-            encode_1d_row(&mut bw, cur_row, w)?;
-        }
-
-        if align > 0 {
-            bw.flush_align(align)?;
-        }
-    }
-
-    if cfg.scheme == COMPRESSION_CCITTFAX4 {
-        // EOFB: 2 consecutive EOLs
-        bw.write_eol(false)?;
-        bw.write_eol(false)?;
-    } else if cfg.scheme == COMPRESSION_CCITTFAX3 && (cfg.fax_mode & FAXMODE_NORTC) == 0 {
-        // Match upstream LibTIFF (`Fax3PostEncode` + `Fax3Close`): flush partial scanline byte,
-        // then write 6 RTC EOLs (13-bit EOL+1 in G3-2D, or 12-bit EOL + 0x00 flush byte in 1D).
-        bw.flush_align(1)?;
-        if is_g3_2d {
-            for _ in 0..6 {
-                bw.write_bits(0x03, 13)?;
-            }
-            bw.flush_align(1)?;
-        } else {
-            for _ in 0..6 {
-                bw.write_bits(0x01, 12)?;
-            }
-            bw.write_bits(0, 8)?;
-        }
-    }
-
-    bw.finish(lsb_first)
+    encode_ccitt_strip(input, out, width, rows, cfg, true, tracker)
 }
 
 // =============================================================================
-// 1D, 2D & Uncompressed Decode with graceful error recovery
+// 1D, 2D & Uncompressed Decode with LibTIFF 4.7.2 recovery semantics
 // =============================================================================
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowDecodeOutcome {
     Ok,
     PrematureEol,
-    Error,
+    Eof,
+    BadCode,
 }
 
 fn decode_uncompressed_segment(
@@ -1090,12 +1355,17 @@ fn decode_uncompressed_segment(
     let mut zeros = 0_u32;
     while *x < width {
         let Some(bit) = br.read_bit() else {
-            return RowDecodeOutcome::Error;
+            return RowDecodeOutcome::Eof;
         };
         if bit == 0 {
             zeros = zeros.saturating_add(1);
             if zeros > 11 {
-                return RowDecodeOutcome::PrematureEol;
+                while let Some(b) = br.read_bit() {
+                    if b == 1 {
+                        return RowDecodeOutcome::PrematureEol;
+                    }
+                }
+                return RowDecodeOutcome::Eof;
             }
         } else if zeros <= 4 {
             let white_n = (zeros as usize).min(width - *x);
@@ -1116,7 +1386,7 @@ fn decode_uncompressed_segment(
             fill_run(row, *x, *x + trailing_white, false);
             *x += trailing_white;
             let Some(t) = br.read_bit() else {
-                return RowDecodeOutcome::Error;
+                return RowDecodeOutcome::Eof;
             };
             *next_color = t != 0;
             return RowDecodeOutcome::Ok;
@@ -1134,18 +1404,17 @@ fn decode_huff_run(
     x: &mut usize,
     width: usize,
 ) -> RowDecodeOutcome {
-    let trie = if black { black_trie() } else { white_trie() };
+    let lut = if black { black_lut() } else { white_lut() };
     let mut total = 0_usize;
     loop {
-        let Some(sym) = trie.decode_sym(br) else {
-            return RowDecodeOutcome::Error;
-        };
-        match sym {
-            Sym::Eol => return RowDecodeOutcome::PrematureEol,
-            Sym::Run { len, is_makeup } => {
+        match lut.decode_sym(br) {
+            HuffResult::Eol => return RowDecodeOutcome::PrematureEol,
+            HuffResult::PrematureEof => return RowDecodeOutcome::Eof,
+            HuffResult::InvalidCode => return RowDecodeOutcome::BadCode,
+            HuffResult::Sym { len, is_makeup } => {
                 total = total.saturating_add(usize::from(len));
-                if *x + total > width {
-                    return RowDecodeOutcome::Error;
+                if total > width - *x {
+                    return RowDecodeOutcome::BadCode;
                 }
                 if !is_makeup {
                     fill_run(row, *x, *x + total, black);
@@ -1182,8 +1451,10 @@ fn decode_2d_row(
     let mut cur_color = false;
 
     while x < width {
-        let Some(mode) = decode_2d_mode(br) else {
-            return RowDecodeOutcome::Error;
+        let mode = match decode_2d_mode(br) {
+            Mode2DResult::Ok(m) => m,
+            Mode2DResult::Eof => return RowDecodeOutcome::Eof,
+            Mode2DResult::Invalid => return RowDecodeOutcome::BadCode,
         };
         match mode {
             Mode2D::Eol => return RowDecodeOutcome::PrematureEol,
@@ -1200,28 +1471,31 @@ fn decode_2d_row(
             }
             Mode2D::Vert(delta) => {
                 let b1 = find_b1(ref_row, a0, width, cur_color);
-                let target = (b1 as isize) + isize::from(delta);
-                if target < (x as isize) || target > (width as isize) {
-                    return RowDecodeOutcome::Error;
+                let Some(a1) = b1.checked_add_signed(isize::from(delta)) else {
+                    return RowDecodeOutcome::BadCode;
+                };
+                if a1 < x || a1 > width {
+                    return RowDecodeOutcome::BadCode;
                 }
-                let a1 = target as usize;
                 fill_run(row, x, a1, cur_color);
                 x = a1;
                 a0 = a1 as isize;
                 cur_color = !cur_color;
             }
             Mode2D::Horizontal => {
-                if decode_huff_run(br, cur_color, row, &mut x, width) != RowDecodeOutcome::Ok {
-                    return RowDecodeOutcome::Error;
+                let r1 = decode_huff_run(br, cur_color, row, &mut x, width);
+                if r1 != RowDecodeOutcome::Ok {
+                    return r1;
                 }
-                if decode_huff_run(br, !cur_color, row, &mut x, width) != RowDecodeOutcome::Ok {
-                    return RowDecodeOutcome::Error;
+                let r2 = decode_huff_run(br, !cur_color, row, &mut x, width);
+                if r2 != RowDecodeOutcome::Ok {
+                    return r2;
                 }
                 a0 = x as isize;
             }
             Mode2D::Uncompressed => {
                 if !uncomp_allowed {
-                    return RowDecodeOutcome::Error;
+                    return RowDecodeOutcome::BadCode;
                 }
                 let res = decode_uncompressed_segment(br, row, &mut x, width, &mut cur_color);
                 if res != RowDecodeOutcome::Ok {
@@ -1234,37 +1508,45 @@ fn decode_2d_row(
     RowDecodeOutcome::Ok
 }
 
-/// Decodes `rows` scanlines (`width` pixels per row) of CCITT compressed bilevel data into `out`,
-/// updating `cfg.bad_fax_lines`, `cfg.clean_fax_data`, and `cfg.consecutive_bad_fax_lines` on
-/// noisy or truncated fax lines without panicking or indexing out of bounds.
-pub fn decode_ccitt(
+struct FaxLineStats<'a>(&'a mut CcittConfig, u32);
+
+impl FaxLineStats<'_> {
+    fn record_bad(&mut self, has_eol: bool) {
+        self.0.bad_fax_lines = self.0.bad_fax_lines.saturating_add(1);
+        self.1 = self.1.saturating_add(1);
+        self.0.consecutive_bad_fax_lines = self.0.consecutive_bad_fax_lines.max(self.1);
+        self.0.clean_fax_data = if has_eol {
+            CLEANFAXDATA_REGENERATED
+        } else {
+            CLEANFAXDATA_UNCLEAN
+        };
+    }
+
+    fn record_good(&mut self) {
+        self.1 = 0;
+    }
+}
+
+fn decode_ccitt_core(
     input: &[u8],
     out: &mut [u8],
     width: u32,
     rows: u32,
-    cfg: &mut CcittConfig,
+    cfg: &CcittConfig,
+    tracker: &mut AllocTracker,
+    mut stats: Option<&mut FaxLineStats<'_>>,
 ) -> TiffResult<usize> {
     cfg.validate()?;
-    if width == 0 {
-        return Err(ccitt_err(cfg.scheme, "CCITT image width must be non-zero"));
-    }
-    let w = width as usize;
-    let row_bytes = w.div_ceil(8);
-    let total_u64 = (row_bytes as u64) * u64::from(rows);
-    if (out.len() as u64) < total_u64 {
+    let (w, row_bytes, total_bytes) = checked_ccitt_total(width, rows, cfg.scheme)?;
+    if out.len() < total_bytes {
         return Err(ccitt_err(
             cfg.scheme,
             format!(
-                "CCITT output buffer too small: need {total_u64} bytes, got {}",
+                "CCITT output buffer too small: need {total_bytes} bytes, got {}",
                 out.len()
             ),
         ));
     }
-    let total_bytes = total_u64 as usize;
-
-    cfg.bad_fax_lines = 0;
-    cfg.consecutive_bad_fax_lines = 0;
-    cfg.clean_fax_data = CLEANFAXDATA_CLEAN;
     if rows == 0 {
         return Ok(0);
     }
@@ -1276,71 +1558,145 @@ pub fn decode_ccitt(
     let is_g4 = cfg.scheme == COMPRESSION_CCITTFAX4;
     let uncomp_allowed = cfg.uncompressed_allowed();
 
-    let mut br = BitReader::new(input, lsb_first);
-    let mut prev_row = vec![0_u8; row_bytes];
-    let mut cur_consecutive = 0_u32;
+    let white_ref = if is_g4 || is_g3_2d {
+        tracker.alloc_bytes(row_bytes as isize, "decode_ccitt")?
+    } else {
+        Vec::new()
+    };
 
-    for r in 0..(rows as usize) {
-        let cur_row = &mut out[r * row_bytes..(r + 1) * row_bytes];
-        cur_row.fill(0);
+    let res = (|| -> TiffResult<usize> {
+        let mut br = BitReader::new(input, lsb_first);
+        let mut eol_consumed = false;
 
-        let mut line_ok = true;
-        if has_eol {
-            match br.sync_eol() {
-                Ok(clean) => {
-                    if !clean && r == 0 {
-                        // Skipped non-zero garbage before initial EOL.
-                        line_ok = false;
+        for r in 0..(rows as usize) {
+            let (prev_rows, tail_rows) = out.split_at_mut(r * row_bytes);
+            let cur_row = &mut tail_rows[..row_bytes];
+            cur_row.fill(0);
+
+            if has_eol {
+                if eol_consumed {
+                    eol_consumed = false;
+                } else if br.sync_eol().is_err() {
+                    if is_g3_2d {
+                        return Err(ccitt_err(cfg.scheme, "Fax3Decode2D: Premature EOF"));
+                    }
+                    // G3-1D EOF: zero remaining rows, record stats if tracked, return Ok.
+                    tail_rows[row_bytes..total_bytes - r * row_bytes].fill(0);
+                    if let Some(st) = stats.as_deref_mut() {
+                        for _ in r..(rows as usize) {
+                            st.record_bad(true);
+                        }
+                    }
+                    return Ok(total_bytes);
+                }
+            }
+
+            let ref_row: &[u8] = if r == 0 {
+                &white_ref
+            } else if is_g4 || is_g3_2d {
+                &prev_rows[(r - 1) * row_bytes..r * row_bytes]
+            } else {
+                &[]
+            };
+
+            let outcome = if is_g4 {
+                decode_2d_row(&mut br, cur_row, ref_row, w, uncomp_allowed)
+            } else if is_g3_2d {
+                match br.read_bit() {
+                    Some(1) => decode_1d_row(&mut br, cur_row, w),
+                    Some(_) => decode_2d_row(&mut br, cur_row, ref_row, w, uncomp_allowed),
+                    None => RowDecodeOutcome::Eof,
+                }
+            } else {
+                decode_1d_row(&mut br, cur_row, w)
+            };
+
+            match outcome {
+                RowDecodeOutcome::Ok => {
+                    if let Some(st) = stats.as_deref_mut() {
+                        st.record_good();
                     }
                 }
-                Err(()) => {
-                    // Stream exhausted before EOL for this row: regenerate from previous row.
-                    cur_row.copy_from_slice(&prev_row);
-                    cfg.bad_fax_lines = cfg.bad_fax_lines.saturating_add(1);
-                    cur_consecutive = cur_consecutive.saturating_add(1);
-                    cfg.consecutive_bad_fax_lines =
-                        cfg.consecutive_bad_fax_lines.max(cur_consecutive);
-                    cfg.clean_fax_data = CLEANFAXDATA_REGENERATED;
-                    continue;
+                RowDecodeOutcome::PrematureEol => {
+                    if is_g4 {
+                        if r == 0 {
+                            return Err(ccitt_err(cfg.scheme, "Fax4Decode: Premature EOL/EOFB"));
+                        }
+                        return Ok(total_bytes);
+                    }
+                    eol_consumed = true;
+                    if let Some(st) = stats.as_deref_mut() {
+                        st.record_bad(has_eol);
+                    }
+                }
+                RowDecodeOutcome::Eof => {
+                    if is_g4 {
+                        if r == 0 {
+                            return Err(ccitt_err(cfg.scheme, "Fax4Decode: Premature EOF"));
+                        }
+                        return Ok(total_bytes);
+                    }
+                    if !has_eol || is_g3_2d {
+                        return Err(ccitt_err(cfg.scheme, "CCITT premature EOF"));
+                    }
+                    // G3-1D EOF: preserve partial cur_row, zero remaining rows, return Ok.
+                    tail_rows[row_bytes..total_bytes - r * row_bytes].fill(0);
+                    if let Some(st) = stats.as_deref_mut() {
+                        for _ in r..(rows as usize) {
+                            st.record_bad(true);
+                        }
+                    }
+                    return Ok(total_bytes);
+                }
+                RowDecodeOutcome::BadCode => {
+                    if is_g4 {
+                        if r == 0 {
+                            return Err(ccitt_err(cfg.scheme, "Fax4Decode: Bad code word"));
+                        }
+                        return Ok(total_bytes);
+                    }
+                    if let Some(st) = stats.as_deref_mut() {
+                        st.record_bad(has_eol);
+                    }
                 }
             }
-        }
 
-        let outcome = if is_g4 {
-            decode_2d_row(&mut br, cur_row, &prev_row, w, uncomp_allowed)
-        } else if is_g3_2d {
-            match br.read_bit() {
-                Some(1) => decode_1d_row(&mut br, cur_row, w),
-                Some(_) => decode_2d_row(&mut br, cur_row, &prev_row, w, uncomp_allowed),
-                None => RowDecodeOutcome::Error,
+            if align > 0 {
+                br.align_to_bytes(align);
             }
-        } else {
-            decode_1d_row(&mut br, cur_row, w)
-        };
-
-        if outcome != RowDecodeOutcome::Ok {
-            line_ok = false;
         }
 
-        if !line_ok {
-            cur_row.copy_from_slice(&prev_row);
-            cfg.bad_fax_lines = cfg.bad_fax_lines.saturating_add(1);
-            cur_consecutive = cur_consecutive.saturating_add(1);
-            cfg.consecutive_bad_fax_lines = cfg.consecutive_bad_fax_lines.max(cur_consecutive);
-            cfg.clean_fax_data = if has_eol {
-                CLEANFAXDATA_REGENERATED
-            } else {
-                CLEANFAXDATA_UNCLEAN
-            };
-        } else {
-            cur_consecutive = 0;
-            prev_row.copy_from_slice(cur_row);
-        }
+        Ok(total_bytes)
+    })();
 
-        if align > 0 {
-            br.align_to_bytes(align);
-        }
-    }
+    tracker.free_vec_bytes(white_ref);
+    res
+}
 
-    Ok(total_bytes)
+/// Decodes `rows` scanlines (`width` pixels per row) of CCITT compressed bilevel data into `out`
+/// with LibTIFF 4.7.2 `Fax3`/`Fax4` semantics, without mutating `cfg` error-count fields.
+pub fn decode_ccitt_tracked(
+    input: &[u8],
+    out: &mut [u8],
+    width: u32,
+    rows: u32,
+    cfg: &CcittConfig,
+    tracker: &mut AllocTracker,
+) -> TiffResult<usize> {
+    decode_ccitt_core(input, out, width, rows, cfg, tracker, None)
+}
+
+/// Compatibility shim around [`decode_ccitt_tracked`] that also populates `cfg.bad_fax_lines`,
+/// `cfg.clean_fax_data`, and `cfg.consecutive_bad_fax_lines` for existing `CcittCodec` callers.
+pub fn decode_ccitt(
+    input: &[u8],
+    out: &mut [u8],
+    width: u32,
+    rows: u32,
+    cfg: &mut CcittConfig,
+) -> TiffResult<usize> {
+    let snapshot = cfg.clone();
+    let mut tracker = AllocTracker::default();
+    let mut stats = FaxLineStats(cfg, 0);
+    decode_ccitt_core(input, out, width, rows, &snapshot, &mut tracker, Some(&mut stats))
 }

@@ -26,9 +26,13 @@
 //! including early-change MSB-first encoding/decoding and legacy LSB-first non-early-change
 //! `LZWDecodeCompat` support with bounded, recursion-free 4096-entry dictionary validation.
 
+#![deny(unsafe_code)]
+
+use core::fmt;
+
 use tiff_core::alloc::AllocTracker;
 use tiff_core::error::{DiagArg, Diagnostic, TiffError, TiffResult};
-use tiff_core::tags::{COMPRESSION_LZW, TIFFTAG_PREDICTOR};
+use tiff_core::tags::{COMPRESSION_LZW, SAMPLEFORMAT_IEEEFP, TIFFTAG_PREDICTOR};
 use tiff_io::codec_hooks::{CodecDirSnapshot, CodecFieldVal, CodecIoContext};
 use tiff_io::field::{codec_fields_for_scheme, FieldDescriptor};
 
@@ -58,7 +62,7 @@ trait LzwBitSource {
 struct MsbBitReader<'a> {
     data: &'a [u8],
     pos: usize,
-    bitbuf: u32,
+    bitbuf: u64,
     bits: u8,
 }
 
@@ -74,17 +78,33 @@ impl<'a> MsbBitReader<'a> {
 }
 
 impl LzwBitSource for MsbBitReader<'_> {
+    #[inline]
     fn next_code(&mut self, nbits: u8) -> Option<u16> {
-        while self.bits < nbits {
-            let b = *self.data.get(self.pos)?;
-            self.pos += 1;
-            self.bitbuf = (self.bitbuf << 8) | u32::from(b);
-            self.bits += 8;
+        if self.bits < nbits {
+            if self.data.len() - self.pos >= 4 {
+                let p = self.pos;
+                let chunk = u32::from_be_bytes([
+                    self.data[p],
+                    self.data[p + 1],
+                    self.data[p + 2],
+                    self.data[p + 3],
+                ]);
+                self.bitbuf = (self.bitbuf << 32) | u64::from(chunk);
+                self.pos = p + 4;
+                self.bits += 32;
+            } else {
+                while self.bits < nbits {
+                    let b = *self.data.get(self.pos)?;
+                    self.pos += 1;
+                    self.bitbuf = (self.bitbuf << 8) | u64::from(b);
+                    self.bits += 8;
+                }
+            }
         }
         let shift = self.bits - nbits;
-        let mask = (1_u32 << nbits) - 1;
+        let mask = (1_u64 << nbits) - 1;
         let code = ((self.bitbuf >> shift) & mask) as u16;
-        self.bits -= nbits;
+        self.bits = shift;
         Some(code)
     }
 }
@@ -92,7 +112,7 @@ impl LzwBitSource for MsbBitReader<'_> {
 struct LsbBitReader<'a> {
     data: &'a [u8],
     pos: usize,
-    bitbuf: u32,
+    bitbuf: u64,
     bits: u8,
 }
 
@@ -108,14 +128,30 @@ impl<'a> LsbBitReader<'a> {
 }
 
 impl LzwBitSource for LsbBitReader<'_> {
+    #[inline]
     fn next_code(&mut self, nbits: u8) -> Option<u16> {
-        while self.bits < nbits {
-            let b = *self.data.get(self.pos)?;
-            self.pos += 1;
-            self.bitbuf |= u32::from(b) << self.bits;
-            self.bits += 8;
+        if self.bits < nbits {
+            if self.data.len() - self.pos >= 4 {
+                let p = self.pos;
+                let chunk = u32::from_le_bytes([
+                    self.data[p],
+                    self.data[p + 1],
+                    self.data[p + 2],
+                    self.data[p + 3],
+                ]);
+                self.bitbuf |= u64::from(chunk) << self.bits;
+                self.pos = p + 4;
+                self.bits += 32;
+            } else {
+                while self.bits < nbits {
+                    let b = *self.data.get(self.pos)?;
+                    self.pos += 1;
+                    self.bitbuf |= u64::from(b) << self.bits;
+                    self.bits += 8;
+                }
+            }
         }
-        let mask = (1_u32 << nbits) - 1;
+        let mask = (1_u64 << nbits) - 1;
         let code = (self.bitbuf & mask) as u16;
         self.bitbuf >>= nbits;
         self.bits -= nbits;
@@ -188,12 +224,25 @@ fn emit_chain(
     Ok(())
 }
 
-fn decode_lzw_core<R: LzwBitSource>(
+#[inline]
+fn bump_decode_width(early_change: bool, free_ent: u16, nbits: &mut u8, maxcode: &mut u16) {
+    let should_bump = if early_change {
+        free_ent >= *maxcode
+    } else {
+        free_ent > *maxcode
+    };
+    if should_bump && *nbits < MAX_BITS {
+        *nbits += 1;
+        *maxcode = (1_u16 << *nbits) - 1;
+    }
+}
+
+fn decode_lzw_with_table<R: LzwBitSource>(
     reader: &mut R,
     early_change: bool,
+    table: &mut [LzwEntry; MAX_CODE_TABLE],
     out: &mut [u8],
 ) -> TiffResult<usize> {
-    let mut table = build_base_table();
     let mut nbits = MIN_BITS;
     let mut maxcode = (1_u16 << MIN_BITS) - 1;
     let mut free_ent = CODE_FIRST;
@@ -239,51 +288,78 @@ fn decode_lzw_core<R: LzwBitSource>(
         }
 
         let prev_entry = table[usize::from(prev)];
-        let (emit_len, new_first_byte) = if code < free_ent {
-            let entry = table[usize::from(code)];
-            let len = usize::from(entry.len);
-            emit_chain(&table, code, len, &mut out[out_pos..])?;
-            (len, entry.first_byte)
+        let new_first_byte = if code < 256 {
+            let b = code as u8;
+            out[out_pos] = b;
+            out_pos += 1;
+            b
         } else {
-            // KwKwK case: code == free_ent; prev string + first_byte(prev).
-            let prev_len = usize::from(prev_entry.len);
-            let total_len = prev_len + 1;
-            let first = prev_entry.first_byte;
-            if prev_len < out.len() - out_pos {
-                out[out_pos + prev_len] = first;
+            let rem = out.len() - out_pos;
+            if code < free_ent {
+                let entry = table[usize::from(code)];
+                let len = usize::from(entry.len);
+                if len <= rem {
+                    let mut cur = code;
+                    for slot in out[out_pos..out_pos + len].iter_mut().rev() {
+                        let e = table[usize::from(cur)];
+                        *slot = e.last_byte;
+                        cur = e.prefix;
+                    }
+                    out_pos += len;
+                } else {
+                    emit_chain(table, code, len, &mut out[out_pos..])?;
+                    out_pos = out.len();
+                }
+                entry.first_byte
+            } else {
+                // KwKwK case: code == free_ent; prev string + first_byte(prev).
+                let prev_len = usize::from(prev_entry.len);
+                let total_len = prev_len + 1;
+                let first = prev_entry.first_byte;
+                if total_len <= rem {
+                    out[out_pos + prev_len] = first;
+                    let mut cur = prev;
+                    for slot in out[out_pos..out_pos + prev_len].iter_mut().rev() {
+                        let e = table[usize::from(cur)];
+                        *slot = e.last_byte;
+                        cur = e.prefix;
+                    }
+                    out_pos += total_len;
+                } else {
+                    if prev_len < rem {
+                        out[out_pos + prev_len] = first;
+                    }
+                    emit_chain(table, prev, prev_len, &mut out[out_pos..])?;
+                    out_pos = out.len();
+                }
+                first
             }
-            emit_chain(&table, prev, prev_len, &mut out[out_pos..])?;
-            (total_len, first)
         };
 
-        out_pos = out_pos.saturating_add(emit_len).min(out.len());
-
         if usize::from(free_ent) < MAX_CODE_TABLE {
-            // Since at most 4096 - 258 = 3838 entries are added per table reset,
-            // next_len is strictly bounded by 3839 <= MAX_CODE_TABLE.
-            let next_len = prev_entry.len + 1;
             table[usize::from(free_ent)] = LzwEntry {
                 prefix: prev,
                 first_byte: prev_entry.first_byte,
                 last_byte: new_first_byte,
-                len: next_len,
+                len: prev_entry.len + 1,
             };
             free_ent += 1;
-            let should_bump = if early_change {
-                free_ent >= maxcode
-            } else {
-                free_ent > maxcode
-            };
-            if should_bump && nbits < MAX_BITS {
-                nbits += 1;
-                maxcode = (1_u16 << nbits) - 1;
-            }
+            bump_decode_width(early_change, free_ent, &mut nbits, &mut maxcode);
         }
 
         old_code = Some(code);
     }
 
     Ok(out_pos)
+}
+
+fn decode_lzw_core<R: LzwBitSource>(
+    reader: &mut R,
+    early_change: bool,
+    out: &mut [u8],
+) -> TiffResult<usize> {
+    let mut table = build_base_table();
+    decode_lzw_with_table(reader, early_change, &mut table, out)
 }
 
 /// Returns `true` if `input` starts with the legacy LibTIFF 3.x LSB-first non-early-change
@@ -317,19 +393,33 @@ pub fn decode_lzw_compat(input: &[u8], out: &mut [u8]) -> TiffResult<usize> {
     decode_lzw_core(&mut reader, false, out)
 }
 
-/// Decodes an LZW stream into `out`, auto-detecting normal MSB-first early-change TIFF LZW vs
-/// legacy LSB-first non-early-change `LZWDecodeCompat`, returning `(decoded_bytes, is_legacy)`.
-pub fn decode_lzw_with_diag(input: &[u8], out: &mut [u8]) -> TiffResult<(usize, bool)> {
+fn decode_lzw_dispatch(
+    input: &[u8],
+    out: &mut [u8],
+    table: &mut [LzwEntry; MAX_CODE_TABLE],
+) -> TiffResult<(usize, bool)> {
     if out.is_empty() {
         return Ok((0, false));
     }
     if is_legacy_lsb_lzw(input) {
-        let decoded = decode_lzw_compat(input, out)?;
+        let mut reader = LsbBitReader::new(input);
+        let decoded = decode_lzw_with_table(&mut reader, false, table, out)?;
         Ok((decoded, true))
     } else {
-        let decoded = decode_lzw_msb(input, out)?;
+        if input.is_empty() {
+            return Err(lzw_err("LZWDecode: Empty compressed input"));
+        }
+        let mut reader = MsbBitReader::new(input);
+        let decoded = decode_lzw_with_table(&mut reader, true, table, out)?;
         Ok((decoded, false))
     }
+}
+
+/// Decodes an LZW stream into `out`, auto-detecting normal MSB-first early-change TIFF LZW vs
+/// legacy LSB-first non-early-change `LZWDecodeCompat`, returning `(decoded_bytes, is_legacy)`.
+pub fn decode_lzw_with_diag(input: &[u8], out: &mut [u8]) -> TiffResult<(usize, bool)> {
+    let mut table = build_base_table();
+    decode_lzw_dispatch(input, out, &mut table)
 }
 
 /// Decodes an LZW stream into `out`, auto-detecting normal MSB-first early-change TIFF LZW vs
@@ -340,13 +430,16 @@ pub fn decode_lzw(input: &[u8], out: &mut [u8]) -> TiffResult<usize> {
 
 struct MsbBitWriter<'a> {
     out: &'a mut Vec<u8>,
-    bitbuf: u32,
+    bitbuf: u64,
     bits: u8,
     max_hint: usize,
 }
 
 impl<'a> MsbBitWriter<'a> {
-    fn new(out: &'a mut Vec<u8>, max_hint: usize) -> Self {
+    fn new(out: &'a mut Vec<u8>, max_hint: usize, tracker: &mut AllocTracker) -> Self {
+        if max_hint > 0 && out.capacity() - out.len() < max_hint {
+            let _ = tracker.try_reserve_vec(out, max_hint, LZW_MODULE);
+        }
         Self {
             out,
             bitbuf: 0,
@@ -355,33 +448,48 @@ impl<'a> MsbBitWriter<'a> {
         }
     }
 
-    fn push_byte(&mut self, byte: u8, tracker: &mut AllocTracker) -> TiffResult<()> {
-        if self.out.len() == self.out.capacity() {
-            let step = self.out.len().max(32).min(self.max_hint.max(1));
-            if tracker.try_reserve_vec(self.out, step, LZW_MODULE).is_err() {
-                tracker.try_reserve_vec(self.out, 1, LZW_MODULE)?;
+    fn push_bytes(&mut self, bytes: &[u8], tracker: &mut AllocTracker) -> TiffResult<()> {
+        if self.out.capacity() - self.out.len() < bytes.len() {
+            let step = self.out.len().max(64).min(self.max_hint.max(bytes.len()));
+            if step <= bytes.len() || tracker.try_reserve_vec(self.out, step, LZW_MODULE).is_err() {
+                tracker.try_reserve_vec(self.out, bytes.len(), LZW_MODULE)?;
             }
         }
-        self.out.push(byte);
+        self.out.extend_from_slice(bytes);
         Ok(())
     }
 
+    #[inline]
     fn write_code(&mut self, code: u16, nbits: u8, tracker: &mut AllocTracker) -> TiffResult<()> {
-        self.bitbuf = (self.bitbuf << nbits) | u32::from(code);
+        self.bitbuf = (self.bitbuf << nbits) | u64::from(code);
         self.bits += nbits;
-        while self.bits >= 8 {
-            self.bits -= 8;
-            let byte = (self.bitbuf >> self.bits) as u8;
-            self.push_byte(byte, tracker)?;
+        if self.bits >= 32 {
+            self.bits -= 32;
+            let bytes = ((self.bitbuf >> self.bits) as u32).to_be_bytes();
+            if self.out.len() + 4 <= self.out.capacity() {
+                self.out.extend_from_slice(&bytes);
+            } else {
+                self.push_bytes(&bytes, tracker)?;
+            }
         }
         Ok(())
     }
 
     fn flush(&mut self, tracker: &mut AllocTracker) -> TiffResult<()> {
+        let mut tail = [0_u8; 8];
+        let mut n = 0_usize;
+        while self.bits >= 8 {
+            self.bits -= 8;
+            tail[n] = (self.bitbuf >> self.bits) as u8;
+            n += 1;
+        }
         if self.bits > 0 {
-            let byte = (self.bitbuf << (8 - self.bits)) as u8;
-            self.push_byte(byte, tracker)?;
+            tail[n] = (self.bitbuf << (8 - self.bits)) as u8;
+            n += 1;
             self.bits = 0;
+        }
+        if n > 0 {
+            self.push_bytes(&tail[..n], tracker)?;
         }
         Ok(())
     }
@@ -394,19 +502,23 @@ fn hash_slot(prefix: u16, byte: u8) -> usize {
 }
 
 #[inline]
-fn pack_hash_entry(prefix: u16, byte: u8, code: u16) -> u32 {
-    (u32::from(prefix) << 20) | (u32::from(byte) << 12) | u32::from(code)
+fn advance_hash_epoch(slots: &mut [u64; HASH_SIZE], epoch: &mut u32) {
+    *epoch = epoch.wrapping_add(1);
+    if *epoch == 0 {
+        slots.fill(0);
+        *epoch = 1;
+    }
 }
 
-/// Encodes `input` using TIFF 6.0 MSB-first early-change LZW compression (`LZWEncode`),
-/// appending compressed bytes into `out` while bounding reservations via `tracker`.
-pub fn encode_lzw(
+fn encode_lzw_with_table(
     input: &[u8],
     out: &mut Vec<u8>,
+    slots: &mut [u64; HASH_SIZE],
+    epoch: &mut u32,
     tracker: &mut AllocTracker,
 ) -> TiffResult<()> {
     let worst_hint = input.len().saturating_mul(3) / 2 + 8;
-    let mut writer = MsbBitWriter::new(out, worst_hint);
+    let mut writer = MsbBitWriter::new(out, worst_hint, tracker);
 
     writer.write_code(CODE_CLEAR, MIN_BITS, tracker)?;
     if input.is_empty() {
@@ -414,7 +526,7 @@ pub fn encode_lzw(
         return writer.flush(tracker);
     }
 
-    let mut hash_tab = [0_u32; HASH_SIZE];
+    advance_hash_epoch(slots, epoch);
     let mut nbits = MIN_BITS;
     let mut maxcode = (1_u16 << MIN_BITS) - 1;
     let mut free_ent = CODE_FIRST;
@@ -422,14 +534,15 @@ pub fn encode_lzw(
 
     for &b in &input[1..] {
         let mut idx = hash_slot(ent, b);
-        let key_prefix = (u32::from(ent) << 20) | (u32::from(b) << 12);
+        let cur_epoch = u64::from(*epoch);
+        let tag_and_key = (cur_epoch << 32) | (u64::from(ent) << 20) | (u64::from(b) << 12);
         let mut found = None;
         loop {
-            let slot = hash_tab[idx];
-            if slot == 0 {
+            let slot = slots[idx];
+            if (slot >> 32) != cur_epoch {
                 break;
             }
-            if (slot & !0xfff) == key_prefix {
+            if (slot & !0xfff_u64) == tag_and_key {
                 found = Some((slot & 0xfff) as u16);
                 break;
             }
@@ -442,12 +555,12 @@ pub fn encode_lzw(
         }
 
         writer.write_code(ent, nbits, tracker)?;
-        hash_tab[idx] = pack_hash_entry(ent, b, free_ent);
+        slots[idx] = tag_and_key | u64::from(free_ent);
         free_ent += 1;
 
         if free_ent >= ENCODE_RESET_THRESHOLD {
             writer.write_code(CODE_CLEAR, nbits, tracker)?;
-            hash_tab.fill(0);
+            advance_hash_epoch(slots, epoch);
             free_ent = CODE_FIRST;
             nbits = MIN_BITS;
             maxcode = (1_u16 << MIN_BITS) - 1;
@@ -459,15 +572,68 @@ pub fn encode_lzw(
     }
 
     writer.write_code(ent, nbits, tracker)?;
+    // Match LibTIFF `LZWPostEncode`: advance `free_ent` / code width / CLEAR before emitting EOI.
+    free_ent += 1;
+    if free_ent >= ENCODE_RESET_THRESHOLD {
+        writer.write_code(CODE_CLEAR, nbits, tracker)?;
+        nbits = MIN_BITS;
+    } else if free_ent > maxcode && nbits < MAX_BITS {
+        nbits += 1;
+    }
     writer.write_code(CODE_EOI, nbits, tracker)?;
     writer.flush(tracker)
 }
 
+/// Encodes `input` using TIFF 6.0 MSB-first early-change LZW compression (`LZWEncode`),
+/// appending compressed bytes into `out` while bounding reservations via `tracker`.
+pub fn encode_lzw(
+    input: &[u8],
+    out: &mut Vec<u8>,
+    tracker: &mut AllocTracker,
+) -> TiffResult<()> {
+    let mut slots = [0_u64; HASH_SIZE];
+    let mut epoch = 0_u32;
+    encode_lzw_with_table(input, out, &mut slots, &mut epoch, tracker)
+}
+
 /// Codec implementation for `COMPRESSION_LZW` (5).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Default)]
 pub struct LzwCodec {
     predictor: Option<u16>,
     last_decode_was_compat: bool,
+    hash_slots: Option<Box<[u64; HASH_SIZE]>>,
+    hash_epoch: u32,
+    decode_table: Option<Box<[LzwEntry; MAX_CODE_TABLE]>>,
+}
+
+impl Clone for LzwCodec {
+    fn clone(&self) -> Self {
+        Self {
+            predictor: self.predictor,
+            last_decode_was_compat: self.last_decode_was_compat,
+            hash_slots: None,
+            hash_epoch: 0,
+            decode_table: None,
+        }
+    }
+}
+
+impl PartialEq for LzwCodec {
+    fn eq(&self, other: &Self) -> bool {
+        self.predictor == other.predictor
+            && self.last_decode_was_compat == other.last_decode_was_compat
+    }
+}
+
+impl Eq for LzwCodec {}
+
+impl fmt::Debug for LzwCodec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LzwCodec")
+            .field("predictor", &self.predictor)
+            .field("last_decode_was_compat", &self.last_decode_was_compat)
+            .finish()
+    }
 }
 
 impl LzwCodec {
@@ -495,6 +661,12 @@ impl LzwCodec {
                 }
             }
             PredictorKind::FloatingPoint => {
+                if dir.sample_format != SAMPLEFORMAT_IEEEFP {
+                    return Err(TiffError::Unsupported(format!(
+                        "Floating point \"Predictor\" not supported with {} data format",
+                        dir.sample_format
+                    )));
+                }
                 if !matches!(dir.bits_per_sample, 16 | 24 | 32 | 64) {
                     return Err(TiffError::Unsupported(format!(
                         "Floating point Predictor not supported with {}-bit samples",
@@ -602,7 +774,10 @@ impl CompressionCodec for LzwCodec {
         } else {
             out.len()
         };
-        let (decoded, is_compat) = decode_lzw_with_diag(input, &mut out[..target])?;
+        let table = self
+            .decode_table
+            .get_or_insert_with(|| Box::new(build_base_table()));
+        let (decoded, is_compat) = decode_lzw_dispatch(input, &mut out[..target], table)?;
         self.last_decode_was_compat = is_compat;
         Ok(decoded)
     }
@@ -614,7 +789,8 @@ impl CompressionCodec for LzwCodec {
         _chunk: &ChunkInfo,
         tracker: &mut AllocTracker,
     ) -> TiffResult<()> {
-        encode_lzw(input, out, tracker)
+        let slots = self.hash_slots.get_or_insert_with(|| Box::new([0_u64; HASH_SIZE]));
+        encode_lzw_with_table(input, out, slots, &mut self.hash_epoch, tracker)
     }
 
     fn clone_codec(&self) -> Box<dyn CompressionCodec> {

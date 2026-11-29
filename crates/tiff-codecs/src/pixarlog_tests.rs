@@ -24,7 +24,7 @@
 
 use super::*;
 use tiff_core::alloc::OpenOptions;
-use crate::zlib_raw::zlib_compress;
+use crate::zlib_raw::{zlib_compress, zlib_decompress_bounded};
 
 #[test]
 fn test_pixarlog_8bit_and_libtiff_parity() {
@@ -116,6 +116,38 @@ fn test_pixarlog_abgr_11bit_12bit_16bit_float_roundtrips() {
     encode_pixarlog(&dec_abgr, &mut enc_abgr, 2, 1, 4, &cfg_abgr, &mut tracker).unwrap();
     assert_eq!(enc_abgr, enc);
 
+    // 8BITABGR with spp=3 (RGB <-> BGR)
+    let rgb3 = [10_u8, 20, 30, 40, 50, 60];
+    let mut enc3 = Vec::new();
+    encode_pixarlog(&rgb3, &mut enc3, 2, 1, 3, &cfg_8, &mut tracker).unwrap();
+    let mut dec_bgr3 = [0_u8; 6];
+    decode_pixarlog(&enc3, &mut dec_bgr3, 2, 1, 3, &cfg_abgr, &mut tracker).unwrap();
+    assert_eq!(dec_bgr3, [30, 20, 10, 60, 50, 40]);
+    let mut re_enc3 = Vec::new();
+    encode_pixarlog(&dec_bgr3, &mut re_enc3, 2, 1, 3, &cfg_abgr, &mut tracker).unwrap();
+    assert_eq!(re_enc3, enc3);
+
+    // Big-endian (`MM`, file_is_big_endian = true) 16-bit log word swapping parity:
+    // Encodes [10, 20, 30, 40] -> zlib(BE u16 words [440, 174, 101, 72]) matching libtiff MM decode.
+    let be_raw_words: Vec<u8> = [440_u16, 174, 101, 72]
+        .iter()
+        .flat_map(|v| v.to_be_bytes())
+        .collect();
+    let z_mm = zlib_compress(&be_raw_words, 6, &mut tracker).unwrap();
+    let mut out_mm = [0_u8; 4];
+    assert_eq!(
+        decode_pixarlog_with_endian(&z_mm, &mut out_mm, 4, 1, 1, &cfg_8, true, &mut tracker)
+            .unwrap(),
+        4
+    );
+    assert_eq!(out_mm, [10, 20, 30, 40]);
+    let mut enc_mm = Vec::new();
+    encode_pixarlog_with_endian(&out_mm, &mut enc_mm, 4, 1, 1, &cfg_8, true, &mut tracker)
+        .unwrap();
+    let mut check_be_words = [0_u8; 8];
+    assert_eq!(zlib_decompress_bounded(&enc_mm, &mut check_be_words, 0).unwrap(), 8);
+    assert_eq!(check_be_words, be_raw_words.as_slice());
+
     // 11BITLOG multi-row exact roundtrip with modulo-2048 wrap
     let mut in11 = Vec::new();
     for v in [2040_u16, 10, 15, 2045, 5, 2000] {
@@ -183,6 +215,58 @@ fn test_pixarlog_abgr_11bit_12bit_16bit_float_roundtrips() {
     assert!((out_f[5] - 1.0).abs() < 1e-5);
     assert!((out_f[6] - 2.0).abs() < 0.01);
     assert!(out_f[7] > 24.0);
+
+    // Exact From14 (Bit16 -> Bit11Log) & FromLT2 (Float -> Bit11Log) parity against libtiff.so.6!
+    let lut16_vals = [0_u16, 1, 2, 100, 1000, 8192, 32768, 65535];
+    let in16_lut: Vec<u8> = lut16_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let cfg16_le = PixarLogConfig::new().with_data_fmt(PixarLogDataFmt::Bit16);
+    let mut enc16_lut = Vec::new();
+    encode_pixarlog(&in16_lut, &mut enc16_lut, 8, 1, 1, &cfg16_le, &mut tracker).unwrap();
+    let cfg11_le = PixarLogConfig::new().with_data_fmt(PixarLogDataFmt::Bit11Log);
+    let mut dec11_from16 = [0_u8; 16];
+    decode_pixarlog(&enc16_lut, &mut dec11_from16, 8, 1, 1, &cfg11_le, &mut tracker).unwrap();
+    let got11_from16: Vec<u16> = dec11_from16.chunks_exact(2).map(|c| read_u16(c, false)).collect();
+    assert_eq!(got11_from16, [0, 0, 0, 21, 208, 730, 1077, 1250]);
+
+    let lutf_vals = [0.0_f32, 0.0001, 0.001, 0.01, 0.1, 0.5, 1.0, 1.999, 2.0, 5.0];
+    let inf_lut: Vec<u8> = lutf_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let cfgf_le = PixarLogConfig::new().with_data_fmt(PixarLogDataFmt::Float);
+    let mut encf_lut = Vec::new();
+    encode_pixarlog(&inf_lut, &mut encf_lut, 10, 1, 1, &cfgf_le, &mut tracker).unwrap();
+    let mut dec11_fromf = [0_u8; 20];
+    decode_pixarlog(&encf_lut, &mut dec11_fromf, 10, 1, 1, &cfg11_le, &mut tracker).unwrap();
+    let got11_fromf: Vec<u16> = dec11_fromf.chunks_exact(2).map(|c| read_u16(c, false)).collect();
+    assert_eq!(got11_fromf, [0, 1, 13, 136, 674, 1077, 1250, 1423, 1423, 1652]);
+
+    // Persistent PixarLogState reuse across multiple encodes/decodes + zip quality change.
+    let mut state = PixarLogState::default();
+    assert!(format!("{state:?}").contains("PixarLogState"));
+    let mut s_enc1 = Vec::new();
+    let mut s_enc2 = Vec::new();
+    let mut s_dec = [0_u8; 6];
+    let rgb = [15_u8, 25, 35, 45, 55, 65];
+    let cfg_q1 = PixarLogConfig::new().with_zip_quality(1);
+    let cfg_q9 = PixarLogConfig::new().with_zip_quality(9);
+    state
+        .encode_with_endian(&rgb, &mut s_enc1, 2, 1, 3, &cfg_q1, false, &mut tracker)
+        .unwrap();
+    state
+        .encode_with_endian(&rgb, &mut s_enc2, 2, 1, 3, &cfg_q1, true, &mut tracker)
+        .unwrap();
+    state
+        .encode_with_endian(&rgb, &mut s_enc2, 2, 1, 3, &cfg_q9, false, &mut tracker)
+        .unwrap();
+    state
+        .decode_with_endian(&s_enc1, &mut s_dec, 2, 1, 3, &cfg_q1, false, &mut tracker)
+        .unwrap();
+    assert_eq!(s_dec, rgb);
+    s_dec = [0_u8; 6];
+    state
+        .decode_with_endian(&s_enc1, &mut s_dec, 2, 1, 3, &cfg_q1, false, &mut tracker)
+        .unwrap();
+    assert_eq!(s_dec, rgb);
+    tracker.free_vec_bytes(s_enc1);
+    tracker.free_vec_bytes(s_enc2);
 }
 
 #[test]
@@ -258,26 +342,29 @@ fn test_pixarlog_vset_vget_and_errors() {
     assert!(decode_pixarlog(&[], &mut out[..1], 4, 1, 1, &cfg, &mut tracker).is_err());
     assert!(encode_pixarlog(&[0_u8; 1], &mut enc, 4, 1, 1, &cfg, &mut tracker).is_err());
 
-    // Raw 11-bit buffer size overflow (`isize::MAX / 2 < total_samples <= isize::MAX`)
+    // Raw 11-bit buffer size overflow (`isize::MAX / 2 < total_samples <= isize::MAX` for Bit8)
     let cfg8 = PixarLogConfig::new();
     let mut huge_check_out = vec![0_u8; 0];
-    // `total_samples * 2` overflows `isize` before `out.len() < user_bytes` when `total_samples` is checked via `user_bytes`?
-    // Here `out.len()` is checked first; test `raw_bytes_usize` overflow on decode/encode with `Bit8`:
     assert!(decode_pixarlog(&[], &mut huge_check_out, u32::MAX, 1, 1, &cfg8, &mut tracker).is_err());
+    assert!(validate_dims(u32::MAX, 1_100_000_000, 1, 1).is_err());
+    assert!(checked_mul_err(usize::MAX, 2).is_err());
 
     // Truncated zlib stream & short decompressed payload & corrupt zlib stream
     let short_z = zlib_compress(&[0_u8; 4], 6, &mut tracker).unwrap();
     assert!(decode_pixarlog(&short_z, &mut out, 4, 1, 1, &cfg8, &mut tracker).is_err());
     assert!(decode_pixarlog(&[0x00, 0x01, 0x02], &mut out, 4, 1, 1, &cfg8, &mut tracker).is_err());
 
-    // CompressionBomb propagation through map_zlib_err
+    // CompressionBomb enforced BEFORE allocating raw_buf (even with tight 0-byte AllocTracker)!
     let bomb_z = zlib_compress(&[0_u8; 4096], 9, &mut tracker).unwrap();
     let bomb_cfg = PixarLogConfig::new().with_max_ratio(2);
     let mut big_out = vec![0_u8; 2048];
+    let zero_alloc_opts = OpenOptions::new().with_max_single_mem_alloc(16);
+    let mut zero_alloc_tracker = AllocTracker::new(&zero_alloc_opts);
     assert!(matches!(
-        decode_pixarlog(&bomb_z, &mut big_out, 2048, 1, 1, &bomb_cfg, &mut tracker),
+        decode_pixarlog(&bomb_z, &mut big_out, 2048, 1, 1, &bomb_cfg, &mut zero_alloc_tracker),
         Err(TiffError::CompressionBomb { .. })
     ));
+    assert_eq!(zero_alloc_tracker.current_cumulated(), 0);
 
     // AllocTracker limit rejects raw_buf cleanly
     let tight = OpenOptions::new().with_max_single_mem_alloc(2);

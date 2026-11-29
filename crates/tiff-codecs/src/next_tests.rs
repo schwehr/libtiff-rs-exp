@@ -56,6 +56,18 @@ fn test_next_literal_row_literal_span_and_rle() {
     let mut out5 = [0xee_u8; 2];
     assert_eq!(decode_next(&[0xc5], &mut out5, 5, 1).unwrap(), 2);
     assert_eq!(out5, [0xff, 0xc0]);
+
+    // Input ending cleanly at a row boundary fills all remaining rows with 0xff (libtiff parity).
+    let mut out_eof_row = [0xaa_u8; 6];
+    assert_eq!(
+        decode_next(&[0x00, 0x12, 0x34], &mut out_eof_row, 8, 3).unwrap(),
+        6
+    );
+    assert_eq!(out_eof_row, [0x12, 0x34, 0xff, 0xff, 0xff, 0xff]);
+
+    let mut out_empty_rows = [0xaa_u8; 2];
+    assert_eq!(decode_next(&[], &mut out_empty_rows, 8, 1).unwrap(), 2);
+    assert_eq!(out_empty_rows, [0xff, 0xff]);
 }
 
 #[test]
@@ -66,6 +78,21 @@ fn test_next_error_paths() {
     // Invalid dimensions / buffer sizes
     assert!(matches!(
         decode_next(&[], &mut out, 0, 1),
+        Err(TiffError::Codec {
+            scheme: COMPRESSION_NEXT,
+            ..
+        })
+    ));
+    let mut pos = 0;
+    assert!(matches!(
+        decode_next_row(&[0x00], &mut pos, &mut out, 0),
+        Err(TiffError::Codec {
+            scheme: COMPRESSION_NEXT,
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_next_row(&[], &mut pos, &mut out[..2], 8),
         Err(TiffError::Codec {
             scheme: COMPRESSION_NEXT,
             ..
@@ -103,7 +130,6 @@ fn test_next_error_paths() {
 
     // Truncated opcode / literal row / literal span / RLE / out-of-bounds span
     for bad in [
-        &[][..],
         &[0x00, 0x11][..],
         &[0x40, 0x00, 0x01][..],
         &[0x40, 0x00, 0x02, 0x00, 0x01, 0xaa][..],

@@ -118,6 +118,20 @@ fn test_packbits_long_literal_boundaries_and_128_limit() {
     let mut dec_small = [0_u8; 5];
     assert_eq!(decode_packbits(&enc_small, &mut dec_small).unwrap(), 5);
     assert_eq!(dec_small, lit_small);
+
+    // 3-byte repeat starting at byte 127 stays split cleanly across the 128-byte literal boundary.
+    let mut lit_at_127: Vec<u8> = (0..130_u16).map(|i| (i % 251) as u8).collect();
+    lit_at_127[127] = 0xAA;
+    lit_at_127[128] = 0xAA;
+    lit_at_127[129] = 0xAA;
+    let mut enc_127 = Vec::new();
+    encode_packbits(&lit_at_127, &mut enc_127, &mut tracker).unwrap();
+    assert_eq!(enc_127[0], 127);
+    assert_eq!(enc_127[129], 0xff);
+    assert_eq!(enc_127[130], 0xAA);
+    let mut dec_127 = vec![0_u8; lit_at_127.len()];
+    assert_eq!(decode_packbits(&enc_127, &mut dec_127).unwrap(), lit_at_127.len());
+    assert_eq!(dec_127, lit_at_127);
 }
 
 #[test]
@@ -135,12 +149,40 @@ fn test_packbits_decode_noop_overrun_and_truncated_errors() {
     assert_eq!(decode_packbits(&[0xFC, 0x77], &mut out3).unwrap(), 3);
     assert_eq!(out3, [0x77, 0x77, 0x77]);
 
-    // Overrun in literal run clamps safely to out.len().
+    // Overrun in literal run clamps safely to out.len(), even when input holds only remaining `occ` bytes (`7f 01 02 03` -> 3 bytes).
     assert_eq!(
         decode_packbits(&[0x04, 1, 2, 3, 4, 5], &mut out3).unwrap(),
         3
     );
     assert_eq!(out3, [1, 2, 3]);
+    let mut out3_clamp = [0_u8; 3];
+    assert_eq!(
+        decode_packbits(&[0x7f, 1, 2, 3], &mut out3_clamp).unwrap(),
+        3
+    );
+    assert_eq!(out3_clamp, [1, 2, 3]);
+
+    // Truncated-prefix & single-bit-flip fuzz sweep asserts zero panics and proper error/output bounds.
+    let mut fuzz_tracker = AllocTracker::default();
+    let sample_in: Vec<u8> = (0..180_usize).map(|i| ((i / 3) ^ (i & 1)) as u8).collect();
+    let mut sample_enc = Vec::new();
+    encode_packbits(&sample_in, &mut sample_enc, &mut fuzz_tracker).unwrap();
+    let mut fuzz_out = vec![0_u8; sample_in.len()];
+    for pref in 0..sample_enc.len() {
+        let res = decode_packbits(&sample_enc[..pref], &mut fuzz_out);
+        if let Ok(n) = res {
+            assert_eq!(n, sample_in.len());
+        }
+    }
+    for byte_idx in 0..sample_enc.len() {
+        for bit in [0x01_u8, 0x08, 0x80] {
+            let mut mutated = sample_enc.clone();
+            mutated[byte_idx] ^= bit;
+            if let Ok(n) = decode_packbits(&mutated, &mut fuzz_out) {
+                assert_eq!(n, sample_in.len());
+            }
+        }
+    }
 
     // Truncated stream / truncated run / truncated literal all return Codec errors without panic.
     let mut out4 = [0_u8; 4];
@@ -182,6 +224,17 @@ fn test_packbits_chunk_row_boundaries_and_codec_trait() {
     assert!(matches!(
         encode_packbits_chunk(&[1], &mut enc, usize::MAX, 2, &mut tracker),
         Err(TiffError::IntegerOverflow { .. })
+    ));
+    assert!(matches!(
+        encode_packbits_chunk(&[1; 8], &mut enc, 2, usize::MAX / 2 + 1, &mut tracker),
+        Err(TiffError::IntegerOverflow { .. })
+    ));
+    assert!(matches!(
+        encode_packbits_chunk(&[1; 8], &mut enc, usize::MAX - 2, 1, &mut tracker),
+        Err(TiffError::Codec {
+            scheme: COMPRESSION_PACKBITS,
+            ..
+        })
     ));
 
     let mut codec = PackBitsCodec;

@@ -70,6 +70,10 @@ pub fn decode_next(input: &[u8], out: &mut [u8], width: u32, rows: u32) -> TiffR
     let mut pos = 0usize;
     for r in 0..(rows as usize) {
         let start = r * row_bytes;
+        if pos >= input.len() {
+            out[start..total_bytes].fill(0xff);
+            break;
+        }
         decode_next_row(input, &mut pos, &mut out[start..start + row_bytes], width)?;
     }
     Ok(total_bytes)

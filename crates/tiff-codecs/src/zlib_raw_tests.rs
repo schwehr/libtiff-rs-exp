@@ -65,6 +65,24 @@ fn test_empty_and_exact_ratio_fit() {
     let n2 = zlib_decompress_bounded(&comp24, &mut exact_out, 100).unwrap();
     assert_eq!(n2, 24);
     assert_eq!(exact_out, data);
+
+    // Corrupt Adler-32 trailer on exact-fit buffer fails on probe pass with out_avail == 0.
+    let mut bad_adler = comp24.clone();
+    *bad_adler.last_mut().unwrap() ^= 0xff;
+    let mut exact_bad_out = vec![0_u8; 24];
+    let err_adler = zlib_decompress_bounded(&bad_adler, &mut exact_bad_out, 100).unwrap_err();
+    assert!(matches!(err_adler, TiffError::Codec { scheme: 8, .. }));
+
+    // Truncated Adler-32 trailer on exact-fit buffer with 1-byte input chunking hits Z_OK with out_avail == 0.
+    let mut dec_exact = InflateDecoder::new().unwrap();
+    let err_trunc_exact = dec_exact
+        .decompress_bounded_with_cap(&comp24[..comp24.len() - 1], &mut exact_bad_out, 0, 1)
+        .unwrap_err();
+    assert!(matches!(err_trunc_exact, TiffError::Codec { scheme: 8, .. }));
+    assert!(dec_exact.stream.next_in.is_null());
+    assert!(dec_exact.stream.next_out.is_null());
+    assert_eq!(dec_exact.stream.avail_in, 0);
+    assert_eq!(dec_exact.stream.avail_out, 0);
 }
 
 #[test]
@@ -78,6 +96,10 @@ fn test_streaming_encoder_decoder_reuse_and_small_chunks() {
     let mut comp1 = Vec::new();
     enc.compress_into_with_caps(&input, &mut comp1, &mut tracker, 17, &mut stage)
         .unwrap();
+    assert!(enc.stream.next_in.is_null());
+    assert!(enc.stream.next_out.is_null());
+    assert_eq!(enc.stream.avail_in, 0);
+    assert_eq!(enc.stream.avail_out, 0);
 
     // Reuse encoder via implicit reset.
     let small = b"second payload reused";
@@ -92,6 +114,10 @@ fn test_streaming_encoder_decoder_reuse_and_small_chunks() {
         input.len()
     );
     assert_eq!(out1, input);
+    assert!(dec.stream.next_in.is_null());
+    assert!(dec.stream.next_out.is_null());
+    assert_eq!(dec.stream.avail_in, 0);
+    assert_eq!(dec.stream.avail_out, 0);
 
     // Reuse decoder via implicit reset.
     let mut out2 = vec![0_u8; small.len()];
@@ -181,9 +207,18 @@ fn test_drop_premature_stream_does_not_panic() {
     let mut enc = DeflateEncoder::new(6).unwrap();
     let mut stage = [0_u8; 8];
     let mut out = Vec::new();
-    let opts = OpenOptions::new().with_max_cumulated_mem_alloc(4);
+    let opts = OpenOptions::new().with_max_cumulated_mem_alloc(1);
     let mut tracker = AllocTracker::new(&opts);
     let big: Vec<u8> = (0..1024_usize).map(|i| (i * 19) as u8).collect();
-    let _ = enc.compress_into_with_caps(&big, &mut out, &mut tracker, 512, &mut stage);
+    let err = enc
+        .compress_into_with_caps(&big, &mut out, &mut tracker, 512, &mut stage)
+        .unwrap_err();
+    assert!(matches!(err, TiffError::AllocationLimitExceeded { .. }));
+    assert!(out.is_empty());
+    assert!(enc.stream.next_in.is_null());
+    assert!(enc.stream.next_out.is_null());
+    assert_eq!(enc.stream.avail_in, 0);
+    assert_eq!(enc.stream.avail_out, 0);
+    assert_eq!(tracker.current_cumulated(), 0);
     drop(enc);
 }
