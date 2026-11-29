@@ -2785,7 +2785,7 @@ fn test_wave3d_single_codec_post_encode_unconfigured_and_max_ratio() {
     let nf_err = p_nofact.write_encoded_strip(0, &[1, 2, 3, 4]).unwrap_err();
     assert!(format!("{nf_err}").contains("LZW"), "{nf_err}");
 
-    // 2. Pre-registered Stage 4 unconfigured schemes report codec names instead of `"scheme N"` (`BUG-052`).
+    // 2. Pre-registered unconfigured scheme names report codec names instead of `"scheme N"` (`BUG-052`).
     for (scheme, exp_name) in [
         (COMPRESSION_OJPEG, "Old-style JPEG"),
         (COMPRESSION_JPEG, "JPEG"),
@@ -2797,10 +2797,25 @@ fn test_wave3d_single_codec_post_encode_unconfigured_and_max_ratio() {
         (COMPRESSION_ZSTD, "ZSTD"),
         (COMPRESSION_WEBP, "WEBP"),
     ] {
-        let mut p_u = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+        let custom_reg = CodecRegistry::new();
+        custom_reg.register_unconfigured(scheme, exp_name);
+        let mut p_u =
+            TiffPipeline::create_with_registry(mem_io_rw(Vec::new()), "wl", custom_reg).unwrap();
         configure_basic_stripped(&mut p_u, 4, 1, 8, 1, PHOTOMETRIC_MINISBLACK, scheme, 1);
         let e = p_u.write_encoded_strip(0, &[1, 2, 3, 4]).unwrap_err();
         assert!(format!("{e}").contains(exp_name), "scheme {scheme}: {e}");
+    }
+
+    #[cfg(not(feature = "jbig"))]
+    {
+        let mut p_j = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+        configure_basic_stripped(&mut p_j, 8, 1, 1, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_JBIG, 1);
+        let ej = p_j.write_encoded_strip(0, &[0xAA]).unwrap_err();
+        assert!(matches!(
+            ej,
+            TiffError::Unsupported(ref msg) if msg == "ISO JBIG compression support is not configured"
+        ));
+        assert!(format!("{ej}").contains("ISO JBIG compression support is not configured"));
     }
 
     // 3. `CompressionBombGuard::max_ratio` propagates into PixarLogCodec (`BUG-046`).
@@ -3748,7 +3763,7 @@ fn test_wave3d_pipeline_remaining_branches() {
     cap_buffer_for_reuse(&mut big_buf, &limited_tracker);
     assert_eq!(big_buf.capacity(), 0);
 
-    // 2. `tag_val_to_codec_field` variants.
+    // 2. `tag_val_to_codec_field` variants across all `SetGetFieldType` families.
     assert!(matches!(
         tag_val_to_codec_field(&TagValue::SLong(vec![-7]), SetGetFieldType::Int),
         Some(CodecFieldVal::I32(-7))
@@ -3766,11 +3781,170 @@ fn test_wave3d_pipeline_remaining_branches() {
         Some(CodecFieldVal::F64(v)) if (v - 1.5).abs() < 1e-12
     ));
     assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Float(vec![2.25]), SetGetFieldType::Float),
+        Some(CodecFieldVal::F64(v)) if (v - 2.25).abs() < 1e-6
+    ));
+    assert!(matches!(
         tag_val_to_codec_field(&TagValue::Ascii(b"hi\0".to_vec()), SetGetFieldType::Ascii),
         Some(CodecFieldVal::Ascii(ref b)) if b == b"hi\0"
     ));
     assert!(tag_val_to_codec_field(&TagValue::Byte(vec![1]), SetGetFieldType::Ascii).is_none());
     assert!(tag_val_to_codec_field(&TagValue::Byte(vec![1]), SetGetFieldType::Undefined).is_none());
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Undefined(vec![0xFF, 0xD8]), SetGetFieldType::C32Uint8),
+        Some(CodecFieldVal::Bytes(ref b)) if b == &[0xFF, 0xD8]
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Byte(vec![1, 2]), SetGetFieldType::Uint8),
+        Some(CodecFieldVal::Bytes(ref b)) if b == &[1, 2]
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::SByte(vec![-1, 2]), SetGetFieldType::C16Sint8),
+        Some(CodecFieldVal::Bytes(ref b)) if b == &[0xFF, 2]
+    ));
+    assert!(tag_val_to_codec_field(&TagValue::Short(vec![1]), SetGetFieldType::Uint8).is_none());
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Short(vec![2, 1]), SetGetFieldType::Uint16Pair),
+        Some(CodecFieldVal::U16Slice(ref v)) if v == &[2, 1]
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Byte(vec![3]), SetGetFieldType::C16Uint16),
+        Some(CodecFieldVal::U16Slice(ref v)) if v == &[3]
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Long(vec![4, 2]), SetGetFieldType::C32Uint32),
+        Some(CodecFieldVal::U32Slice(ref v)) if v == &[4, 2]
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Ifd(vec![14, 15]), SetGetFieldType::C32Uint32),
+        Some(CodecFieldVal::U32Slice(ref v)) if v == &[14, 15]
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Short(vec![5]), SetGetFieldType::C16Uint32),
+        Some(CodecFieldVal::U32Slice(ref v)) if v == &[5]
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Long8(vec![0x1_0000_0042]), SetGetFieldType::Uint64),
+        Some(CodecFieldVal::U64(0x1_0000_0042))
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Ifd8(vec![10, 20]), SetGetFieldType::C32Uint64),
+        Some(CodecFieldVal::U32Slice(ref v)) if v == &[10, 20]
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Long8(vec![10, 20]), SetGetFieldType::C32Uint64),
+        Some(CodecFieldVal::U32Slice(ref v)) if v == &[10, 20]
+    ));
+    let u64_big = vec![0x1_0000_0001_u64, 0x2_0000_0002_u64];
+    let mut u64_big_le = Vec::new();
+    for &x in &u64_big {
+        u64_big_le.extend_from_slice(&x.to_le_bytes());
+    }
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Long8(u64_big.clone()), SetGetFieldType::C32Uint64),
+        Some(CodecFieldVal::Bytes(ref b)) if b == &u64_big_le
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Long(vec![7, 8]), SetGetFieldType::C32Ifd8),
+        Some(CodecFieldVal::U32Slice(ref v)) if v == &[7, 8]
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Ifd(vec![7, 8]), SetGetFieldType::C32Ifd8),
+        Some(CodecFieldVal::U32Slice(ref v)) if v == &[7, 8]
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Byte(vec![9]), SetGetFieldType::C16Uint64),
+        Some(CodecFieldVal::U64(9))
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Float(vec![1.0, 2.0]), SetGetFieldType::C32Float),
+        Some(CodecFieldVal::F32Slice(ref v)) if v == &[1.0, 2.0]
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::SLong(vec![3]), SetGetFieldType::C16Float),
+        Some(CodecFieldVal::F32Slice(ref v)) if v == &[3.0]
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Double(vec![1.25, 2.5]), SetGetFieldType::C32Double),
+        Some(CodecFieldVal::F64Slice(ref v)) if v == &[1.25, 2.5]
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Byte(vec![4]), SetGetFieldType::C16Double),
+        Some(CodecFieldVal::F64Slice(ref v)) if v == &[4.0]
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Short(vec![8]), SetGetFieldType::Other),
+        Some(CodecFieldVal::U16(8))
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Short(vec![8, 8]), SetGetFieldType::Other),
+        Some(CodecFieldVal::U16Slice(ref v)) if v == &[8, 8]
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Long(vec![42]), SetGetFieldType::Other),
+        Some(CodecFieldVal::U32(42))
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Long(vec![1, 2]), SetGetFieldType::Other),
+        Some(CodecFieldVal::U32Slice(ref v)) if v == &[1, 2]
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Ifd(vec![42]), SetGetFieldType::Other),
+        Some(CodecFieldVal::U32(42))
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Ifd(vec![1, 2]), SetGetFieldType::Other),
+        Some(CodecFieldVal::U32Slice(ref v)) if v == &[1, 2]
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::SLong(vec![-3]), SetGetFieldType::Other),
+        Some(CodecFieldVal::I32(-3))
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Long8(vec![99]), SetGetFieldType::Other),
+        Some(CodecFieldVal::U64(99))
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Long8(u64_big.clone()), SetGetFieldType::Other),
+        Some(CodecFieldVal::Bytes(ref b)) if b == &u64_big_le
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Ifd8(vec![99]), SetGetFieldType::Other),
+        Some(CodecFieldVal::U64(99))
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Ifd8(u64_big), SetGetFieldType::Other),
+        Some(CodecFieldVal::Bytes(ref b)) if b == &u64_big_le
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Double(vec![3.5]), SetGetFieldType::Other),
+        Some(CodecFieldVal::F64(v)) if (v - 3.5).abs() < 1e-12
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Double(vec![1.0, 2.0]), SetGetFieldType::Other),
+        Some(CodecFieldVal::F64Slice(ref v)) if v == &[1.0, 2.0]
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Float(vec![1.5]), SetGetFieldType::Other),
+        Some(CodecFieldVal::F64(v)) if (v - 1.5).abs() < 1e-6
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Float(vec![1.0, 2.0]), SetGetFieldType::Other),
+        Some(CodecFieldVal::F32Slice(ref v)) if v == &[1.0, 2.0]
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Ascii(b"abc\0".to_vec()), SetGetFieldType::Other),
+        Some(CodecFieldVal::Ascii(ref b)) if b == b"abc\0"
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Byte(vec![7]), SetGetFieldType::Other),
+        Some(CodecFieldVal::Bytes(ref b)) if b == &[7]
+    ));
+    assert!(matches!(
+        tag_val_to_codec_field(&TagValue::Undefined(vec![7]), SetGetFieldType::Other),
+        Some(CodecFieldVal::Bytes(ref b)) if b == &[7]
+    ));
+    assert!(tag_val_to_codec_field(&TagValue::Rational(vec![(1, 2)]), SetGetFieldType::Other).is_none());
 
     // 3. `ScanlineBuffer::row_range` defensive bounds guards (`BUG-050`).
     let sb_bad = ScanlineBuffer {
@@ -3788,8 +3962,10 @@ fn test_wave3d_pipeline_remaining_branches() {
     assert!(sb_bad.row_range(0, "TIFFReadScanline").is_err());
     assert!(sb_bad.row_range(6, "TIFFReadScanline").is_err());
 
-    // 4. `query_user_layout` & `with_adapter_mut` on unconfigured scheme (`COMPRESSION_DEFLATE`).
-    let mut uncfg = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    // 4. `query_user_layout` & `with_adapter_mut` on unconfigured scheme.
+    let uncfg_reg = CodecRegistry::new();
+    uncfg_reg.register_unconfigured(COMPRESSION_DEFLATE, "Deflate");
+    let mut uncfg = TiffPipeline::create_with_registry(mem_io_rw(Vec::new()), "wl", uncfg_reg).unwrap();
     configure_basic_stripped(&mut uncfg, 4, 2, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_DEFLATE, 2);
     assert_eq!(uncfg.strip_size64().unwrap(), 8);
     assert!(uncfg.write_encoded_strip(0, &[0_u8; 8]).is_err());

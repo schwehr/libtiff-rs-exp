@@ -34,8 +34,35 @@ fn test_codecs_version() {
 #[test]
 fn test_default_registry_reexports() {
     let reg = CodecRegistry::default_registry();
-    assert_eq!(reg.configured_codecs().len(), 12);
+    let expected_count = if cfg!(feature = "jbig") { 21 } else { 20 };
+    assert_eq!(reg.configured_codecs().len(), expected_count);
     assert!(reg.is_configured(tiff_core::tags::COMPRESSION_NONE));
     assert!(reg.is_configured(tiff_core::tags::COMPRESSION_LZW));
     assert!(reg.is_configured(tiff_core::tags::COMPRESSION_PACKBITS));
+    for scheme in [
+        tiff_core::tags::COMPRESSION_OJPEG,
+        tiff_core::tags::COMPRESSION_JPEG,
+        tiff_core::tags::COMPRESSION_ADOBE_DEFLATE,
+        tiff_core::tags::COMPRESSION_DEFLATE,
+        tiff_core::tags::COMPRESSION_LERC,
+        tiff_core::tags::COMPRESSION_LZMA,
+        tiff_core::tags::COMPRESSION_ZSTD,
+        tiff_core::tags::COMPRESSION_WEBP,
+    ] {
+        assert!(reg.is_configured(scheme));
+    }
+    assert_eq!(
+        reg.is_configured(tiff_core::tags::COMPRESSION_JBIG),
+        cfg!(feature = "jbig")
+    );
+
+    // Stage 4 re-exports from `crate::registry` match crate root exports.
+    let _: fn() -> DeflateCodec = crate::registry::DeflateCodec::adobe_deflate;
+    let _: fn() -> JpegCodec = crate::registry::JpegCodec::new;
+    let _: fn() -> OjpegCodec = crate::registry::OjpegCodec::new;
+    let _: fn() -> WebpCodec = crate::registry::WebpCodec::new;
+    let _: fn() -> LercCodec = crate::registry::LercCodec::new;
+    let _: fn() -> JbigCodec = crate::registry::JbigCodec::new;
+    let _: fn() -> ZstdCodec = crate::registry::ZstdCodec::new;
+    let _: fn() -> LzmaCodec = crate::registry::LzmaCodec::new;
 }

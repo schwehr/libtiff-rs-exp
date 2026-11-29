@@ -23,7 +23,7 @@
  */
 
 //! Thread-safe layered [`CodecRegistry`] (`TIFFRegisterCODEC` / `TIFFFindCODEC` /
-//! `TIFFGetConfiguredCODECs`) and public re-exports of the Wave 3 compression codec wrappers.
+//! `TIFFGetConfiguredCODECs`) and public re-exports of the Wave 3/4 compression codec wrappers.
 
 #![deny(unsafe_code)]
 
@@ -32,21 +32,27 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
-use tiff_core::tags::{
-    COMPRESSION_ADOBE_DEFLATE, COMPRESSION_DEFLATE, COMPRESSION_JBIG, COMPRESSION_JPEG,
-    COMPRESSION_LERC, COMPRESSION_LZMA, COMPRESSION_OJPEG, COMPRESSION_WEBP, COMPRESSION_ZSTD,
-};
+#[cfg(not(feature = "jbig"))]
+use tiff_core::tags::COMPRESSION_JBIG;
 use tiff_io::codec_hooks::{CodecFactory, CodecHooks, CodecInfo};
 
 pub use crate::ccitt::CcittCodec;
 use crate::codec::{CodecHooksAdapter, CompressionCodec};
+pub use crate::deflate::DeflateCodec;
 use crate::dump::DumpCodec;
+pub use crate::jbig_codec::JbigCodec;
+pub use crate::jpeg_codec::JpegCodec;
+pub use crate::lerc_codec::LercCodec;
 pub use crate::logluv::SgiLogCodec;
+pub use crate::lzma_codec::LzmaCodec;
 use crate::lzw::LzwCodec;
 pub use crate::next::NextCodec;
+pub use crate::ojpeg_codec::OjpegCodec;
 use crate::packbits::PackBitsCodec;
 pub use crate::pixarlog::PixarLogCodec;
 pub use crate::thunderscan::ThunderScanCodec;
+pub use crate::webp_codec::WebpCodec;
+pub use crate::zstd_codec::ZstdCodec;
 
 #[cfg(test)]
 #[path = "registry_tests.rs"]
@@ -80,6 +86,7 @@ where
     );
 }
 
+#[cfg(not(feature = "jbig"))]
 fn add_unconfigured_scheme(table: &mut BTreeMap<u16, RegistryEntry>, scheme: u16, name: &'static str) {
     table.insert(
         scheme,
@@ -103,29 +110,25 @@ fn builtin_table() -> &'static BTreeMap<u16, RegistryEntry> {
         add_builtin_codec(&mut table, || Box::new(CcittCodec::fax3()));
         add_builtin_codec(&mut table, || Box::new(CcittCodec::fax4()));
         add_builtin_codec(&mut table, || Box::new(LzwCodec::new()));
+        add_builtin_codec(&mut table, || Box::new(OjpegCodec::new()));
+        add_builtin_codec(&mut table, || Box::new(JpegCodec::new()));
+        add_builtin_codec(&mut table, || Box::new(DeflateCodec::adobe_deflate()));
         add_builtin_codec(&mut table, || Box::new(NextCodec));
         add_builtin_codec(&mut table, || Box::new(CcittCodec::rlew()));
         add_builtin_codec(&mut table, || Box::new(PackBitsCodec));
         add_builtin_codec(&mut table, || Box::new(ThunderScanCodec));
         add_builtin_codec(&mut table, || Box::new(PixarLogCodec::new()));
+        add_builtin_codec(&mut table, || Box::new(DeflateCodec::legacy_deflate()));
+        #[cfg(feature = "jbig")]
+        add_builtin_codec(&mut table, || Box::new(JbigCodec::new()));
+        #[cfg(not(feature = "jbig"))]
+        add_unconfigured_scheme(&mut table, COMPRESSION_JBIG, "ISO JBIG");
         add_builtin_codec(&mut table, || Box::new(SgiLogCodec::log32()));
         add_builtin_codec(&mut table, || Box::new(SgiLogCodec::log24()));
-
-        // Stage 4 unconfigured schemes matching upstream LibTIFF `builtinCODECS` naming so error
-        // messages report codec names (`"Deflate"`, `"JPEG"`, etc.) rather than numeric scheme IDs.
-        for &(scheme, name) in &[
-            (COMPRESSION_OJPEG, "Old-style JPEG"),
-            (COMPRESSION_JPEG, "JPEG"),
-            (COMPRESSION_ADOBE_DEFLATE, "AdobeDeflate"),
-            (COMPRESSION_DEFLATE, "Deflate"),
-            (COMPRESSION_JBIG, "ISO JBIG"),
-            (COMPRESSION_LERC, "LERC"),
-            (COMPRESSION_LZMA, "LZMA"),
-            (COMPRESSION_ZSTD, "ZSTD"),
-            (COMPRESSION_WEBP, "WEBP"),
-        ] {
-            add_unconfigured_scheme(&mut table, scheme, name);
-        }
+        add_builtin_codec(&mut table, || Box::new(LercCodec::new()));
+        add_builtin_codec(&mut table, || Box::new(LzmaCodec::new()));
+        add_builtin_codec(&mut table, || Box::new(ZstdCodec::new()));
+        add_builtin_codec(&mut table, || Box::new(WebpCodec::new()));
         table
     })
 }
@@ -163,7 +166,7 @@ impl Default for CodecRegistry {
 
 impl CodecRegistry {
     /// Creates an independent [`CodecRegistry`] pre-populated with the layered built-in LibTIFF
-    /// codec table (plus pre-registered unconfigured Stage 4 scheme names).
+    /// codec table (all Stage 3/4 schemes configured, with JBIG gated on feature `jbig`).
     pub fn new() -> Self {
         Self {
             builtins: Some(builtin_table()),

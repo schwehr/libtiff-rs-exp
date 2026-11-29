@@ -68,6 +68,8 @@ pub use zstd_codec::ZstdCodec;
 
 #[cfg(test)]
 mod lib_tests;
+#[cfg(test)]
+mod stage4_tests;
 
 extern "C" {
     fn libtiff_rs_jpeg_bridge_abi_marker() -> std::ffi::c_int;

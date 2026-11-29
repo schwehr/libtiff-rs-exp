@@ -507,6 +507,7 @@ impl CompressionCodec for LzmaCodec {
         match ret {
             ffi::LZMA_STREAM_END => {
                 bomb_guard.check_output(input.len(), produced as u64)?;
+                tracker.check_limit(produced, "LzmaCodec::decode_chunk")?;
                 Ok(produced)
             }
             ffi::LZMA_MEMLIMIT_ERROR => {

@@ -146,6 +146,7 @@ static uint8_t *gen_rgb_f32(size_t w, size_t h, size_t *out_len) {
 static void encode_c(
     MemBuf *mb, uint32_t w, uint32_t h, uint16_t bps, uint16_t spp,
     uint16_t photo, uint16_t sf, uint16_t comp, uint16_t pred, uint32_t rps,
+    uint32_t extra_tag, int extra_val,
     const uint8_t *pixels, size_t pixel_len
 ) {
     mb->size = 0;
@@ -161,6 +162,7 @@ static void encode_c(
     TIFFSetField(t, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
     TIFFSetField(t, TIFFTAG_COMPRESSION, comp);
     if (pred != PREDICTOR_NONE) TIFFSetField(t, TIFFTAG_PREDICTOR, pred);
+    if (extra_tag != 0) TIFFSetField(t, (ttag_t)extra_tag, extra_val);
     TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, rps);
 
     uint32_t nstrips = TIFFNumberOfStrips(t);
@@ -192,13 +194,25 @@ static void decode_c(MemBuf *mb, uint8_t *out, size_t out_len) {
 static void bench_case(
     const char *label, uint32_t w, uint32_t h, uint16_t bps, uint16_t spp,
     uint16_t photo, uint16_t sf, uint16_t comp, uint16_t pred, uint32_t rps,
-    size_t iters, const uint8_t *pixels, size_t len
+    size_t iters, uint32_t extra_tag, int extra_val, int lossy,
+    const uint8_t *pixels, size_t len
 ) {
     MemBuf mb = { NULL, 0, 0, 0 };
     uint8_t *dec = (uint8_t *)malloc(len);
-    encode_c(&mb, w, h, bps, spp, photo, sf, comp, pred, rps, pixels, len);
+    encode_c(&mb, w, h, bps, spp, photo, sf, comp, pred, rps, extra_tag, extra_val, pixels, len);
     decode_c(&mb, dec, len);
-    if (memcmp(dec, pixels, len) != 0) {
+    if (lossy) {
+        double sum_sq = 0.0;
+        for (size_t i = 0; i < len; i++) {
+            double d = (double)dec[i] - (double)pixels[i];
+            sum_sq += d * d;
+        }
+        double mse = sum_sq / (double)(len > 0 ? len : 1);
+        if (mse > 400.0) {
+            fprintf(stderr, "C lossy decode MSE %.2f > 400.0 on %s\n", mse, label);
+            exit(2);
+        }
+    } else if (memcmp(dec, pixels, len) != 0) {
         fprintf(stderr, "C decode verification mismatch on %s\n", label);
         exit(2);
     }
@@ -206,7 +220,7 @@ static void bench_case(
     double total_mb = ((double)len * (double)iters) / (1024.0 * 1024.0);
     double t0 = now_sec();
     for (size_t i = 0; i < iters; i++) {
-        encode_c(&mb, w, h, bps, spp, photo, sf, comp, pred, rps, pixels, len);
+        encode_c(&mb, w, h, bps, spp, photo, sf, comp, pred, rps, extra_tag, extra_val, pixels, len);
     }
     double enc_s = now_sec() - t0;
 
@@ -228,12 +242,19 @@ int main(void) {
     uint8_t *bw = gen_bilevel(2048, 1024, &bw_len);
     uint8_t *f32 = gen_rgb_f32(512, 512, &f32_len);
 
-    bench_case("None", 1024, 512, 8, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_UINT, COMPRESSION_NONE, PREDICTOR_NONE, 64, 30, rgb, rgb_len);
-    bench_case("PackBits", 1024, 512, 8, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_UINT, COMPRESSION_PACKBITS, PREDICTOR_NONE, 64, 30, rgb, rgb_len);
-    bench_case("LZW", 1024, 512, 8, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_UINT, COMPRESSION_LZW, PREDICTOR_NONE, 64, 20, rgb, rgb_len);
-    bench_case("CCITT G4", 2048, 1024, 1, 1, PHOTOMETRIC_MINISWHITE, SAMPLEFORMAT_UINT, COMPRESSION_CCITTFAX4, PREDICTOR_NONE, 128, 40, bw, bw_len);
-    bench_case("Predictor 2 (LZW)", 1024, 512, 8, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_UINT, COMPRESSION_LZW, PREDICTOR_HORIZONTAL, 64, 20, rgb, rgb_len);
-    bench_case("Predictor 3 (LZW f32)", 512, 512, 32, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_IEEEFP, COMPRESSION_LZW, PREDICTOR_FLOATINGPOINT, 64, 15, f32, f32_len);
+    bench_case("None", 1024, 512, 8, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_UINT, COMPRESSION_NONE, PREDICTOR_NONE, 64, 30, 0, 0, 0, rgb, rgb_len);
+    bench_case("PackBits", 1024, 512, 8, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_UINT, COMPRESSION_PACKBITS, PREDICTOR_NONE, 64, 30, 0, 0, 0, rgb, rgb_len);
+    bench_case("LZW", 1024, 512, 8, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_UINT, COMPRESSION_LZW, PREDICTOR_NONE, 64, 20, 0, 0, 0, rgb, rgb_len);
+    bench_case("CCITT G4", 2048, 1024, 1, 1, PHOTOMETRIC_MINISWHITE, SAMPLEFORMAT_UINT, COMPRESSION_CCITTFAX4, PREDICTOR_NONE, 128, 40, 0, 0, 0, bw, bw_len);
+    bench_case("Predictor 2 (LZW)", 1024, 512, 8, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_UINT, COMPRESSION_LZW, PREDICTOR_HORIZONTAL, 64, 20, 0, 0, 0, rgb, rgb_len);
+    bench_case("Predictor 3 (LZW f32)", 512, 512, 32, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_IEEEFP, COMPRESSION_LZW, PREDICTOR_FLOATINGPOINT, 64, 15, 0, 0, 0, f32, f32_len);
+
+    bench_case("Deflate", 1024, 512, 8, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_UINT, COMPRESSION_ADOBE_DEFLATE, PREDICTOR_NONE, 64, 15, 0, 0, 0, rgb, rgb_len);
+    bench_case("Zstd", 1024, 512, 8, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_UINT, COMPRESSION_ZSTD, PREDICTOR_NONE, 64, 15, 0, 0, 0, rgb, rgb_len);
+    bench_case("LZMA", 1024, 512, 8, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_UINT, COMPRESSION_LZMA, PREDICTOR_NONE, 64, 5, 0, 0, 0, rgb, rgb_len);
+    bench_case("LERC", 1024, 512, 8, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_UINT, COMPRESSION_LERC, PREDICTOR_NONE, 64, 15, 0, 0, 0, rgb, rgb_len);
+    bench_case("WebP", 1024, 512, 8, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_UINT, COMPRESSION_WEBP, PREDICTOR_NONE, 64, 10, TIFFTAG_WEBP_LOSSLESS, 1, 0, rgb, rgb_len);
+    bench_case("JPEG", 1024, 512, 8, 3, PHOTOMETRIC_RGB, SAMPLEFORMAT_UINT, COMPRESSION_JPEG, PREDICTOR_NONE, 64, 20, TIFFTAG_JPEGQUALITY, 90, 1, rgb, rgb_len);
 
     free(rgb);
     free(bw);

@@ -38,13 +38,16 @@ use tiff_core::swab::{
     reverse_bits, swab_16bit_data, swab_32bit_data, swab_64bit_data, swab_array_of_triples,
 };
 use tiff_core::tags::{
-    FILLORDER_LSB2MSB, FILLORDER_MSB2LSB, PLANARCONFIG_SEPARATE, PREDICTOR_NONE,
-    TIFFTAG_BITSPERSAMPLE, TIFFTAG_COMPRESSION, TIFFTAG_PREDICTOR, TIFFTAG_SAMPLEFORMAT,
-    TIFFTAG_STRIPBYTECOUNTS, TIFFTAG_STRIPOFFSETS, TIFFTAG_TILEBYTECOUNTS, TIFFTAG_TILEOFFSETS,
+    COMPRESSION_LERC, FILLORDER_LSB2MSB, FILLORDER_MSB2LSB, LERC_ADD_COMPRESSION_NONE,
+    LERC_VERSION_2_4, PLANARCONFIG_SEPARATE, PREDICTOR_NONE, TIFFTAG_BITSPERSAMPLE,
+    TIFFTAG_COMPRESSION, TIFFTAG_IMAGELENGTH, TIFFTAG_LERC_ADD_COMPRESSION,
+    TIFFTAG_LERC_PARAMETERS, TIFFTAG_LERC_VERSION, TIFFTAG_PHOTOMETRIC, TIFFTAG_PLANARCONFIG,
+    TIFFTAG_PREDICTOR, TIFFTAG_SAMPLEFORMAT, TIFFTAG_SAMPLESPERPIXEL, TIFFTAG_STRIPBYTECOUNTS,
+    TIFFTAG_STRIPOFFSETS, TIFFTAG_TILEBYTECOUNTS, TIFFTAG_TILEOFFSETS, TIFFTAG_YCBCRSUBSAMPLING,
 };
 use tiff_io::codec_hooks::{CodecDirSnapshot, CodecFactory, CodecFieldVal, CodecIoContext};
 use tiff_io::directory::TiffDocument;
-use tiff_io::field::SetGetFieldType;
+use tiff_io::field::{FieldDescriptor, SetGetFieldType};
 use tiff_io::geometry::ImageGeometry;
 use tiff_io::stream::{DiagnosticHandler, NoopDiagnosticHandler, TiffIo};
 use tiff_io::tag_value::TagValue;
@@ -184,18 +187,130 @@ fn predictor_chunk(chunk: &ChunkInfo, native_endian_user_buf: bool) -> ChunkInfo
     pred_chunk
 }
 
+fn u64_slice_to_codec_field(vals: &[u64]) -> CodecFieldVal {
+    if let Ok(u32s) = vals.iter().map(|&v| u32::try_from(v)).collect::<Result<Vec<u32>, _>>() {
+        CodecFieldVal::U32Slice(u32s)
+    } else {
+        let mut bytes = Vec::with_capacity(vals.len().saturating_mul(8));
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        CodecFieldVal::Bytes(bytes)
+    }
+}
+
+fn tag_val_fallback_to_codec_field(val: &TagValue) -> Option<CodecFieldVal> {
+    match val {
+        TagValue::Short(v) if v.len() == 1 => Some(CodecFieldVal::U16(v[0])),
+        TagValue::Short(v) => Some(CodecFieldVal::U16Slice(v.clone())),
+        TagValue::Long(v) | TagValue::Ifd(v) if v.len() == 1 => Some(CodecFieldVal::U32(v[0])),
+        TagValue::Long(v) | TagValue::Ifd(v) => Some(CodecFieldVal::U32Slice(v.clone())),
+        TagValue::SLong(v) if v.len() == 1 => Some(CodecFieldVal::I32(v[0])),
+        TagValue::Long8(v) | TagValue::Ifd8(v) if v.len() == 1 => Some(CodecFieldVal::U64(v[0])),
+        TagValue::Long8(v) | TagValue::Ifd8(v) => Some(u64_slice_to_codec_field(v)),
+        TagValue::Double(v) if v.len() == 1 => Some(CodecFieldVal::F64(v[0])),
+        TagValue::Double(v) => Some(CodecFieldVal::F64Slice(v.clone())),
+        TagValue::Float(v) if v.len() == 1 => Some(CodecFieldVal::F64(f64::from(v[0]))),
+        TagValue::Float(v) => Some(CodecFieldVal::F32Slice(v.clone())),
+        TagValue::Ascii(v) => Some(CodecFieldVal::Ascii(v.clone())),
+        TagValue::Byte(v) | TagValue::Undefined(v) => Some(CodecFieldVal::Bytes(v.clone())),
+        _ => None,
+    }
+}
+
 fn tag_val_to_codec_field(val: &TagValue, sg_hint: SetGetFieldType) -> Option<CodecFieldVal> {
     match sg_hint {
-        SetGetFieldType::Int => val.as_i32().map(CodecFieldVal::I32),
-        SetGetFieldType::Uint16 => val.as_u16().map(CodecFieldVal::U16),
-        SetGetFieldType::Uint32 => val.as_u32().map(CodecFieldVal::U32),
-        SetGetFieldType::Double => val.as_f64().map(CodecFieldVal::F64),
-        SetGetFieldType::Ascii => match val {
+        SetGetFieldType::Undefined => None,
+        SetGetFieldType::Ascii
+        | SetGetFieldType::C0Ascii
+        | SetGetFieldType::C16Ascii
+        | SetGetFieldType::C32Ascii => match val {
             TagValue::Ascii(b) => Some(CodecFieldVal::Ascii(b.clone())),
             _ => None,
         },
-        _ => None,
+        SetGetFieldType::Int
+        | SetGetFieldType::Sint8
+        | SetGetFieldType::Sint16
+        | SetGetFieldType::Sint32
+        | SetGetFieldType::Sint64 => val.as_i32().map(CodecFieldVal::I32),
+        SetGetFieldType::Uint8
+        | SetGetFieldType::C0Uint8
+        | SetGetFieldType::C16Uint8
+        | SetGetFieldType::C32Uint8
+        | SetGetFieldType::C0Sint8
+        | SetGetFieldType::C16Sint8
+        | SetGetFieldType::C32Sint8 => match val {
+            TagValue::Byte(v) | TagValue::Undefined(v) => Some(CodecFieldVal::Bytes(v.clone())),
+            TagValue::SByte(v) => Some(CodecFieldVal::Bytes(v.iter().map(|&b| b as u8).collect())),
+            _ => None,
+        },
+        SetGetFieldType::Uint16 => val.as_u16().map(CodecFieldVal::U16),
+        SetGetFieldType::Uint16Pair
+        | SetGetFieldType::C0Uint16
+        | SetGetFieldType::C16Uint16
+        | SetGetFieldType::C32Uint16
+        | SetGetFieldType::C0Sint16
+        | SetGetFieldType::C16Sint16
+        | SetGetFieldType::C32Sint16 => match val {
+            TagValue::Short(v) => Some(CodecFieldVal::U16Slice(v.clone())),
+            _ => val.as_u16().map(|v| CodecFieldVal::U16Slice(vec![v])),
+        },
+        SetGetFieldType::Uint32 => val.as_u32().map(CodecFieldVal::U32),
+        SetGetFieldType::C0Uint32
+        | SetGetFieldType::C16Uint32
+        | SetGetFieldType::C32Uint32
+        | SetGetFieldType::C0Sint32
+        | SetGetFieldType::C16Sint32
+        | SetGetFieldType::C32Sint32 => match val {
+            TagValue::Long(v) | TagValue::Ifd(v) => Some(CodecFieldVal::U32Slice(v.clone())),
+            _ => val.as_u32().map(|v| CodecFieldVal::U32Slice(vec![v])),
+        },
+        SetGetFieldType::Uint64 | SetGetFieldType::Ifd8 => val.as_u64().map(CodecFieldVal::U64),
+        SetGetFieldType::C0Uint64
+        | SetGetFieldType::C16Uint64
+        | SetGetFieldType::C32Uint64
+        | SetGetFieldType::C0Ifd8
+        | SetGetFieldType::C16Ifd8
+        | SetGetFieldType::C32Ifd8
+        | SetGetFieldType::C0Sint64
+        | SetGetFieldType::C16Sint64
+        | SetGetFieldType::C32Sint64 => match val {
+            TagValue::Long8(v) | TagValue::Ifd8(v) => Some(u64_slice_to_codec_field(v)),
+            TagValue::Long(v) | TagValue::Ifd(v) => Some(CodecFieldVal::U32Slice(v.clone())),
+            _ => val.as_u64().map(CodecFieldVal::U64),
+        },
+        SetGetFieldType::Float | SetGetFieldType::Double => val.as_f64().map(CodecFieldVal::F64),
+        SetGetFieldType::C0Float | SetGetFieldType::C16Float | SetGetFieldType::C32Float => {
+            match val {
+                TagValue::Float(v) => Some(CodecFieldVal::F32Slice(v.clone())),
+                _ => val.as_f64().map(|v| CodecFieldVal::F32Slice(vec![v as f32])),
+            }
+        }
+        SetGetFieldType::C0Double | SetGetFieldType::C16Double | SetGetFieldType::C32Double => {
+            match val {
+                TagValue::Double(v) => Some(CodecFieldVal::F64Slice(v.clone())),
+                _ => val.as_f64().map(|v| CodecFieldVal::F64Slice(vec![v])),
+            }
+        }
+        SetGetFieldType::Other => tag_val_fallback_to_codec_field(val),
     }
+}
+
+fn is_core_codec_sync_tag(tag: u32) -> bool {
+    matches!(
+        tag,
+        TIFFTAG_IMAGELENGTH
+            | TIFFTAG_BITSPERSAMPLE
+            | TIFFTAG_PHOTOMETRIC
+            | TIFFTAG_SAMPLESPERPIXEL
+            | TIFFTAG_PLANARCONFIG
+            | TIFFTAG_PREDICTOR
+            | TIFFTAG_YCBCRSUBSAMPLING
+    )
+}
+
+fn should_sync_codec_tag(tag: u32, codec_fields: &[FieldDescriptor]) -> bool {
+    is_core_codec_sync_tag(tag) || codec_fields.iter().any(|d| d.tag == tag)
 }
 
 fn codec_caps_from(codec: &dyn CompressionCodec) -> CodecCaps {
@@ -423,8 +538,31 @@ impl TiffPipeline {
 
         if tag == TIFFTAG_COMPRESSION {
             self.reset_pipeline_cache();
-            self.sync_adapter_settings();
+            self.sync_adapter_settings_and_tags();
             return Ok(());
+        }
+
+        if self
+            .doc
+            .current_dir()
+            .get_field(tag)
+            .is_some_and(|v| v.as_u64_slice().is_some_and(|s| s.len() > 1))
+            && self
+                .doc
+                .codec_hooks()
+                .codec_fields()
+                .iter()
+                .any(|d| d.tag == tag)
+        {
+            if let Some(cv) = self
+                .doc
+                .current_dir()
+                .get_field(tag)
+                .and_then(|v| v.as_u64_slice())
+                .map(u64_slice_to_codec_field)
+            {
+                self.doc.codec_hooks_mut().vset_field(tag, cv)?;
+            }
         }
 
         self.setup_state = CodecSetupState::Unset;
@@ -432,14 +570,18 @@ impl TiffPipeline {
         let snap = self.doc.codec_snapshot();
         if !snap.read_mode && tag > u32::from(u16::MAX) {
             if let Ok(Some(layout)) = self.query_user_layout(&snap, 1, 1, false) {
-                let _ = self.doc.set_field(
-                    TIFFTAG_BITSPERSAMPLE,
-                    TagValue::Short(vec![layout.bits_per_sample]),
-                );
-                let _ = self.doc.set_field(
-                    TIFFTAG_SAMPLEFORMAT,
-                    TagValue::Short(vec![layout.sample_format]),
-                );
+                if layout.bits_per_sample != snap.bits_per_sample {
+                    let _ = self.doc.set_field(
+                        TIFFTAG_BITSPERSAMPLE,
+                        TagValue::Short(vec![layout.bits_per_sample]),
+                    );
+                }
+                if layout.sample_format != snap.sample_format {
+                    let _ = self.doc.set_field(
+                        TIFFTAG_SAMPLEFORMAT,
+                        TagValue::Short(vec![layout.sample_format]),
+                    );
+                }
             }
         }
         Ok(())
@@ -456,13 +598,7 @@ impl TiffPipeline {
             return removed;
         }
 
-        let is_codec_tag = self
-            .doc
-            .codec_hooks()
-            .codec_fields()
-            .iter()
-            .any(|d| d.tag == tag)
-            || tag == TIFFTAG_PREDICTOR;
+        let is_codec_tag = should_sync_codec_tag(tag, self.doc.codec_hooks().codec_fields());
         let removed = self.doc.unset_field(tag);
         self.setup_state = CodecSetupState::Unset;
         if removed && is_codec_tag {
@@ -500,24 +636,27 @@ impl TiffPipeline {
     /// Flushes buffered encoded data and writes the active IFD (`TIFFWriteDirectory`).
     pub fn write_directory(&mut self) -> TiffResult<()> {
         self.flush_dirty_write_scanline()?;
+        self.persist_lerc_parameters_before_write()?;
         self.doc.write_directory()?;
         self.reset_pipeline_cache();
-        self.sync_adapter_settings();
+        self.sync_adapter_settings_and_tags();
         Ok(())
     }
 
     /// Flushes buffered data and checkpoints the active IFD in place (`TIFFCheckpointDirectory`).
     pub fn checkpoint_directory(&mut self) -> TiffResult<()> {
         self.flush_dirty_write_scanline()?;
+        self.persist_lerc_parameters_before_write()?;
         self.doc.checkpoint_directory()
     }
 
     /// Flushes buffered data and rewrites the active IFD (`TIFFRewriteDirectory`).
     pub fn rewrite_directory(&mut self) -> TiffResult<()> {
         self.flush_dirty_write_scanline()?;
+        self.persist_lerc_parameters_before_write()?;
         self.doc.rewrite_directory()?;
         self.reset_pipeline_cache();
-        self.sync_adapter_settings();
+        self.sync_adapter_settings_and_tags();
         Ok(())
     }
 
@@ -547,6 +686,7 @@ impl TiffPipeline {
     /// I/O (`TIFFFlush`).
     pub fn flush(&mut self) -> TiffResult<()> {
         self.flush_data()?;
+        self.persist_lerc_parameters_before_write()?;
         let res = self.doc.flush();
         self.release_scratch_buffers();
         res
@@ -573,7 +713,7 @@ impl TiffPipeline {
         };
         let snap = self.doc.codec_snapshot();
         let layout = self.compute_chunk_layout(&geom, &snap, geom.width, rps, false, !snap.read_mode)?;
-        Ok(layout.row_bytes.saturating_mul(u64::from(rps)))
+        Ok(layout.expected_decoded_bytes as u64)
     }
 
     /// Returns user-space tile byte size accounting for codec formats.
@@ -582,7 +722,7 @@ impl TiffPipeline {
         let (tw, rows, _) = Self::tile_chunk_params(&geom, 0)?;
         let snap = self.doc.codec_snapshot();
         let layout = self.compute_chunk_layout(&geom, &snap, tw, rows, true, !snap.read_mode)?;
-        Ok(layout.row_bytes.saturating_mul(u64::from(rows)))
+        Ok(layout.expected_decoded_bytes as u64)
     }
 
     /// Computes total strip count for the current directory (`TIFFNumberOfStrips`).
@@ -851,22 +991,59 @@ impl TiffPipeline {
         }
     }
 
+    fn persist_lerc_parameters_before_write(&mut self) -> TiffResult<()> {
+        if !self.doc.mode().access.allows_write()
+            || self.doc.codec_hooks().scheme() != COMPRESSION_LERC
+        {
+            return Ok(());
+        }
+        let dir = self.doc.current_dir();
+        let has_pseudo = dir.tags().contains_key(&TIFFTAG_LERC_VERSION)
+            || dir.tags().contains_key(&TIFFTAG_LERC_ADD_COMPRESSION);
+        if !self.doc.encode_dirty() && !dir.is_dirty() && !has_pseudo {
+            return Ok(());
+        }
+        let hooks = self.doc.codec_hooks();
+        let ver = hooks
+            .vget_field(TIFFTAG_LERC_VERSION)
+            .and_then(|v| v.as_u32())
+            .unwrap_or(LERC_VERSION_2_4 as u32);
+        let add = hooks
+            .vget_field(TIFFTAG_LERC_ADD_COMPRESSION)
+            .and_then(|v| v.as_u32())
+            .unwrap_or(LERC_ADD_COMPRESSION_NONE as u32);
+        let existing = dir
+            .get_field(TIFFTAG_LERC_PARAMETERS)
+            .and_then(|v| v.as_u32_slice());
+        if existing.is_none() || (has_pseudo && existing != Some(&[ver, add][..])) {
+            self.doc
+                .set_field(TIFFTAG_LERC_PARAMETERS, TagValue::Long(vec![ver, add]))?;
+        }
+        Ok(())
+    }
+
     fn sync_adapter_settings_and_tags(&mut self) {
         self.sync_adapter_settings();
         let replay: Vec<(u32, CodecFieldVal)> = {
             let codec_fields = self.doc.codec_hooks().codec_fields();
+            let reg = self.doc.registry();
             self.doc
                 .current_dir()
                 .tags()
                 .iter()
-                .filter(|(&t, _)| {
-                    t == TIFFTAG_PREDICTOR || codec_fields.iter().any(|d| d.tag == t)
-                })
+                .filter(|(&t, _)| should_sync_codec_tag(t, codec_fields))
                 .filter_map(|(&t, val)| {
+                    if t == TIFFTAG_BITSPERSAMPLE {
+                        return val
+                            .as_u16()
+                            .or_else(|| val.as_u16_slice().and_then(|s| s.first().copied()))
+                            .map(|b| (t, CodecFieldVal::U16(b)));
+                    }
                     let hint = codec_fields
                         .iter()
                         .find(|d| d.tag == t)
-                        .map_or(SetGetFieldType::Uint16, |d| d.set_get_type);
+                        .or_else(|| reg.field_with_tag(t))
+                        .map_or(SetGetFieldType::Other, |d| d.set_get_type);
                     tag_val_to_codec_field(val, hint).map(|cv| (t, cv))
                 })
                 .collect()

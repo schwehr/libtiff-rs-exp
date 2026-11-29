@@ -51,7 +51,9 @@ use crate::dump::DumpCodec;
 use crate::logluv::{SgiLogDataFmt, SgiLogEncodeMode};
 use crate::pixarlog::PixarLogDataFmt;
 use crate::registry::{
-    CcittCodec, CodecRegistry, NextCodec, PixarLogCodec, RegistryRef, SgiLogCodec, ThunderScanCodec,
+    CcittCodec, CodecRegistry, DeflateCodec, JbigCodec, JpegCodec, LercCodec, LzmaCodec,
+    NextCodec, OjpegCodec, PixarLogCodec, RegistryRef, SgiLogCodec, ThunderScanCodec, WebpCodec,
+    ZstdCodec,
 };
 
 #[derive(Clone, Debug)]
@@ -105,20 +107,33 @@ impl CompressionCodec for CustomXorCodec {
 #[test]
 fn test_registry_builtins_and_exact_libtiff_names() {
     let reg = CodecRegistry::default_registry();
-    let expected = [
+    let mut expected = vec![
         (COMPRESSION_NONE, "None"),
         (COMPRESSION_CCITTRLE, "CCITT RLE"),
         (COMPRESSION_CCITTFAX3, "CCITT Group 3"),
         (COMPRESSION_CCITTFAX4, "CCITT Group 4"),
         (COMPRESSION_LZW, "LZW"),
+        (COMPRESSION_OJPEG, "Old-style JPEG"),
+        (COMPRESSION_JPEG, "JPEG"),
+        (COMPRESSION_ADOBE_DEFLATE, "AdobeDeflate"),
         (COMPRESSION_NEXT, "NeXT"),
         (COMPRESSION_CCITTRLEW, "CCITT RLE/W"),
         (COMPRESSION_PACKBITS, "PackBits"),
         (COMPRESSION_THUNDERSCAN, "ThunderScan"),
         (COMPRESSION_PIXARLOG, "PixarLog"),
+        (COMPRESSION_DEFLATE, "Deflate"),
+    ];
+    #[cfg(feature = "jbig")]
+    expected.push((COMPRESSION_JBIG, "ISO JBIG"));
+    expected.extend([
         (COMPRESSION_SGILOG, "SGILog"),
         (COMPRESSION_SGILOG24, "SGILog24"),
-    ];
+        (COMPRESSION_LERC, "LERC"),
+        (COMPRESSION_LZMA, "LZMA"),
+        (COMPRESSION_ZSTD, "ZSTD"),
+        (COMPRESSION_WEBP, "WEBP"),
+    ]);
+
     let list = reg.configured_codecs();
     assert_eq!(list.len(), expected.len());
     for (info, (exp_scheme, exp_name)) in list.iter().zip(expected.iter()) {
@@ -134,33 +149,38 @@ fn test_registry_builtins_and_exact_libtiff_names() {
 
     let iso = CodecRegistry::default();
     assert_eq!(iso.configured_codecs().len(), expected.len());
-    assert!(format!("{iso:?}").contains("configured_count: 12"));
+    let expected_fmt = format!("configured_count: {}", expected.len());
+    assert!(format!("{iso:?}").contains(&expected_fmt));
 
-    // Pre-registered Stage 4 unconfigured schemes report named CodecInfo (`is_configured=false`).
-    for (scheme, exp_name) in [
-        (COMPRESSION_OJPEG, "Old-style JPEG"),
-        (COMPRESSION_JPEG, "JPEG"),
-        (COMPRESSION_ADOBE_DEFLATE, "AdobeDeflate"),
-        (COMPRESSION_DEFLATE, "Deflate"),
-        (COMPRESSION_JBIG, "ISO JBIG"),
-        (COMPRESSION_LERC, "LERC"),
-        (COMPRESSION_LZMA, "LZMA"),
-        (COMPRESSION_ZSTD, "ZSTD"),
-        (COMPRESSION_WEBP, "WEBP"),
-    ] {
-        let info = reg.find_codec(scheme).expect("unconfigured scheme entry");
-        assert_eq!(info.scheme, scheme);
-        assert_eq!(info.name.as_ref(), exp_name);
+    // Verify all re-exported Stage 4 constructors instantiate matching schemes.
+    assert_eq!(DeflateCodec::adobe_deflate().scheme(), COMPRESSION_ADOBE_DEFLATE);
+    assert_eq!(DeflateCodec::legacy_deflate().scheme(), COMPRESSION_DEFLATE);
+    assert_eq!(JpegCodec::new().scheme(), COMPRESSION_JPEG);
+    assert_eq!(OjpegCodec::new().scheme(), COMPRESSION_OJPEG);
+    assert_eq!(WebpCodec::new().scheme(), COMPRESSION_WEBP);
+    assert_eq!(LercCodec::new().scheme(), COMPRESSION_LERC);
+    assert_eq!(JbigCodec::new().scheme(), COMPRESSION_JBIG);
+    assert_eq!(ZstdCodec::new().scheme(), COMPRESSION_ZSTD);
+    assert_eq!(LzmaCodec::new().scheme(), COMPRESSION_LZMA);
+
+    #[cfg(not(feature = "jbig"))]
+    {
+        let info = reg.find_codec(COMPRESSION_JBIG).expect("unconfigured JBIG entry");
+        assert_eq!(info.scheme, COMPRESSION_JBIG);
+        assert_eq!(info.name.as_ref(), "ISO JBIG");
         assert!(!info.is_configured);
-        assert!(!reg.is_configured(scheme));
-        assert!(reg.create_codec(scheme).is_none());
-        assert!(reg.create_hooks(scheme).is_none());
+        assert!(!reg.is_configured(COMPRESSION_JBIG));
+        assert!(reg.create_codec(COMPRESSION_JBIG).is_none());
+        assert!(reg.create_hooks(COMPRESSION_JBIG).is_none());
     }
 }
 
 #[test]
 fn test_registry_layered_overrides_and_restore_builtins() {
     let reg = CodecRegistry::new();
+    let base_count = reg.configured_codecs().len();
+    assert_eq!(base_count, if cfg!(feature = "jbig") { 21 } else { 20 });
+
     // Initial built-in lookup works, unregistering a non-overridden scheme returns None.
     assert!(reg.unregister_codec(COMPRESSION_LZW).is_none());
     assert_eq!(reg.create_codec(COMPRESSION_LZW).unwrap().name(), "LZW");
@@ -193,24 +213,58 @@ fn test_registry_layered_overrides_and_restore_builtins() {
     let disabled = reg.register_unconfigured(COMPRESSION_LZW, "DisabledLZW").unwrap();
     assert_eq!(disabled.name, "LZW");
     assert!(!reg.is_configured(COMPRESSION_LZW));
-    assert_eq!(reg.configured_codecs().len(), 11);
+    assert_eq!(reg.configured_codecs().len(), base_count - 1);
     assert!(reg.unregister_codec(COMPRESSION_LZW).is_some());
     assert!(reg.is_configured(COMPRESSION_LZW));
-    assert_eq!(reg.configured_codecs().len(), 12);
+    assert_eq!(reg.configured_codecs().len(), base_count);
 
-    // Configuring a Stage 4 scheme adds it to configured_codecs(), and unregister restores unconfigured.
+    // Override built-in Stage 4 AdobeDeflate with custom codec, then restore built-in.
     let prev_def = reg
         .register_codec(Box::new(CustomXorCodec {
             scheme: COMPRESSION_ADOBE_DEFLATE,
             key: 0x11,
         }))
         .unwrap();
-    assert!(!prev_def.is_configured);
+    assert!(prev_def.is_configured);
     assert_eq!(prev_def.name, "AdobeDeflate");
-    assert_eq!(reg.configured_codecs().len(), 13);
+    assert_eq!(reg.configured_codecs().len(), base_count);
+    assert_eq!(reg.create_codec(COMPRESSION_ADOBE_DEFLATE).unwrap().name(), "CustomXOR");
     reg.unregister_codec(COMPRESSION_ADOBE_DEFLATE).unwrap();
-    assert!(!reg.is_configured(COMPRESSION_ADOBE_DEFLATE));
-    assert_eq!(reg.configured_codecs().len(), 12);
+    assert!(reg.is_configured(COMPRESSION_ADOBE_DEFLATE));
+    assert_eq!(
+        reg.create_codec(COMPRESSION_ADOBE_DEFLATE).unwrap().name(),
+        "AdobeDeflate"
+    );
+
+    // Registering an unconfigured marker then configuring it adds it to configured_codecs().
+    assert!(reg.register_unconfigured(65002, "FutureCodec").is_none());
+    let prev_future = reg
+        .register_codec(Box::new(CustomXorCodec {
+            scheme: 65002,
+            key: 0x22,
+        }))
+        .unwrap();
+    assert!(!prev_future.is_configured);
+    assert_eq!(prev_future.name, "FutureCodec");
+    assert_eq!(reg.configured_codecs().len(), base_count + 1);
+    reg.unregister_codec(65002).unwrap();
+    assert_eq!(reg.configured_codecs().len(), base_count);
+
+    #[cfg(not(feature = "jbig"))]
+    {
+        let prev_jbig = reg
+            .register_codec(Box::new(CustomXorCodec {
+                scheme: COMPRESSION_JBIG,
+                key: 0x33,
+            }))
+            .unwrap();
+        assert!(!prev_jbig.is_configured);
+        assert_eq!(prev_jbig.name, "ISO JBIG");
+        assert_eq!(reg.configured_codecs().len(), base_count + 1);
+        reg.unregister_codec(COMPRESSION_JBIG).unwrap();
+        assert!(!reg.is_configured(COMPRESSION_JBIG));
+        assert_eq!(reg.configured_codecs().len(), base_count);
+    }
 }
 
 #[test]

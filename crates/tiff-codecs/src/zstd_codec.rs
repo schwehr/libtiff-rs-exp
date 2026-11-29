@@ -611,6 +611,7 @@ impl CompressionCodec for ZstdCodec {
                 Ok(rc) => {
                     bomb_guard.check_output(in_buf.pos, out_buf.pos as u64)?;
                     if rc == 0 && in_buf.pos >= in_buf.size {
+                        tracker.check_limit(out_buf.pos, "ZstdCodec::decode_chunk")?;
                         return Ok(out_buf.pos);
                     }
                     if in_buf.pos == prev_in && out_buf.pos == prev_out {

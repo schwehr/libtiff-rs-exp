@@ -23,7 +23,8 @@
  */
 
 //! Release throughput benchmark harness for `TiffPipeline` codecs (`None`, `PackBits`, `LZW`,
-//! `CCITT G4`, `Predictor 2`, `Predictor 3`) with reusable in-place `MemBuf`-style I/O.
+//! `CCITT G4`, `Predictor 2`, `Predictor 3`, `Deflate`, `Zstd`, `LZMA`, `LERC`, `WebP`, `JPEG`)
+//! with reusable in-place `MemBuf`-style I/O.
 
 use std::hint::black_box;
 use std::io;
@@ -33,12 +34,14 @@ use std::time::Instant;
 use tiff_codecs::TiffPipeline;
 use tiff_core::error::{TiffError, TiffResult};
 use tiff_core::tags::{
-    COMPRESSION_CCITTFAX4, COMPRESSION_LZW, COMPRESSION_NONE, COMPRESSION_PACKBITS,
-    PHOTOMETRIC_MINISWHITE, PHOTOMETRIC_RGB, PLANARCONFIG_CONTIG, PREDICTOR_FLOATINGPOINT,
-    PREDICTOR_HORIZONTAL, PREDICTOR_NONE, SAMPLEFORMAT_IEEEFP, SAMPLEFORMAT_UINT,
-    TIFFTAG_BITSPERSAMPLE, TIFFTAG_COMPRESSION, TIFFTAG_IMAGELENGTH, TIFFTAG_IMAGEWIDTH,
-    TIFFTAG_PHOTOMETRIC, TIFFTAG_PLANARCONFIG, TIFFTAG_PREDICTOR, TIFFTAG_ROWSPERSTRIP,
-    TIFFTAG_SAMPLEFORMAT, TIFFTAG_SAMPLESPERPIXEL,
+    COMPRESSION_ADOBE_DEFLATE, COMPRESSION_CCITTFAX4, COMPRESSION_JPEG, COMPRESSION_LERC,
+    COMPRESSION_LZMA, COMPRESSION_LZW, COMPRESSION_NONE, COMPRESSION_PACKBITS, COMPRESSION_WEBP,
+    COMPRESSION_ZSTD, PHOTOMETRIC_MINISWHITE, PHOTOMETRIC_RGB, PLANARCONFIG_CONTIG,
+    PREDICTOR_FLOATINGPOINT, PREDICTOR_HORIZONTAL, PREDICTOR_NONE, SAMPLEFORMAT_IEEEFP,
+    SAMPLEFORMAT_UINT, TIFFTAG_BITSPERSAMPLE, TIFFTAG_COMPRESSION, TIFFTAG_IMAGELENGTH,
+    TIFFTAG_IMAGEWIDTH, TIFFTAG_JPEGQUALITY, TIFFTAG_PHOTOMETRIC, TIFFTAG_PLANARCONFIG,
+    TIFFTAG_PREDICTOR, TIFFTAG_ROWSPERSTRIP, TIFFTAG_SAMPLEFORMAT, TIFFTAG_SAMPLESPERPIXEL,
+    TIFFTAG_WEBP_LOSSLESS,
 };
 use tiff_io::stream::TiffIo;
 use tiff_io::tag_value::TagValue;
@@ -172,6 +175,8 @@ struct BenchSpec<'a> {
     pred: u16,
     rps: u32,
     iters: usize,
+    extra_slong_tag: Option<(u32, i32)>,
+    lossy: bool,
     pixels: Vec<u8>,
 }
 
@@ -189,6 +194,9 @@ fn encode_once(spec: &BenchSpec<'_>, mem: &Arc<Mutex<Vec<u8>>>) {
     pipe.set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![spec.comp])).unwrap();
     if spec.pred != PREDICTOR_NONE {
         pipe.set_field(TIFFTAG_PREDICTOR, TagValue::Short(vec![spec.pred])).unwrap();
+    }
+    if let Some((tag, val)) = spec.extra_slong_tag {
+        pipe.set_field(tag, TagValue::SLong(vec![val])).unwrap();
     }
     pipe.set_field(TIFFTAG_ROWSPERSTRIP, TagValue::Long(vec![spec.rps])).unwrap();
 
@@ -224,7 +232,21 @@ fn run_bench(spec: &BenchSpec<'_>) {
     encode_once(spec, &mem);
     let encoded_len = mem.lock().expect("shared mem lock").len();
     decode_once(&mem, &mut dec_buf);
-    assert_eq!(dec_buf, spec.pixels, "parity failure for {}", spec.label);
+    if spec.lossy {
+        let mse: f64 = dec_buf
+            .iter()
+            .zip(spec.pixels.iter())
+            .map(|(&a, &b)| {
+                let d = f64::from(a) - f64::from(b);
+                d * d
+            })
+            .sum::<f64>()
+            / (spec.pixels.len().max(1) as f64);
+        let rmse = mse.sqrt();
+        assert!(rmse <= 20.0, "lossy RMSE {rmse:.2} too high for {}", spec.label);
+    } else {
+        assert_eq!(dec_buf, spec.pixels, "parity failure for {}", spec.label);
+    }
 
     let total_mb = (spec.pixels.len() as f64 * spec.iters as f64) / (1024.0 * 1024.0);
 
@@ -267,6 +289,8 @@ fn main() {
             pred: PREDICTOR_NONE,
             rps: 64,
             iters: 30,
+            extra_slong_tag: None,
+            lossy: false,
             pixels: rgb.clone(),
         },
         BenchSpec {
@@ -281,6 +305,8 @@ fn main() {
             pred: PREDICTOR_NONE,
             rps: 64,
             iters: 30,
+            extra_slong_tag: None,
+            lossy: false,
             pixels: rgb.clone(),
         },
         BenchSpec {
@@ -295,6 +321,8 @@ fn main() {
             pred: PREDICTOR_NONE,
             rps: 64,
             iters: 20,
+            extra_slong_tag: None,
+            lossy: false,
             pixels: rgb.clone(),
         },
         BenchSpec {
@@ -309,6 +337,8 @@ fn main() {
             pred: PREDICTOR_NONE,
             rps: 128,
             iters: 40,
+            extra_slong_tag: None,
+            lossy: false,
             pixels: bw,
         },
         BenchSpec {
@@ -323,7 +353,9 @@ fn main() {
             pred: PREDICTOR_HORIZONTAL,
             rps: 64,
             iters: 20,
-            pixels: rgb,
+            extra_slong_tag: None,
+            lossy: false,
+            pixels: rgb.clone(),
         },
         BenchSpec {
             label: "Predictor 3 (LZW f32)",
@@ -337,7 +369,105 @@ fn main() {
             pred: PREDICTOR_FLOATINGPOINT,
             rps: 64,
             iters: 15,
+            extra_slong_tag: None,
+            lossy: false,
             pixels: f32s,
+        },
+        BenchSpec {
+            label: "Deflate",
+            w: 1024,
+            h: 512,
+            bps: 8,
+            spp: 3,
+            photo: PHOTOMETRIC_RGB,
+            sf: SAMPLEFORMAT_UINT,
+            comp: COMPRESSION_ADOBE_DEFLATE,
+            pred: PREDICTOR_NONE,
+            rps: 64,
+            iters: 15,
+            extra_slong_tag: None,
+            lossy: false,
+            pixels: rgb.clone(),
+        },
+        BenchSpec {
+            label: "Zstd",
+            w: 1024,
+            h: 512,
+            bps: 8,
+            spp: 3,
+            photo: PHOTOMETRIC_RGB,
+            sf: SAMPLEFORMAT_UINT,
+            comp: COMPRESSION_ZSTD,
+            pred: PREDICTOR_NONE,
+            rps: 64,
+            iters: 15,
+            extra_slong_tag: None,
+            lossy: false,
+            pixels: rgb.clone(),
+        },
+        BenchSpec {
+            label: "LZMA",
+            w: 1024,
+            h: 512,
+            bps: 8,
+            spp: 3,
+            photo: PHOTOMETRIC_RGB,
+            sf: SAMPLEFORMAT_UINT,
+            comp: COMPRESSION_LZMA,
+            pred: PREDICTOR_NONE,
+            rps: 64,
+            iters: 5,
+            extra_slong_tag: None,
+            lossy: false,
+            pixels: rgb.clone(),
+        },
+        BenchSpec {
+            label: "LERC",
+            w: 1024,
+            h: 512,
+            bps: 8,
+            spp: 3,
+            photo: PHOTOMETRIC_RGB,
+            sf: SAMPLEFORMAT_UINT,
+            comp: COMPRESSION_LERC,
+            pred: PREDICTOR_NONE,
+            rps: 64,
+            iters: 15,
+            extra_slong_tag: None,
+            lossy: false,
+            pixels: rgb.clone(),
+        },
+        BenchSpec {
+            label: "WebP",
+            w: 1024,
+            h: 512,
+            bps: 8,
+            spp: 3,
+            photo: PHOTOMETRIC_RGB,
+            sf: SAMPLEFORMAT_UINT,
+            comp: COMPRESSION_WEBP,
+            pred: PREDICTOR_NONE,
+            rps: 64,
+            iters: 10,
+            extra_slong_tag: Some((TIFFTAG_WEBP_LOSSLESS, 1)),
+            lossy: false,
+            pixels: rgb.clone(),
+        },
+        BenchSpec {
+            label: "JPEG",
+            w: 1024,
+            h: 512,
+            bps: 8,
+            spp: 3,
+            photo: PHOTOMETRIC_RGB,
+            sf: SAMPLEFORMAT_UINT,
+            comp: COMPRESSION_JPEG,
+            pred: PREDICTOR_NONE,
+            rps: 64,
+            iters: 20,
+            extra_slong_tag: Some((TIFFTAG_JPEGQUALITY, 90)),
+            lossy: true,
+            pixels: rgb,
         },
     ];
 

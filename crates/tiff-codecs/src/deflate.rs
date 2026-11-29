@@ -549,9 +549,10 @@ impl CompressionCodec for DeflateCodec {
         input: &[u8],
         out: &mut [u8],
         chunk: &ChunkInfo,
-        _tracker: &mut AllocTracker,
+        tracker: &mut AllocTracker,
     ) -> TiffResult<usize> {
         check_out_capacity(self.scheme, self.name(), out.len(), chunk.expected_decoded_bytes)?;
+        tracker.check_limit(chunk.expected_decoded_bytes, "DeflateCodec::decode_chunk")?;
         if input.is_empty() {
             return if out.is_empty() && chunk.expected_decoded_bytes == 0 {
                 Ok(0)
