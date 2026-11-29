@@ -24,11 +24,17 @@
 
 //! TIFF compression codecs, predictors, and strip/tile/scanline I/O pipeline.
 
+pub mod ccitt;
 pub mod codec;
 pub mod dump;
+pub mod logluv;
 pub mod lzw;
+pub mod next;
 pub mod packbits;
+pub mod pixarlog;
 pub mod predictor;
+pub mod thunderscan;
+pub mod zlib_raw;
 
 #[cfg(test)]
 mod lib_tests;

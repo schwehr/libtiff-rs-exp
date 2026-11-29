@@ -110,4 +110,5 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static:+whole-archive=tiff_jpeg_bridge");
+    println!("cargo:rustc-link-lib=z");
 }
