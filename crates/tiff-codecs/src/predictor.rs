@@ -26,15 +26,14 @@
 //! IEEE floating-point byte-plane shuffling (`Predictor = 3`) matching LibTIFF 4.7.2
 //! `tif_predict.c`.
 
+#![deny(unsafe_code)]
+
 use tiff_core::alloc::AllocTracker;
 use tiff_core::error::{TiffError, TiffResult};
 use tiff_core::math::TIFF_TMSIZE_T_MAX;
-use tiff_core::swab::{
-    swab_16bit_data, swab_32bit_data, swab_64bit_data, swab_array_of_triples,
-};
 use tiff_core::tags::{
     PLANARCONFIG_SEPARATE, PREDICTOR_FLOATINGPOINT, PREDICTOR_HORIZONTAL, PREDICTOR_NONE,
-    TIFFTAG_PREDICTOR,
+    SAMPLEFORMAT_IEEEFP, TIFFTAG_PREDICTOR,
 };
 use tiff_io::codec_hooks::CodecDirSnapshot;
 
@@ -103,11 +102,23 @@ pub struct PredictorContext {
 }
 
 impl PredictorContext {
-    /// Builds a [`PredictorContext`] from a directory snapshot, pixel row width, and row byte size.
+    /// Builds a [`PredictorContext`] from a directory snapshot, pixel row width, and row byte size,
+    /// validating `dir.sample_format` for floating-point predictors.
     pub fn from_snapshot(
         dir: &CodecDirSnapshot,
         row_width_pixels: usize,
         tile_or_strip_row_bytes: usize,
+    ) -> TiffResult<Self> {
+        Self::with_sample_format(dir, row_width_pixels, tile_or_strip_row_bytes, dir.sample_format)
+    }
+
+    /// Builds a [`PredictorContext`] from a directory snapshot with an explicit `sample_format`
+    /// override, enforcing `SAMPLEFORMAT_IEEEFP` when `dir.predictor == PREDICTOR_FLOATINGPOINT`.
+    pub fn with_sample_format(
+        dir: &CodecDirSnapshot,
+        row_width_pixels: usize,
+        tile_or_strip_row_bytes: usize,
+        sample_format: u16,
     ) -> TiffResult<Self> {
         let kind = PredictorKind::from_u16(dir.predictor)?;
         let stride = if dir.planar_config == PLANARCONFIG_SEPARATE || dir.samples_per_pixel == 0 {
@@ -123,11 +134,12 @@ impl PredictorContext {
             is_big_endian_file: dir.is_big_endian,
             tile_or_strip_row_bytes,
         };
-        ctx.validate()?;
+        ctx.validate_with_sample_format(sample_format)?;
         Ok(ctx)
     }
 
-    /// Builds a [`PredictorContext`] from a raw `predictor` tag value and [`ChunkInfo`].
+    /// Builds a [`PredictorContext`] from a raw `predictor` tag value and [`ChunkInfo`],
+    /// validating `chunk.sample_format` for floating-point predictors.
     pub fn from_chunk(predictor: u16, chunk: &ChunkInfo) -> TiffResult<Self> {
         let kind = PredictorKind::from_u16(predictor)?;
         if chunk.row_bytes > TIFF_TMSIZE_T_MAX as u64 {
@@ -142,7 +154,7 @@ impl PredictorContext {
             is_big_endian_file: chunk.is_big_endian,
             tile_or_strip_row_bytes: row_bytes,
         };
-        ctx.validate()?;
+        ctx.validate_with_sample_format(chunk.sample_format)?;
         Ok(ctx)
     }
 
@@ -150,6 +162,17 @@ impl PredictorContext {
     /// (matching `tif_predict.c`, which overrides `tif_postdecode` for predictors `2` and `3`).
     pub const fn handles_byte_swap(&self) -> bool {
         !matches!(self.kind, PredictorKind::None)
+    }
+
+    /// Validates predictor parameters including `sample_format` (`SAMPLEFORMAT_IEEEFP` required
+    /// for [`PredictorKind::FloatingPoint`]).
+    pub fn validate_with_sample_format(&self, sample_format: u16) -> TiffResult<()> {
+        if self.kind == PredictorKind::FloatingPoint && sample_format != SAMPLEFORMAT_IEEEFP {
+            return Err(TiffError::Unsupported(format!(
+                "Floating point \"Predictor\" not supported with {sample_format} data format"
+            )));
+        }
+        self.validate()
     }
 
     /// Validates predictor parameters (`kind`, `bits_per_sample`, `stride`, and `tile_or_strip_row_bytes`).
@@ -247,7 +270,7 @@ impl PredictorContext {
             }
             PredictorKind::FloatingPoint => {
                 self.require_row_len(row)?;
-                let mut scratch = vec![0_u8; row.len()];
+                let mut scratch = alloc_zeroed_row(row.len())?;
                 self.decode_fp_row_with_endian(row, &mut scratch, HOST_IS_BIG_ENDIAN);
                 Ok(())
             }
@@ -266,7 +289,7 @@ impl PredictorContext {
             }
             PredictorKind::FloatingPoint => {
                 self.require_row_len(row)?;
-                let mut scratch = vec![0_u8; row.len()];
+                let mut scratch = alloc_zeroed_row(row.len())?;
                 self.encode_fp_row_with_endian(row, &mut scratch, HOST_IS_BIG_ENDIAN);
                 Ok(())
             }
@@ -286,7 +309,7 @@ impl PredictorContext {
     }
 
     /// Copies `input` into `out` (tracked via `tracker`) and applies prediction in place across
-    /// all rows, rolling back `out` on validation or allocation failure.
+    /// all rows, rolling back `out` and tracker accounting cleanly on validation or allocation failure.
     #[allow(clippy::manual_is_multiple_of)]
     pub fn encode_chunk_into(
         &self,
@@ -309,8 +332,16 @@ impl PredictorContext {
         let delta = tracker.try_reserve_vec(out, input.len(), PRED_MODULE)?;
         out.extend_from_slice(input);
         if let Err(err) = self.encode_chunk(&mut out[start..], tracker) {
-            out.truncate(start);
-            tracker.record_free(delta);
+            if start == 0 {
+                *out = Vec::new();
+                tracker.record_free(delta);
+            } else {
+                let cap_before = out.capacity();
+                out.truncate(start);
+                out.shrink_to_fit();
+                let freed = cap_before.saturating_sub(out.capacity()).min(delta);
+                tracker.record_free(freed);
+            }
             return Err(err);
         }
         Ok(())
@@ -428,27 +459,21 @@ impl PredictorContext {
 
     fn decode_hor_row_with_endian(&self, row: &mut [u8], host_is_big_endian: bool) {
         let swab = self.bits_per_sample > 8 && self.is_big_endian_file != host_is_big_endian;
-        if swab {
-            swab_samples(row, self.bits_per_sample);
-        }
         match self.bits_per_sample {
             8 => hor_acc_8(row, self.stride),
-            16 => hor_acc_multi::<u16>(row, self.stride, host_is_big_endian),
-            32 => hor_acc_multi::<u32>(row, self.stride, host_is_big_endian),
-            _ => hor_acc_multi::<u64>(row, self.stride, host_is_big_endian),
+            16 => hor_acc_multi::<u16>(row, self.stride, swab, host_is_big_endian),
+            32 => hor_acc_multi::<u32>(row, self.stride, swab, host_is_big_endian),
+            _ => hor_acc_multi::<u64>(row, self.stride, swab, host_is_big_endian),
         }
     }
 
     fn encode_hor_row_with_endian(&self, row: &mut [u8], host_is_big_endian: bool) {
+        let swab = self.bits_per_sample > 8 && self.is_big_endian_file != host_is_big_endian;
         match self.bits_per_sample {
             8 => hor_diff_8(row, self.stride),
-            16 => hor_diff_multi::<u16>(row, self.stride, host_is_big_endian),
-            32 => hor_diff_multi::<u32>(row, self.stride, host_is_big_endian),
-            _ => hor_diff_multi::<u64>(row, self.stride, host_is_big_endian),
-        }
-        let swab = self.bits_per_sample > 8 && self.is_big_endian_file != host_is_big_endian;
-        if swab {
-            swab_samples(row, self.bits_per_sample);
+            16 => hor_diff_multi::<u16>(row, self.stride, swab, host_is_big_endian),
+            32 => hor_diff_multi::<u32>(row, self.stride, swab, host_is_big_endian),
+            _ => hor_diff_multi::<u64>(row, self.stride, swab, host_is_big_endian),
         }
     }
 
@@ -458,19 +483,90 @@ impl PredictorContext {
         scratch: &mut [u8],
         output_big_endian: bool,
     ) {
-        hor_acc_8(row, self.stride);
-        scratch.copy_from_slice(row);
+        // Fuse horizontal accumulation straight into `scratch`, then transpose + endian-swap
+        // directly back into `row` in two memory passes with zero `copy_from_slice` / `swab`.
+        hor_acc_8_into(row, scratch, self.stride);
         let bps_bytes = usize::from(self.bits_per_sample / 8);
         let wc = row.len() / bps_bytes;
         // TechNote #3: byte-planes are always MSB (plane 0) .. LSB (plane bps_bytes - 1).
-        for count in 0..wc {
-            let base = count * bps_bytes;
-            for plane in 0..bps_bytes {
-                row[base + plane] = scratch[plane * wc + count];
+        match (bps_bytes, output_big_endian) {
+            (4, false) => {
+                let (p0, r1) = scratch.split_at(wc);
+                let (p1, r2) = r1.split_at(wc);
+                let (p2, p3) = r2.split_at(wc);
+                for (dst, (((&b3, &b2), &b1), &b0)) in
+                    row.chunks_exact_mut(4).zip(p3.iter().zip(p2).zip(p1).zip(p0))
+                {
+                    dst[0] = b3;
+                    dst[1] = b2;
+                    dst[2] = b1;
+                    dst[3] = b0;
+                }
             }
-        }
-        if !output_big_endian {
-            swab_samples(row, self.bits_per_sample);
+            (4, true) => {
+                let (p0, r1) = scratch.split_at(wc);
+                let (p1, r2) = r1.split_at(wc);
+                let (p2, p3) = r2.split_at(wc);
+                for (dst, (((&b0, &b1), &b2), &b3)) in
+                    row.chunks_exact_mut(4).zip(p0.iter().zip(p1).zip(p2).zip(p3))
+                {
+                    dst[0] = b0;
+                    dst[1] = b1;
+                    dst[2] = b2;
+                    dst[3] = b3;
+                }
+            }
+            (2, false) => {
+                let (p0, p1) = scratch.split_at(wc);
+                for (dst, (&b1, &b0)) in row.chunks_exact_mut(2).zip(p1.iter().zip(p0)) {
+                    dst[0] = b1;
+                    dst[1] = b0;
+                }
+            }
+            (2, true) => {
+                let (p0, p1) = scratch.split_at(wc);
+                for (dst, (&b0, &b1)) in row.chunks_exact_mut(2).zip(p0.iter().zip(p1)) {
+                    dst[0] = b0;
+                    dst[1] = b1;
+                }
+            }
+            (3, false) => {
+                let (p0, r1) = scratch.split_at(wc);
+                let (p1, p2) = r1.split_at(wc);
+                for (dst, ((&b2, &b1), &b0)) in
+                    row.chunks_exact_mut(3).zip(p2.iter().zip(p1).zip(p0))
+                {
+                    dst[0] = b2;
+                    dst[1] = b1;
+                    dst[2] = b0;
+                }
+            }
+            (3, true) => {
+                let (p0, r1) = scratch.split_at(wc);
+                let (p1, p2) = r1.split_at(wc);
+                for (dst, ((&b0, &b1), &b2)) in
+                    row.chunks_exact_mut(3).zip(p0.iter().zip(p1).zip(p2))
+                {
+                    dst[0] = b0;
+                    dst[1] = b1;
+                    dst[2] = b2;
+                }
+            }
+            _ => {
+                // 64-bit IEEE double (bps_bytes == 8).
+                let planes: [&[u8]; 8] = std::array::from_fn(|p| &scratch[p * wc..(p + 1) * wc]);
+                for (count, dst) in row.chunks_exact_mut(8).enumerate() {
+                    if output_big_endian {
+                        for (plane, d) in dst.iter_mut().enumerate() {
+                            *d = planes[plane][count];
+                        }
+                    } else {
+                        for (plane, d) in dst.iter_mut().enumerate() {
+                            *d = planes[7 - plane][count];
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -482,72 +578,302 @@ impl PredictorContext {
     ) {
         let bps_bytes = usize::from(self.bits_per_sample / 8);
         let wc = row.len() / bps_bytes;
-        for count in 0..wc {
-            let base = count * bps_bytes;
-            for plane in 0..bps_bytes {
-                let src_idx = if input_big_endian {
-                    base + plane
-                } else {
-                    base + (bps_bytes - 1 - plane)
-                };
-                scratch[plane * wc + count] = row[src_idx];
+        match (bps_bytes, input_big_endian) {
+            (4, false) => {
+                let (p0, r1) = scratch.split_at_mut(wc);
+                let (p1, r2) = r1.split_at_mut(wc);
+                let (p2, p3) = r2.split_at_mut(wc);
+                for (src, (((d3, d2), d1), d0)) in row
+                    .chunks_exact(4)
+                    .zip(p3.iter_mut().zip(p2).zip(p1).zip(p0))
+                {
+                    *d3 = src[0];
+                    *d2 = src[1];
+                    *d1 = src[2];
+                    *d0 = src[3];
+                }
+            }
+            (4, true) => {
+                let (p0, r1) = scratch.split_at_mut(wc);
+                let (p1, r2) = r1.split_at_mut(wc);
+                let (p2, p3) = r2.split_at_mut(wc);
+                for (src, (((d0, d1), d2), d3)) in row
+                    .chunks_exact(4)
+                    .zip(p0.iter_mut().zip(p1).zip(p2).zip(p3))
+                {
+                    *d0 = src[0];
+                    *d1 = src[1];
+                    *d2 = src[2];
+                    *d3 = src[3];
+                }
+            }
+            (2, false) => {
+                let (p0, p1) = scratch.split_at_mut(wc);
+                for (src, (d1, d0)) in row.chunks_exact(2).zip(p1.iter_mut().zip(p0)) {
+                    *d1 = src[0];
+                    *d0 = src[1];
+                }
+            }
+            (2, true) => {
+                let (p0, p1) = scratch.split_at_mut(wc);
+                for (src, (d0, d1)) in row.chunks_exact(2).zip(p0.iter_mut().zip(p1)) {
+                    *d0 = src[0];
+                    *d1 = src[1];
+                }
+            }
+            (3, false) => {
+                let (p0, r1) = scratch.split_at_mut(wc);
+                let (p1, p2) = r1.split_at_mut(wc);
+                for (src, ((d2, d1), d0)) in row.chunks_exact(3).zip(p2.iter_mut().zip(p1).zip(p0))
+                {
+                    *d2 = src[0];
+                    *d1 = src[1];
+                    *d0 = src[2];
+                }
+            }
+            (3, true) => {
+                let (p0, r1) = scratch.split_at_mut(wc);
+                let (p1, p2) = r1.split_at_mut(wc);
+                for (src, ((d0, d1), d2)) in row.chunks_exact(3).zip(p0.iter_mut().zip(p1).zip(p2))
+                {
+                    *d0 = src[0];
+                    *d1 = src[1];
+                    *d2 = src[2];
+                }
+            }
+            _ => {
+                for count in 0..wc {
+                    let base = count * 8;
+                    for plane in 0..8 {
+                        let src_idx = if input_big_endian {
+                            base + plane
+                        } else {
+                            base + (7 - plane)
+                        };
+                        scratch[plane * wc + count] = row[src_idx];
+                    }
+                }
             }
         }
-        row.copy_from_slice(scratch);
-        hor_diff_8(row, self.stride);
+        hor_diff_8_into(scratch, row, self.stride);
     }
 }
 
-fn swab_samples(row: &mut [u8], bits_per_sample: u16) {
-    match bits_per_sample {
-        16 => swab_16bit_data(row),
-        24 => swab_array_of_triples(row),
-        32 => swab_32bit_data(row),
-        _ => swab_64bit_data(row),
+fn alloc_zeroed_row(len: usize) -> TiffResult<Vec<u8>> {
+    let mut scratch = Vec::new();
+    if scratch.try_reserve_exact(len).is_err() {
+        return Err(TiffError::out_of_memory(PRED_MODULE, len));
     }
+    scratch.resize(len, 0);
+    Ok(scratch)
 }
 
 fn hor_acc_8(row: &mut [u8], stride: usize) {
-    for i in stride..row.len() {
-        row[i] = row[i].wrapping_add(row[i - stride]);
+    match stride {
+        1 => {
+            let mut acc = 0_u8;
+            for b in row.iter_mut() {
+                acc = acc.wrapping_add(*b);
+                *b = acc;
+            }
+        }
+        3 => {
+            let (mut a0, mut a1, mut a2) = (0_u8, 0_u8, 0_u8);
+            for px in row.chunks_exact_mut(3) {
+                a0 = a0.wrapping_add(px[0]);
+                a1 = a1.wrapping_add(px[1]);
+                a2 = a2.wrapping_add(px[2]);
+                px[0] = a0;
+                px[1] = a1;
+                px[2] = a2;
+            }
+        }
+        4 => {
+            let (mut a0, mut a1, mut a2, mut a3) = (0_u8, 0_u8, 0_u8, 0_u8);
+            for px in row.chunks_exact_mut(4) {
+                a0 = a0.wrapping_add(px[0]);
+                a1 = a1.wrapping_add(px[1]);
+                a2 = a2.wrapping_add(px[2]);
+                a3 = a3.wrapping_add(px[3]);
+                px[0] = a0;
+                px[1] = a1;
+                px[2] = a2;
+                px[3] = a3;
+            }
+        }
+        _ => {
+            for i in stride..row.len() {
+                row[i] = row[i].wrapping_add(row[i - stride]);
+            }
+        }
+    }
+}
+
+fn hor_acc_8_into(src: &[u8], dst: &mut [u8], stride: usize) {
+    match stride {
+        1 => {
+            let mut acc = 0_u8;
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                acc = acc.wrapping_add(s);
+                *d = acc;
+            }
+        }
+        3 => {
+            let (mut a0, mut a1, mut a2) = (0_u8, 0_u8, 0_u8);
+            for (d, s) in dst.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
+                a0 = a0.wrapping_add(s[0]);
+                a1 = a1.wrapping_add(s[1]);
+                a2 = a2.wrapping_add(s[2]);
+                d[0] = a0;
+                d[1] = a1;
+                d[2] = a2;
+            }
+        }
+        4 => {
+            let (mut a0, mut a1, mut a2, mut a3) = (0_u8, 0_u8, 0_u8, 0_u8);
+            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                a0 = a0.wrapping_add(s[0]);
+                a1 = a1.wrapping_add(s[1]);
+                a2 = a2.wrapping_add(s[2]);
+                a3 = a3.wrapping_add(s[3]);
+                d[0] = a0;
+                d[1] = a1;
+                d[2] = a2;
+                d[3] = a3;
+            }
+        }
+        _ => {
+            let n = src.len().min(dst.len());
+            let head = stride.min(n);
+            dst[..head].copy_from_slice(&src[..head]);
+            for i in head..n {
+                dst[i] = src[i].wrapping_add(dst[i - stride]);
+            }
+        }
     }
 }
 
 fn hor_diff_8(row: &mut [u8], stride: usize) {
-    for i in (stride..row.len()).rev() {
-        row[i] = row[i].wrapping_sub(row[i - stride]);
+    match stride {
+        1 => {
+            let mut prev = 0_u8;
+            for b in row.iter_mut() {
+                let cur = *b;
+                *b = cur.wrapping_sub(prev);
+                prev = cur;
+            }
+        }
+        3 => {
+            let (mut p0, mut p1, mut p2) = (0_u8, 0_u8, 0_u8);
+            for px in row.chunks_exact_mut(3) {
+                let (c0, c1, c2) = (px[0], px[1], px[2]);
+                px[0] = c0.wrapping_sub(p0);
+                px[1] = c1.wrapping_sub(p1);
+                px[2] = c2.wrapping_sub(p2);
+                p0 = c0;
+                p1 = c1;
+                p2 = c2;
+            }
+        }
+        4 => {
+            let (mut p0, mut p1, mut p2, mut p3) = (0_u8, 0_u8, 0_u8, 0_u8);
+            for px in row.chunks_exact_mut(4) {
+                let (c0, c1, c2, c3) = (px[0], px[1], px[2], px[3]);
+                px[0] = c0.wrapping_sub(p0);
+                px[1] = c1.wrapping_sub(p1);
+                px[2] = c2.wrapping_sub(p2);
+                px[3] = c3.wrapping_sub(p3);
+                p0 = c0;
+                p1 = c1;
+                p2 = c2;
+                p3 = c3;
+            }
+        }
+        _ => {
+            for i in (stride..row.len()).rev() {
+                row[i] = row[i].wrapping_sub(row[i - stride]);
+            }
+        }
+    }
+}
+
+fn hor_diff_8_into(src: &[u8], dst: &mut [u8], stride: usize) {
+    match stride {
+        1 => {
+            let mut prev = 0_u8;
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d = s.wrapping_sub(prev);
+                prev = s;
+            }
+        }
+        3 => {
+            let (mut p0, mut p1, mut p2) = (0_u8, 0_u8, 0_u8);
+            for (d, s) in dst.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
+                d[0] = s[0].wrapping_sub(p0);
+                d[1] = s[1].wrapping_sub(p1);
+                d[2] = s[2].wrapping_sub(p2);
+                p0 = s[0];
+                p1 = s[1];
+                p2 = s[2];
+            }
+        }
+        4 => {
+            let (mut p0, mut p1, mut p2, mut p3) = (0_u8, 0_u8, 0_u8, 0_u8);
+            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                d[0] = s[0].wrapping_sub(p0);
+                d[1] = s[1].wrapping_sub(p1);
+                d[2] = s[2].wrapping_sub(p2);
+                d[3] = s[3].wrapping_sub(p3);
+                p0 = s[0];
+                p1 = s[1];
+                p2 = s[2];
+                p3 = s[3];
+            }
+        }
+        _ => {
+            let n = src.len().min(dst.len());
+            let head = stride.min(n);
+            dst[..head].copy_from_slice(&src[..head]);
+            for i in head..n {
+                dst[i] = src[i].wrapping_sub(src[i - stride]);
+            }
+        }
     }
 }
 
 trait HorWord: Copy {
     const BYTES: usize;
-    fn read_endian(chunk: &[u8], big_endian: bool) -> Self;
-    fn write_endian(self, chunk: &mut [u8], big_endian: bool);
+    fn read_le(chunk: &[u8]) -> Self;
+    fn read_be(chunk: &[u8]) -> Self;
+    fn write_le(self, chunk: &mut [u8]);
+    fn write_be(self, chunk: &mut [u8]);
     fn wrap_add(self, rhs: Self) -> Self;
     fn wrap_sub(self, rhs: Self) -> Self;
 }
 
 impl HorWord for u16 {
     const BYTES: usize = 2;
-    fn read_endian(chunk: &[u8], big_endian: bool) -> Self {
-        let arr = [chunk[0], chunk[1]];
-        if big_endian {
-            Self::from_be_bytes(arr)
-        } else {
-            Self::from_le_bytes(arr)
-        }
+    #[inline(always)]
+    fn read_le(chunk: &[u8]) -> Self {
+        Self::from_le_bytes([chunk[0], chunk[1]])
     }
-    fn write_endian(self, chunk: &mut [u8], big_endian: bool) {
-        let bytes = if big_endian {
-            self.to_be_bytes()
-        } else {
-            self.to_le_bytes()
-        };
-        chunk.copy_from_slice(&bytes);
+    #[inline(always)]
+    fn read_be(chunk: &[u8]) -> Self {
+        Self::from_be_bytes([chunk[0], chunk[1]])
     }
+    #[inline(always)]
+    fn write_le(self, chunk: &mut [u8]) {
+        chunk.copy_from_slice(&self.to_le_bytes());
+    }
+    #[inline(always)]
+    fn write_be(self, chunk: &mut [u8]) {
+        chunk.copy_from_slice(&self.to_be_bytes());
+    }
+    #[inline(always)]
     fn wrap_add(self, rhs: Self) -> Self {
         self.wrapping_add(rhs)
     }
+    #[inline(always)]
     fn wrap_sub(self, rhs: Self) -> Self {
         self.wrapping_sub(rhs)
     }
@@ -555,25 +881,27 @@ impl HorWord for u16 {
 
 impl HorWord for u32 {
     const BYTES: usize = 4;
-    fn read_endian(chunk: &[u8], big_endian: bool) -> Self {
-        let arr = [chunk[0], chunk[1], chunk[2], chunk[3]];
-        if big_endian {
-            Self::from_be_bytes(arr)
-        } else {
-            Self::from_le_bytes(arr)
-        }
+    #[inline(always)]
+    fn read_le(chunk: &[u8]) -> Self {
+        Self::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
     }
-    fn write_endian(self, chunk: &mut [u8], big_endian: bool) {
-        let bytes = if big_endian {
-            self.to_be_bytes()
-        } else {
-            self.to_le_bytes()
-        };
-        chunk.copy_from_slice(&bytes);
+    #[inline(always)]
+    fn read_be(chunk: &[u8]) -> Self {
+        Self::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
     }
+    #[inline(always)]
+    fn write_le(self, chunk: &mut [u8]) {
+        chunk.copy_from_slice(&self.to_le_bytes());
+    }
+    #[inline(always)]
+    fn write_be(self, chunk: &mut [u8]) {
+        chunk.copy_from_slice(&self.to_be_bytes());
+    }
+    #[inline(always)]
     fn wrap_add(self, rhs: Self) -> Self {
         self.wrapping_add(rhs)
     }
+    #[inline(always)]
     fn wrap_sub(self, rhs: Self) -> Self {
         self.wrapping_sub(rhs)
     }
@@ -581,50 +909,82 @@ impl HorWord for u32 {
 
 impl HorWord for u64 {
     const BYTES: usize = 8;
-    fn read_endian(chunk: &[u8], big_endian: bool) -> Self {
-        let arr = [
+    #[inline(always)]
+    fn read_le(chunk: &[u8]) -> Self {
+        Self::from_le_bytes([
             chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ];
-        if big_endian {
-            Self::from_be_bytes(arr)
-        } else {
-            Self::from_le_bytes(arr)
-        }
+        ])
     }
-    fn write_endian(self, chunk: &mut [u8], big_endian: bool) {
-        let bytes = if big_endian {
-            self.to_be_bytes()
-        } else {
-            self.to_le_bytes()
-        };
-        chunk.copy_from_slice(&bytes);
+    #[inline(always)]
+    fn read_be(chunk: &[u8]) -> Self {
+        Self::from_be_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ])
     }
+    #[inline(always)]
+    fn write_le(self, chunk: &mut [u8]) {
+        chunk.copy_from_slice(&self.to_le_bytes());
+    }
+    #[inline(always)]
+    fn write_be(self, chunk: &mut [u8]) {
+        chunk.copy_from_slice(&self.to_be_bytes());
+    }
+    #[inline(always)]
     fn wrap_add(self, rhs: Self) -> Self {
         self.wrapping_add(rhs)
     }
+    #[inline(always)]
     fn wrap_sub(self, rhs: Self) -> Self {
         self.wrapping_sub(rhs)
     }
 }
 
-fn hor_acc_multi<T: HorWord>(row: &mut [u8], stride: usize, big_endian: bool) {
+#[inline(always)]
+fn hor_acc_multi<T: HorWord>(row: &mut [u8], stride: usize, swab: bool, host_be: bool) {
     let n = T::BYTES;
     let count = row.len() / n;
-    for i in stride..count {
-        let prev = T::read_endian(&row[(i - stride) * n..(i - stride + 1) * n], big_endian);
-        let cur = T::read_endian(&row[i * n..(i + 1) * n], big_endian);
-        cur.wrap_add(prev)
-            .write_endian(&mut row[i * n..(i + 1) * n], big_endian);
+    let h_read = if host_be { T::read_be } else { T::read_le };
+    let h_write = if host_be { T::write_be } else { T::write_le };
+    if swab {
+        let f_read = if host_be { T::read_le } else { T::read_be };
+        for slot in row.chunks_exact_mut(n).take(stride.min(count)) {
+            h_write(f_read(slot), slot);
+        }
+        for i in stride..count {
+            let prev = h_read(&row[(i - stride) * n..(i - stride + 1) * n]);
+            let cur = f_read(&row[i * n..(i + 1) * n]);
+            h_write(cur.wrap_add(prev), &mut row[i * n..(i + 1) * n]);
+        }
+    } else {
+        for i in stride..count {
+            let prev = h_read(&row[(i - stride) * n..(i - stride + 1) * n]);
+            let cur = h_read(&row[i * n..(i + 1) * n]);
+            h_write(cur.wrap_add(prev), &mut row[i * n..(i + 1) * n]);
+        }
     }
 }
 
-fn hor_diff_multi<T: HorWord>(row: &mut [u8], stride: usize, big_endian: bool) {
+#[inline(always)]
+fn hor_diff_multi<T: HorWord>(row: &mut [u8], stride: usize, swab: bool, host_be: bool) {
     let n = T::BYTES;
     let count = row.len() / n;
-    for i in (stride..count).rev() {
-        let prev = T::read_endian(&row[(i - stride) * n..(i - stride + 1) * n], big_endian);
-        let cur = T::read_endian(&row[i * n..(i + 1) * n], big_endian);
-        cur.wrap_sub(prev)
-            .write_endian(&mut row[i * n..(i + 1) * n], big_endian);
+    let h_read = if host_be { T::read_be } else { T::read_le };
+    let h_write = if host_be { T::write_be } else { T::write_le };
+    if swab {
+        let f_write = if host_be { T::write_le } else { T::write_be };
+        for i in (stride..count).rev() {
+            let prev = h_read(&row[(i - stride) * n..(i - stride + 1) * n]);
+            let cur = h_read(&row[i * n..(i + 1) * n]);
+            f_write(cur.wrap_sub(prev), &mut row[i * n..(i + 1) * n]);
+        }
+        for slot in row.chunks_exact_mut(n).take(stride.min(count)) {
+            f_write(h_read(slot), slot);
+        }
+    } else {
+        for i in (stride..count).rev() {
+            let prev = h_read(&row[(i - stride) * n..(i - stride + 1) * n]);
+            let cur = h_read(&row[i * n..(i + 1) * n]);
+            h_write(cur.wrap_sub(prev), &mut row[i * n..(i + 1) * n]);
+        }
     }
 }

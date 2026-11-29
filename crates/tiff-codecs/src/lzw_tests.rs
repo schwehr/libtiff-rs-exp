@@ -24,6 +24,7 @@
 
 use super::*;
 use tiff_core::alloc::OpenOptions;
+use tiff_core::tags::{SAMPLEFORMAT_IEEEFP, SAMPLEFORMAT_UINT};
 use tiff_io::codec_hooks::NoopCodecIoContext;
 
 fn encode_lsb_compat_stream(data: &[u8], include_eoi: bool) -> Vec<u8> {
@@ -139,6 +140,50 @@ fn test_lzw_multi_bitwidth_dictionary_reset_and_kwkwk() {
     let mut dec_k = vec![0_u8; kwkwk.len()];
     assert_eq!(decode_lzw(&enc_k, &mut dec_k).unwrap(), kwkwk.len());
     assert_eq!(dec_k, kwkwk);
+
+    // Exact LZWPostEncode EOI code-width parity vs libtiff.so.6:
+    // (a) 254 distinct consecutive pairs advance free_ent 511 -> 512 before EOI (10-bit EOI, tail d001f8008080).
+    let mut pairs_254 = Vec::with_capacity(254);
+    let mut cur = 0_u8;
+    let mut seen = [[false; 256]; 256];
+    pairs_254.push(cur);
+    while pairs_254.len() < 254 {
+        for nxt in 0..=255_u8 {
+            if !seen[usize::from(cur)][usize::from(nxt)] {
+                seen[usize::from(cur)][usize::from(nxt)] = true;
+                pairs_254.push(nxt);
+                cur = nxt;
+                break;
+            }
+        }
+    }
+    let mut enc_254 = Vec::new();
+    encode_lzw(&pairs_254, &mut enc_254, &mut tracker).unwrap();
+    assert_eq!(enc_254.len(), 289);
+    assert_eq!(&enc_254[enc_254.len() - 6..], &[0xd0, 0x01, 0xf8, 0x00, 0x80, 0x80]);
+    let mut dec_254 = vec![0_u8; 254];
+    assert_eq!(decode_lzw(&enc_254, &mut dec_254).unwrap(), 254);
+    assert_eq!(dec_254, pairs_254);
+
+    // (b) 3942 bytes of LCG(0x1234_5678) ends at free_ent == 4093; PostEncode bumps to 4094,
+    // emits 12-bit CLEAR + 9-bit EOI (matching libtiff len=5407 & tail 61fe05a0e4201010).
+    let mut rng_post = 0x1234_5678_u32;
+    let data_4094: Vec<u8> = (0..3942)
+        .map(|_| {
+            rng_post = rng_post.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (rng_post >> 24) as u8
+        })
+        .collect();
+    let mut enc_4094 = Vec::new();
+    encode_lzw(&data_4094, &mut enc_4094, &mut tracker).unwrap();
+    assert_eq!(enc_4094.len(), 5407);
+    assert_eq!(
+        &enc_4094[enc_4094.len() - 8..],
+        &[0x61, 0xfe, 0x05, 0xa0, 0xe4, 0x20, 0x10, 0x10]
+    );
+    let mut dec_4094 = vec![0_u8; data_4094.len()];
+    assert_eq!(decode_lzw(&enc_4094, &mut dec_4094).unwrap(), data_4094.len());
+    assert_eq!(dec_4094, data_4094);
 }
 
 #[test]
@@ -221,6 +266,52 @@ fn test_lzw_compat_lsb_auto_detect_and_full_table() {
         frozen_stream_data.len()
     );
     assert_eq!(frozen_dec, frozen_stream_data);
+
+    // Also test frozen full 4096-entry table decoding without CLEAR in standard MSB early-change mode.
+    let mut msb_frozen = Vec::new();
+    let mut msb_buf = 0_u64;
+    let mut msb_bits = 0_u8;
+    let mut put_msb = |code: u16, nb: u8| {
+        msb_buf = (msb_buf << nb) | u64::from(code);
+        msb_bits += nb;
+        while msb_bits >= 8 {
+            msb_bits -= 8;
+            msb_frozen.push((msb_buf >> msb_bits) as u8);
+        }
+    };
+    nbits = 9;
+    maxcode = 511;
+    free_ent = 258;
+    dict.clear();
+    put_msb(CODE_CLEAR, nbits);
+    let mut msb_ent = u16::from(frozen_stream_data[0]);
+    for &b in &frozen_stream_data[1..] {
+        if let Some(&next) = dict.get(&(msb_ent, b)) {
+            msb_ent = next;
+        } else {
+            put_msb(msb_ent, nbits);
+            if free_ent < 4096 {
+                dict.insert((msb_ent, b), free_ent);
+                free_ent += 1;
+                if free_ent > maxcode && nbits < 12 {
+                    nbits += 1;
+                    maxcode = (1_u16 << nbits) - 1;
+                }
+            }
+            msb_ent = u16::from(b);
+        }
+    }
+    put_msb(msb_ent, nbits);
+    put_msb(CODE_EOI, nbits);
+    if msb_bits > 0 {
+        msb_frozen.push((msb_buf << (8 - msb_bits)) as u8);
+    }
+    let mut msb_frozen_dec = vec![0_u8; frozen_stream_data.len()];
+    assert_eq!(
+        decode_lzw_msb(&msb_frozen, &mut msb_frozen_dec).unwrap(),
+        frozen_stream_data.len()
+    );
+    assert_eq!(msb_frozen_dec, frozen_stream_data);
 }
 
 #[test]
@@ -322,11 +413,26 @@ fn test_lzw_early_eoi_overrun_truncated_and_crafted_table_guards() {
         })
     ));
 
-    // Direct emit_chain safety checks against crafted corrupted table invariants.
+    // Direct emit_chain safety checks + partial buffer clamp (`pos < rem` false arm).
     let mut bad_table = build_base_table();
     let mut scratch = [0_u8; 4];
     assert!(emit_chain(&bad_table, 4096, 1, &mut scratch).is_err());
     assert!(emit_chain(&bad_table, 300, 1, &mut scratch).is_err());
+    bad_table[258] = LzwEntry {
+        prefix: 0x41,
+        first_byte: 0x41,
+        last_byte: 0x42,
+        len: 2,
+    };
+    bad_table[259] = LzwEntry {
+        prefix: 258,
+        first_byte: 0x41,
+        last_byte: 0x43,
+        len: 3,
+    };
+    let mut partial = [0_u8; 2];
+    emit_chain(&bad_table, 259, 3, &mut partial).unwrap();
+    assert_eq!(partial, [0x41, 0x42]);
     bad_table[300] = LzwEntry {
         prefix: 300,
         first_byte: 1,
@@ -334,6 +440,30 @@ fn test_lzw_early_eoi_overrun_truncated_and_crafted_table_guards() {
         len: 2,
     };
     assert!(emit_chain(&bad_table, 300, 2, &mut scratch).is_err());
+
+    // Truncated prefixes & deterministic bit-flip fuzz sweep (must cleanly return Ok or LZW Codec error).
+    let sample_in: Vec<u8> = (0..512_usize).map(|i| ((i * 29) ^ (i >> 3)) as u8).collect();
+    let mut sample_enc = Vec::new();
+    encode_lzw(&sample_in, &mut sample_enc, &mut tracker).unwrap();
+    let mut fuzz_out = vec![0_u8; sample_in.len()];
+    for trunc_len in 0..sample_enc.len() {
+        let res = decode_lzw(&sample_enc[..trunc_len], &mut fuzz_out);
+        match res {
+            Ok(n) => assert!(n <= sample_in.len()),
+            Err(e) => assert!(matches!(e, TiffError::Codec { scheme: COMPRESSION_LZW, .. })),
+        }
+    }
+    for byte_idx in 0..sample_enc.len() {
+        for bit in [0x01_u8, 0x08, 0x80] {
+            let mut corrupted = sample_enc.clone();
+            corrupted[byte_idx] ^= bit;
+            let res = decode_lzw(&corrupted, &mut fuzz_out);
+            match res {
+                Ok(n) => assert!(n <= sample_in.len()),
+                Err(e) => assert!(matches!(e, TiffError::Codec { scheme: COMPRESSION_LZW, .. })),
+            }
+        }
+    }
 }
 
 struct MockLegacyIo {
@@ -417,9 +547,20 @@ fn test_lzw_codec_trait_hooks_and_alloc_limits() {
         compression: COMPRESSION_LZW,
         predictor: 3,
         bits_per_sample: 32,
+        sample_format: SAMPLEFORMAT_IEEEFP,
         ..Default::default()
     };
     codec.setup_encode(&dir_fp).unwrap();
+
+    let dir_bad_sf = CodecDirSnapshot {
+        compression: COMPRESSION_LZW,
+        predictor: 3,
+        bits_per_sample: 32,
+        sample_format: SAMPLEFORMAT_UINT,
+        ..Default::default()
+    };
+    assert!(codec.setup_encode(&dir_bad_sf).is_err());
+    assert!(codec.setup_decode(&dir_bad_sf, &mut noop).is_err());
 
     let dir_bad_hor = CodecDirSnapshot {
         compression: COMPRESSION_LZW,
@@ -508,6 +649,29 @@ fn test_lzw_codec_trait_hooks_and_alloc_limits() {
     );
     assert!(!codec.last_decode_was_compat());
     assert_eq!(&dec6, b"ABCABC");
+
+    // Multi-strip reuse of persistent hash_slots / decode_table + Debug/Eq/epoch wrap.
+    assert!(format!("{codec:?}").contains("LzwCodec"));
+    assert_eq!(codec, codec.clone());
+    let mut enc2 = Vec::new();
+    codec
+        .encode_chunk(b"XYZXYZXYZ", &mut enc2, &ChunkInfo::default(), &mut tracker)
+        .unwrap();
+    let mut dec9 = [0_u8; 9];
+    assert_eq!(
+        codec
+            .decode_chunk(&enc2, &mut dec9, &ChunkInfo::default(), &mut tracker)
+            .unwrap(),
+        9
+    );
+    assert_eq!(&dec9, b"XYZXYZXYZ");
+
+    let mut slots = [0x1234_5678_u64; HASH_SIZE];
+    let mut epoch = u32::MAX;
+    advance_hash_epoch(&mut slots, &mut epoch);
+    assert_eq!(epoch, 1);
+    assert_eq!(slots[0], 0);
+
     codec.cleanup();
     assert_eq!(codec.vget_field(TIFFTAG_PREDICTOR), None);
 
@@ -551,4 +715,101 @@ fn test_lzw_codec_trait_hooks_and_alloc_limits() {
         }
     }
     assert!(hit_reset_cap_err);
+}
+
+#[test]
+fn test_lzw_partial_output_clamps_fp_bps_error_and_oom_paths() {
+    let mut tracker = AllocTracker::default();
+    // 1. Partial output buffer clamping on normal multi-byte dictionary symbol (`rem < len`, line 310)
+    // and on `KwKwK` (`rem <= prev_len` and `prev_len < rem < total_len`, lines 329-333).
+    // Input "ABCAB" -> dict[258]="AB"; input "ABABC": A, B, 258("AB"), C; wait "ABAB" hits KwKwK (`prev="AB"` len 2, code=259 -> "ABA" len 3):
+    let mut kwkwk_enc = Vec::new();
+    encode_lzw(b"XABABA", &mut kwkwk_enc, &mut tracker).unwrap();
+    // Dict emits: X (len 1), A (1), B (1), 259="AB" (2) when enc is "XABABA"? Wait let's force exact lengths:
+    let mut seq_enc = Vec::new();
+    encode_lzw(b"ABABAB", &mut seq_enc, &mut tracker).unwrap();
+    // Decodes: "A" (1), "B" (2), "AB" (4), "AB" (6) -> actually "ABABA": A, B, AB(258), KwKwK? Wait:
+    // A -> B (258="AB"), read A, B -> emit 258("AB"), add 259="BA"; read A -> KwKwK? For KwKwK: "ABAB":
+    // A(out=1, prev=A), B(out=2, prev=B, t[258]=AB), A(prev=A, B?): "AAA" emits A, KwKwK=AA!
+    // "AAAA": A (258=AA), read AA(258), next=259(AAA)! So "AAAAAA": A(1), AA(3), AAA(6)!
+    let mut rep_enc = Vec::new();
+    encode_lzw(b"AAAAAAAAA", &mut rep_enc, &mut tracker).unwrap();
+    // Decodes: A(pos 1), AA(258, pos 3), AAA(259=KwKwK! pos 6), AAA(259 normal! pos 9).
+    for exact_len in 1_usize..=8 {
+        let mut partial = vec![0_u8; exact_len];
+        let n = decode_lzw(&rep_enc, &mut partial).unwrap();
+        assert_eq!(n, exact_len);
+        assert!(partial.iter().all(|&b| b == b'A'));
+    }
+    // KwKwK specifically clamped inside `prev_len < rem < total_len` (`ABAB`? Wait: `A B AB` puts `258="AB"`, then `C`? No,
+    // `AB` adds 258="AB", next read `258` ("AB"), next read `259` ("ABA" KwKwK) -> "ABABABA"!):
+    let mut kw_stream = Vec::new();
+    encode_lzw(b"ABABABA", &mut kw_stream, &mut tracker).unwrap();
+    for exact_len in 1_usize..=7 {
+        let mut partial = vec![0_u8; exact_len];
+        let n = decode_lzw(&kw_stream, &mut partial).unwrap();
+        assert_eq!(n, exact_len);
+        assert_eq!(&partial, &b"ABABABA"[..exact_len]);
+    }
+
+    // 2. Predictor validation: FloatingPoint predictor rejects non-16/24/32/64 bit samples cleanly.
+    let mut codec = LzwCodec::default();
+    let mut noop = NoopCodecIoContext::new();
+    let bad_dir = CodecDirSnapshot {
+        compression: COMPRESSION_LZW,
+        predictor: 3,
+        bits_per_sample: 8,
+        sample_format: SAMPLEFORMAT_IEEEFP,
+        samples_per_pixel: 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        codec.setup_decode(&bad_dir, &mut noop),
+        Err(TiffError::Unsupported(_))
+    ));
+
+    // 3. Tight AllocTracker on empty + short + CLEAR-boundary `encode_lzw` covers all `write_code` OOM `?` paths.
+    for cap in [1_usize, 2] {
+        let mut t = AllocTracker::new(&OpenOptions::new().with_max_cumulated_mem_alloc(cap));
+        let mut out = Vec::new();
+        assert!(encode_lzw(&[], &mut out, &mut t).is_err());
+        t.record_free(out.capacity());
+    }
+    let mut seen_oom = false;
+    for cap in 1_usize..=16 {
+        let mut t = AllocTracker::new(&OpenOptions::new().with_max_cumulated_mem_alloc(cap));
+        let mut out = Vec::new();
+        if encode_lzw(b"ABC", &mut out, &mut t).is_err() {
+            seen_oom = true;
+        }
+        t.record_free(out.capacity());
+    }
+    assert!(seen_oom);
+
+    // Hit OOM right at the free_ent == 4094 tail CLEAR + EOI emission (lines 582, 586, 591).
+    let mut boundary_4093 = Vec::new();
+    let mut v = 0_u16;
+    'outer: for i in 0_u16..256 {
+        for j in 0_u16..256 {
+            if boundary_4093.len() >= 7700 {
+                break 'outer;
+            }
+            boundary_4093.push(((i + j) & 0xff) as u8);
+            boundary_4093.push(((i * 3 + j * 5 + v) & 0xff) as u8);
+            v = v.wrapping_add(1);
+        }
+    }
+    let mut full = Vec::new();
+    let mut t_ok = AllocTracker::default();
+    encode_lzw(&boundary_4093, &mut full, &mut t_ok).unwrap();
+    for cap in (full.len().saturating_sub(16))..=full.len() + 8 {
+        let mut t = AllocTracker::new(&OpenOptions::new().with_max_single_mem_alloc(cap));
+        let mut out = Vec::new();
+        match encode_lzw(&boundary_4093, &mut out, &mut t) {
+            Ok(()) => {}
+            Err(e) => assert!(matches!(e, TiffError::AllocationLimitExceeded { .. })),
+        }
+        t.record_free(out.capacity());
+        assert_eq!(t.current_cumulated(), 0);
+    }
 }

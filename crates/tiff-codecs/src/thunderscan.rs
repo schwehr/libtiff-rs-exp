@@ -119,10 +119,10 @@ pub fn decode_thunderscan_row(
         match b & THUNDER_CODE {
             THUNDER_RUN => {
                 let run = usize::from(b & THUNDER_DATA);
-                if state.npixels + run > max_pixels {
+                if run > max_pixels - state.npixels {
                     return Err(thunder_err(format!(
                         "ThunderScan run overrun: {} > {max_pixels} pixels",
-                        state.npixels + run
+                        state.npixels.saturating_add(run)
                     )));
                 }
                 for _ in 0..run {

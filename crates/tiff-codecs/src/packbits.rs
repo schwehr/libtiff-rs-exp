@@ -25,6 +25,8 @@
 //! TIFF 6.0 Section 9 Macintosh PackBits bytewise RLE codec (`COMPRESSION_PACKBITS = 32773`,
 //! `tif_packbits.c`).
 
+#![deny(unsafe_code)]
+
 use tiff_core::alloc::AllocTracker;
 use tiff_core::error::{TiffError, TiffResult};
 use tiff_core::tags::COMPRESSION_PACKBITS;
@@ -37,14 +39,6 @@ mod packbits_tests;
 
 const PB_MODULE: &str = "PackBits";
 
-#[derive(Clone, Copy)]
-enum PbState {
-    Base,
-    Literal { ctrl_idx: usize, last: u8 },
-    LiteralRun { ctrl_idx: usize, last: u8 },
-    Run { ctrl_idx: usize, val: u8, len: u8 },
-}
-
 /// Decodes a TIFF PackBits (`COMPRESSION_PACKBITS`) stream into `out`.
 ///
 /// Control byte `n` (`i8`):
@@ -53,56 +47,92 @@ enum PbState {
 /// - `-128`: no-op
 ///
 /// Truncated streams return [`TiffError::Codec`]; trailing bytes that would overflow `out` are
-/// discarded safely matching LibTIFF `PackBitsDecode`.
+/// clamped and discarded safely matching LibTIFF `PackBitsDecode`.
 pub fn decode_packbits(input: &[u8], out: &mut [u8]) -> TiffResult<usize> {
     let mut in_pos = 0_usize;
     let mut out_pos = 0_usize;
+    let out_len = out.len();
 
-    while out_pos < out.len() {
-        if in_pos >= input.len() {
+    while out_pos < out_len {
+        let Some(&ctrl) = input.get(in_pos) else {
             return Err(TiffError::Codec {
                 scheme: COMPRESSION_PACKBITS,
                 message: format!(
-                    "PackBitsDecode: Not enough data ({out_pos} of {} bytes decoded)",
-                    out.len()
+                    "PackBitsDecode: Not enough data ({out_pos} of {out_len} bytes decoded)"
                 ),
             });
-        }
-        let n = input[in_pos] as i8;
+        };
         in_pos += 1;
+        let n = ctrl as i8;
 
         if n == -128 {
             continue;
         }
+        let rem = out_len - out_pos;
         if n < 0 {
-            if in_pos >= input.len() {
+            let Some(&val) = input.get(in_pos) else {
                 return Err(TiffError::Codec {
                     scheme: COMPRESSION_PACKBITS,
                     message: "PackBitsDecode: Truncated replicate run".into(),
                 });
-            }
-            let val = input[in_pos];
+            };
             in_pos += 1;
             let run_len = (1_i32 - i32::from(n)) as usize;
-            let copy_len = run_len.min(out.len() - out_pos);
+            let copy_len = run_len.min(rem);
             out[out_pos..out_pos + copy_len].fill(val);
             out_pos += copy_len;
         } else {
             let lit_len = (n as usize) + 1;
-            if input.len() - in_pos < lit_len {
+            let copy_len = lit_len.min(rem);
+            if input.len() - in_pos < copy_len {
                 return Err(TiffError::Codec {
                     scheme: COMPRESSION_PACKBITS,
                     message: "PackBitsDecode: Truncated literal run".into(),
                 });
             }
-            let copy_len = lit_len.min(out.len() - out_pos);
             out[out_pos..out_pos + copy_len].copy_from_slice(&input[in_pos..in_pos + copy_len]);
-            in_pos += lit_len;
+            in_pos += copy_len;
             out_pos += copy_len;
         }
     }
 
     Ok(out_pos)
+}
+
+fn encode_packbits_reserved(input: &[u8], out: &mut Vec<u8>) {
+    let n = input.len();
+    let mut i = 0_usize;
+    while i < n {
+        let first = input[i];
+        if i + 1 < n && input[i + 1] == first {
+            let run_limit = (i + 128).min(n);
+            let mut end = i + 2;
+            while end < run_limit && input[end] == first {
+                end += 1;
+            }
+            let run_len = end - i;
+            out.push((1_i32 - (run_len as i32)) as i8 as u8);
+            out.push(first);
+            i = end;
+            continue;
+        }
+
+        let max_end = (i + 128).min(n);
+        let mut j = i + 1;
+        while j < max_end {
+            // Only a 3-byte repeat starting strictly before the 128th byte splits a literal span;
+            // a 2-byte repeat stays embedded, matching LibTIFF `PackBitsEncode`.
+            if j + 1 < max_end && j + 2 < n && input[j] == input[j + 1] && input[j] == input[j + 2]
+            {
+                break;
+            }
+            j += 1;
+        }
+        let lit_len = j - i;
+        out.push((lit_len - 1) as u8);
+        out.extend_from_slice(&input[i..j]);
+        i = j;
+    }
 }
 
 /// Encodes a single contiguous byte slice using TIFF 6.0 PackBits RLE (`PackBitsEncode`),
@@ -117,94 +147,7 @@ pub fn encode_packbits(
     }
     let worst_case = input.len().saturating_add(input.len().div_ceil(128));
     tracker.try_reserve_vec(out, worst_case, PB_MODULE)?;
-
-    let mut state = PbState::Base;
-    for &b in input {
-        match state {
-            PbState::Base => {
-                let ctrl_idx = out.len();
-                out.push(0);
-                out.push(b);
-                state = PbState::Literal { ctrl_idx, last: b };
-            }
-            PbState::Literal { ctrl_idx, last } => {
-                let lit_n = out[ctrl_idx];
-                if b == last {
-                    if lit_n == 0 {
-                        out[ctrl_idx] = (-1_i8) as u8;
-                        state = PbState::Run {
-                            ctrl_idx,
-                            val: b,
-                            len: 2,
-                        };
-                    } else {
-                        out[ctrl_idx] = lit_n + 1;
-                        out.push(b);
-                        state = PbState::LiteralRun { ctrl_idx, last: b };
-                    }
-                } else {
-                    out[ctrl_idx] = lit_n + 1;
-                    out.push(b);
-                    state = if out[ctrl_idx] == 127 {
-                        PbState::Base
-                    } else {
-                        PbState::Literal { ctrl_idx, last: b }
-                    };
-                }
-            }
-            PbState::LiteralRun { ctrl_idx, last } => {
-                if b == last {
-                    out.pop();
-                    out.pop();
-                    out[ctrl_idx] -= 2;
-                    let run_idx = out.len();
-                    out.push((-2_i8) as u8);
-                    out.push(b);
-                    state = PbState::Run {
-                        ctrl_idx: run_idx,
-                        val: b,
-                        len: 3,
-                    };
-                } else if out[ctrl_idx] == 127 {
-                    let new_idx = out.len();
-                    out.push(0);
-                    out.push(b);
-                    state = PbState::Literal {
-                        ctrl_idx: new_idx,
-                        last: b,
-                    };
-                } else {
-                    out[ctrl_idx] += 1;
-                    out.push(b);
-                    state = if out[ctrl_idx] == 127 {
-                        PbState::Base
-                    } else {
-                        PbState::Literal { ctrl_idx, last: b }
-                    };
-                }
-            }
-            PbState::Run { ctrl_idx, val, len } => {
-                if b == val && len < 128 {
-                    let new_len = len + 1;
-                    out[ctrl_idx] = (1_i16 - i16::from(new_len)) as i8 as u8;
-                    state = PbState::Run {
-                        ctrl_idx,
-                        val,
-                        len: new_len,
-                    };
-                } else {
-                    let new_idx = out.len();
-                    out.push(0);
-                    out.push(b);
-                    state = PbState::Literal {
-                        ctrl_idx: new_idx,
-                        last: b,
-                    };
-                }
-            }
-        }
-    }
-
+    encode_packbits_reserved(input, out);
     Ok(())
 }
 
@@ -232,8 +175,13 @@ pub fn encode_packbits_chunk(
     if expected == 0 {
         return Ok(());
     }
+    let per_row_worst = row_bytes.saturating_add(row_bytes.div_ceil(128));
+    let total_worst = rows
+        .checked_mul(per_row_worst)
+        .ok_or_else(|| TiffError::integer_overflow(PB_MODULE))?;
+    tracker.try_reserve_vec(out, total_worst, PB_MODULE)?;
     for row in input.chunks_exact(row_bytes) {
-        encode_packbits(row, out, tracker)?;
+        encode_packbits_reserved(row, out);
     }
     Ok(())
 }
@@ -284,7 +232,8 @@ impl CompressionCodec for PackBitsCodec {
         tracker: &mut AllocTracker,
     ) -> TiffResult<()> {
         if chunk.rows > 0 && chunk.row_bytes > 0 {
-            let row_bytes = usize::try_from(chunk.row_bytes).unwrap_or(usize::MAX);
+            let row_bytes = usize::try_from(chunk.row_bytes)
+                .map_err(|_| TiffError::integer_overflow(PB_MODULE))?;
             encode_packbits_chunk(input, out, row_bytes, chunk.rows as usize, tracker)
         } else {
             encode_packbits(input, out, tracker)

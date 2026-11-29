@@ -24,7 +24,7 @@
 
 use super::*;
 use tiff_core::alloc::OpenOptions;
-use tiff_core::tags::{PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE};
+use tiff_core::tags::{PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE, SAMPLEFORMAT_INT, SAMPLEFORMAT_UINT};
 
 #[test]
 fn test_predictor_kind_and_constructors() {
@@ -124,6 +124,40 @@ fn test_predictor_kind_and_constructors() {
         }
     )
     .is_err());
+
+    // Predictor=3 enforces SAMPLEFORMAT_IEEEFP across from_snapshot, with_sample_format, and from_chunk.
+    let snap_fp_bad = CodecDirSnapshot {
+        predictor: PREDICTOR_FLOATINGPOINT,
+        bits_per_sample: 32,
+        samples_per_pixel: 1,
+        sample_format: SAMPLEFORMAT_UINT,
+        ..Default::default()
+    };
+    let err_fp_snap = PredictorContext::from_snapshot(&snap_fp_bad, 2, 8).unwrap_err();
+    assert!(
+        err_fp_snap
+            .to_string()
+            .contains("Floating point \"Predictor\" not supported with 1 data format"),
+        "unexpected err: {err_fp_snap}"
+    );
+    assert!(PredictorContext::with_sample_format(&snap_fp_bad, 2, 8, SAMPLEFORMAT_INT).is_err());
+    assert!(PredictorContext::with_sample_format(&snap_fp_bad, 2, 8, SAMPLEFORMAT_IEEEFP).is_ok());
+
+    let chunk_fp_bad = ChunkInfo {
+        width: 2,
+        rows: 1,
+        row_bytes: 8,
+        bits_per_sample: 32,
+        samples_per_pixel: 1,
+        sample_format: SAMPLEFORMAT_UINT,
+        ..Default::default()
+    };
+    assert!(PredictorContext::from_chunk(PREDICTOR_FLOATINGPOINT, &chunk_fp_bad).is_err());
+    let chunk_fp_ok = ChunkInfo {
+        sample_format: SAMPLEFORMAT_IEEEFP,
+        ..chunk_fp_bad
+    };
+    assert!(PredictorContext::from_chunk(PREDICTOR_FLOATINGPOINT, &chunk_fp_ok).is_ok());
 }
 
 #[test]
@@ -339,6 +373,24 @@ fn test_horizontal_predictor_8bit_and_multi_row_libtiff_parity() {
     ctx2.decode_chunk(&mut encoded, &mut tracker).unwrap();
     assert_eq!(encoded, rows_in);
     tracker.free_vec_bytes(encoded);
+
+    // Also exercise specialized stride=3 and stride=4 paths for hor_acc_8 / hor_diff_8.
+    for stride in [3_usize, 4] {
+        let len = stride * 4;
+        let pat: Vec<u8> = (0..len).map(|i| ((i * 29 + 7) & 0xff) as u8).collect();
+        let ctx_s = PredictorContext {
+            kind: PredictorKind::Horizontal,
+            stride,
+            row_width_pixels: 4,
+            bits_per_sample: 8,
+            is_big_endian_file: false,
+            tile_or_strip_row_bytes: len,
+        };
+        let mut buf = pat.clone();
+        ctx_s.encode_row(&mut buf).unwrap();
+        ctx_s.decode_row(&mut buf).unwrap();
+        assert_eq!(buf, pat, "stride={stride} mismatch");
+    }
 }
 
 #[test]
@@ -673,11 +725,48 @@ fn test_floating_point_predictor_f16_f24_f32_f64_libtiff_parity() {
     ctx_special.decode_chunk(&mut encoded, &mut tracker).unwrap();
     assert_eq!(encoded, special_bytes);
     tracker.free_vec_bytes(encoded);
+
+    // Exercise specialized stride=3 and stride=4 FP encode/decode (both LE and BE) + alloc_zeroed_row OOM.
+    for stride in [3_usize, 4] {
+        for host_be in [false, true] {
+            let n_samples = 4 * stride;
+            let raw_fp: Vec<u8> = (0..n_samples)
+                .flat_map(|i| {
+                    let v = (i as f32) * 0.25 + 1.0;
+                    if host_be {
+                        v.to_be_bytes()
+                    } else {
+                        v.to_le_bytes()
+                    }
+                })
+                .collect();
+            let ctx_fp_s = PredictorContext {
+                kind: PredictorKind::FloatingPoint,
+                stride,
+                row_width_pixels: 4,
+                bits_per_sample: 32,
+                is_big_endian_file: host_be,
+                tile_or_strip_row_bytes: n_samples * 4,
+            };
+            let mut buf = raw_fp.clone();
+            ctx_fp_s
+                .encode_chunk_with_host_endian(&mut buf, &mut tracker, host_be)
+                .unwrap();
+            ctx_fp_s
+                .decode_chunk_with_host_endian(&mut buf, &mut tracker, host_be)
+                .unwrap();
+            assert_eq!(buf, raw_fp);
+        }
+    }
+    assert!(matches!(
+        alloc_zeroed_row(usize::MAX),
+        Err(TiffError::OutOfMemory { .. })
+    ));
 }
 
 #[test]
 fn test_predictor_alloc_tracker_rollback() {
-    // Allow 16 bytes for encode_chunk_into output, reject the 16-byte scratch allocation inside FloatingPoint.
+    // 1. start == 0: allow 16 bytes for encode_chunk_into output, reject 16-byte FP scratch.
     let mut tracker = AllocTracker::new(
         &OpenOptions::new()
             .with_max_single_mem_alloc(64)
@@ -698,5 +787,66 @@ fn test_predictor_alloc_tracker_rollback() {
         Err(TiffError::AllocationLimitExceeded { .. })
     ));
     assert!(out.is_empty());
+    assert_eq!(out.capacity(), 0);
     assert_eq!(tracker.current_cumulated(), 0);
+
+    // Reusing `out` after rollback must still respect tracker accounting (no untracked spare cap).
+    let mut tracker_tight = AllocTracker::new(&OpenOptions::new().with_max_single_mem_alloc(8));
+    assert!(matches!(
+        ctx.encode_chunk_into(&input, &mut out, &mut tracker_tight),
+        Err(TiffError::AllocationLimitExceeded { .. })
+    ));
+
+    // 2. start > 0: non-empty `out` truncates cleanly to `start` and keeps accurate tracker count.
+    let mut tracker2 = AllocTracker::new(
+        &OpenOptions::new()
+            .with_max_single_mem_alloc(64)
+            .with_max_cumulated_mem_alloc(24),
+    );
+    let mut pre_out = Vec::new();
+    tracker2.try_reserve_vec(&mut pre_out, 4, "test").unwrap();
+    pre_out.extend_from_slice(&[1, 2, 3, 4]);
+    let err = ctx
+        .encode_chunk_into(&input, &mut pre_out, &mut tracker2)
+        .unwrap_err();
+    assert!(matches!(err, TiffError::AllocationLimitExceeded { .. }));
+    assert_eq!(pre_out, [1, 2, 3, 4]);
+    assert!(tracker2.current_cumulated() <= pre_out.capacity());
+}
+
+#[test]
+fn test_predictor_row_fp_and_validation_edges() {
+    // Exercise `encode_row` / `decode_row` on `PredictorKind::FloatingPoint`,
+    // `validate_row_layout` with non-zero `row_width_pixels`, and invalid `decode_fp_row_to_file_endian`.
+    let ctx_fp = PredictorContext {
+        kind: PredictorKind::FloatingPoint,
+        stride: 1,
+        row_width_pixels: 4,
+        bits_per_sample: 32,
+        is_big_endian_file: false,
+        tile_or_strip_row_bytes: 16,
+    };
+    let mut row = Vec::new();
+    for v in [1.0_f32, 1.5, -2.25, 0.125] {
+        row.extend_from_slice(&v.to_ne_bytes());
+    }
+    let orig = row.clone();
+    ctx_fp.encode_row(&mut row).unwrap();
+    ctx_fp.decode_row(&mut row).unwrap();
+    assert_eq!(row, orig);
+
+    assert!(ctx_fp.decode_row(&mut [0_u8; 12]).is_err());
+    assert!(ctx_fp.encode_row(&mut [0_u8; 12]).is_err());
+
+    let bad_fp_ctx = PredictorContext {
+        kind: PredictorKind::FloatingPoint,
+        stride: 1,
+        row_width_pixels: 4,
+        bits_per_sample: 8,
+        is_big_endian_file: false,
+        tile_or_strip_row_bytes: 4,
+    };
+    assert!(bad_fp_ctx
+        .decode_fp_row_to_file_endian(&mut [0_u8; 4], &mut [0_u8; 4])
+        .is_err());
 }

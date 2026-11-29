@@ -24,6 +24,8 @@
 
 //! Uncompressed TIFF dump-mode codec (`COMPRESSION_NONE = 1`, `tif_dumpmode.c`).
 
+#![deny(unsafe_code)]
+
 use tiff_core::alloc::AllocTracker;
 use tiff_core::error::{TiffError, TiffResult};
 use tiff_core::swab::reverse_bits;
