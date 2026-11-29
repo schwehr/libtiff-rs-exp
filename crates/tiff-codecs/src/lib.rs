@@ -49,10 +49,12 @@ pub mod zstd_codec;
 pub use codec::{
     ChunkInfo, CodecHooksAdapter, CompressionBombGuard, CompressionCodec, UserChunkLayout,
 };
+pub use deflate::DeflateCodec;
 pub use dump::DumpCodec;
 pub use jbig_codec::JbigCodec;
 pub use jpeg_codec::JpegCodec;
 pub use lerc_codec::LercCodec;
+pub use lzma_codec::LzmaCodec;
 pub use lzw::LzwCodec;
 pub use ojpeg_codec::OjpegCodec;
 pub use packbits::PackBitsCodec;
@@ -62,6 +64,7 @@ pub use registry::{
     CcittCodec, CodecRegistry, NextCodec, PixarLogCodec, RegistryRef, SgiLogCodec, ThunderScanCodec,
 };
 pub use webp_codec::WebpCodec;
+pub use zstd_codec::ZstdCodec;
 
 #[cfg(test)]
 mod lib_tests;
