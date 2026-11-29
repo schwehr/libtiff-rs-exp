@@ -26,8 +26,31 @@
 
 //! TIFF RGBA image decoding pipeline (`TIFFRGBAImage` equivalent).
 
+pub mod engine;
+pub mod put_contig;
+pub mod put_separate;
+pub mod types;
+pub mod validate;
+
+#[cfg(test)]
+mod diff_tests;
 #[cfg(test)]
 mod lib_tests;
+
+pub use engine::{
+    read_rgba_image, read_rgba_image_oriented, read_rgba_strip, read_rgba_strip_ext,
+    read_rgba_tile, read_rgba_tile_ext, RgbaImage,
+};
+pub use put_contig::put_contig_default;
+pub use put_separate::put_separate_default;
+pub use types::{
+    build_bitdepth_16_to_8_lut, build_bw_maps, build_palette_maps, build_ua_to_aa_lut, orient_flip,
+    rgba_get_a, rgba_get_b, rgba_get_g, rgba_get_r, rgba_pack, tiff_pack, AlphaKind,
+    CustomPutHook, DefaultAbgrPut, OrientFlip, Orientation, PutContext, PutHookSource, PutRect,
+    RgbaDecodeMode, RgbaImageMeta, RgbaLuts, RgbaPutSink, SeparatePlanes, FLIP_HORIZONTALLY,
+    FLIP_VERTICALLY,
+};
+pub use validate::{rgba_image_ok, rgba_image_ok_with_mode};
 
 /// Smoke check confirming linkage with `tiff-codecs`.
 pub fn rgba_version() -> &'static str {
