@@ -30,6 +30,7 @@ pub mod error_ffi;
 pub mod handle;
 pub mod options_ffi;
 pub mod swab_ffi;
+pub mod tag_ffi;
 
 use std::ffi::c_char;
 use std::ptr::null_mut;
