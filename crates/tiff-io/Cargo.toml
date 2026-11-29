@@ -1,0 +1,9 @@
+[package]
+name = "tiff-io"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "TIFF stream backends, Classic/BigTIFF/MDI headers, IFD/SubIFD, and extensible tag engine"
+
+[dependencies]
+tiff-core = { path = "../tiff-core" }

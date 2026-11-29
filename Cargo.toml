@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tiff-core",
+    "crates/tiff-io",
+    "crates/tiff-codecs",
+    "crates/tiff-rgba",
+    "crates/tiff-rust",
+    "crates/tiff-capi",
+]
+
+[workspace.package]
+version = "4.7.2"
+edition = "2021"
+license-file = "LICENSE"
+rust-version = "1.80"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "abort"

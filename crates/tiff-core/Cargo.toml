@@ -1,0 +1,8 @@
+[package]
+name = "tiff-core"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Core TIFF types, tags, checked math, swab, color math, and allocation limits"
+
+[dependencies]

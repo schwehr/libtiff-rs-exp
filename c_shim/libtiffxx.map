@@ -1,0 +1,9 @@
+/* GNU linker version script matching libtiffxx.so.6 (LIBTIFFXX_4.0). */
+
+LIBTIFFXX_4.0 {
+    global:
+        _Z14TIFFStreamOpenPKcPSi;
+        _Z14TIFFStreamOpenPKcPSo;
+    local:
+        *;
+};
