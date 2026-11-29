@@ -28,7 +28,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, Weak};
 
 use tiff_codecs::TiffPipeline;
 use tiff_core::error::TiffResult;
@@ -42,7 +42,21 @@ use crate::{
 
 const LIBTIFF_SO: &str = "/usr/lib/x86_64-linux-gnu/libtiff.so.6";
 
-static PROBE_BIN: OnceLock<PathBuf> = OnceLock::new();
+struct ProbeBin(PathBuf);
+
+impl ProbeBin {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ProbeBin {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+static PROBE_BIN: Mutex<Weak<ProbeBin>> = Mutex::new(Weak::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 struct TempPath {
@@ -259,6 +273,23 @@ static int cmd_gen_special(const char *kind, const char *out_tif) {
             }
             if (TIFFWriteScanline(tif, row, y, 0) < 0) { TIFFClose(tif); return 6; }
         }
+    } else if (strcmp(kind, "jpeg_ycbcr_1row") == 0) {
+        TIFFSetField(tif, TIFFTAG_IMAGELENGTH, 1);
+        TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 3);
+        TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 8);
+        TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_YCBCR);
+        TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_JPEG);
+        TIFFSetField(tif, TIFFTAG_YCBCRSUBSAMPLING, 2, 2);
+        TIFFSetField(tif, TIFFTAG_JPEGCOLORMODE, JPEGCOLORMODE_RGB);
+        TIFFSetField(tif, TIFFTAG_JPEGQUALITY, 95);
+        TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, 16);
+        uint8_t row[36];
+        for (uint32_t x = 0; x < w; x++) {
+            row[x * 3 + 0] = (uint8_t)((x * 23 + 17) & 0xff);
+            row[x * 3 + 1] = (uint8_t)((x * 11 + 93) & 0xff);
+            row[x * 3 + 2] = (uint8_t)(255 - ((x * 19 + 5) & 0xff));
+        }
+        if (TIFFWriteScanline(tif, row, 0, 0) < 0) { TIFFClose(tif); return 6; }
     } else if (strcmp(kind, "pixarlog") == 0) {
         TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 3);
         TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 8);
@@ -272,6 +303,22 @@ static int cmd_gen_special(const char *kind, const char *out_tif) {
                 row[x * 3 + 0] = (uint8_t)((x * 19 + y * 5) & 0xff);
                 row[x * 3 + 1] = (uint8_t)((x * 7 + y * 23) & 0xff);
                 row[x * 3 + 2] = (uint8_t)((x * 11 + y * 13) & 0xff);
+            }
+            if (TIFFWriteScanline(tif, row, y, 0) < 0) { TIFFClose(tif); return 6; }
+        }
+    } else if (strcmp(kind, "pixarlog16") == 0) {
+        TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 3);
+        TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 16);
+        TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
+        TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_PIXARLOG);
+        TIFFSetField(tif, TIFFTAG_PIXARLOGDATAFMT, PIXARLOGDATAFMT_16BIT);
+        TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, 5);
+        uint16_t row[36];
+        for (uint32_t y = 0; y < h; y++) {
+            for (uint32_t x = 0; x < w; x++) {
+                row[x * 3 + 0] = (uint16_t)(((x * 2311 + y * 971) * 17) & 0xffff);
+                row[x * 3 + 1] = (uint16_t)(((x * 1301 + y * 3191) * 11) & 0xffff);
+                row[x * 3 + 2] = (uint16_t)(((x * 1907 + y * 2707) * 13) & 0xffff);
             }
             if (TIFFWriteScanline(tif, row, y, 0) < 0) { TIFFClose(tif); return 6; }
         }
@@ -314,32 +361,39 @@ int main(int argc, char **argv) {
 }
 "#;
 
-fn probe_bin() -> &'static PathBuf {
-    PROBE_BIN.get_or_init(|| {
-        let pid = std::process::id();
-        let src_path = std::env::temp_dir().join(format!("tiff_rgba_c_probe_{pid}.c"));
-        let bin_path = std::env::temp_dir().join(format!("tiff_rgba_c_probe_{pid}"));
-        fs::write(&src_path, PROBE_C_SRC).expect("write C probe source");
-        let out = Command::new("gcc")
-            .args([
-                "-O2",
-                "-Wall",
-                "-Wextra",
-                src_path.to_str().unwrap(),
-                "-o",
-                bin_path.to_str().unwrap(),
-                LIBTIFF_SO,
-            ])
-            .output()
-            .expect("compile C probe");
-        let _ = fs::remove_file(&src_path);
-        assert!(
-            out.status.success(),
-            "gcc failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        bin_path
-    })
+fn probe_bin() -> Arc<ProbeBin> {
+    let mut guard = PROBE_BIN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.upgrade() {
+        return existing;
+    }
+    let pid = std::process::id();
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let src_path = TempPath::new("c");
+    let bin_path = std::env::temp_dir().join(format!("tiff_rgba_c_probe_{pid}_{id}"));
+    fs::write(src_path.path(), PROBE_C_SRC).expect("write C probe source");
+    let cc = std::env::var("LIBTIFF_RS_CC")
+        .or_else(|_| std::env::var("CC"))
+        .unwrap_or_else(|_| "gcc".to_string());
+    let out = Command::new(&cc)
+        .args([
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            src_path.path().to_str().unwrap(),
+            "-o",
+            bin_path.to_str().unwrap(),
+            LIBTIFF_SO,
+        ])
+        .output()
+        .expect("compile C probe");
+    assert!(
+        out.status.success(),
+        "{cc} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bin = Arc::new(ProbeBin(bin_path));
+    *guard = Arc::downgrade(&bin);
+    bin
 }
 
 fn read_u32_le_bin(path: &Path) -> Vec<u32> {
@@ -354,7 +408,8 @@ fn read_u32_le_bin(path: &Path) -> Vec<u32> {
 fn run_c_check(tif_bytes: &[u8]) -> (bool, bool, String, String) {
     let tif = TempPath::new("tif");
     fs::write(tif.path(), tif_bytes).unwrap();
-    let out = Command::new(probe_bin())
+    let bin = probe_bin();
+    let out = Command::new(bin.path())
         .arg("check")
         .arg(tif.path())
         .output()
@@ -383,7 +438,8 @@ fn c_read_oriented(tif_bytes: &[u8], orient: u16, stop: bool) -> (bool, Vec<u32>
     let tif = TempPath::new("tif");
     let out_bin = TempPath::new("bin");
     fs::write(tif.path(), tif_bytes).unwrap();
-    let out = Command::new(probe_bin())
+    let bin = probe_bin();
+    let out = Command::new(bin.path())
         .arg("read_oriented")
         .arg(tif.path())
         .arg(orient.to_string())
@@ -599,6 +655,7 @@ fn diff_gray_bit_depths_and_endianness() {
 
 #[test]
 fn diff_gray_alpha_variants() {
+    let _probe = probe_bin();
     for extra in [
         tags::EXTRASAMPLE_UNSPECIFIED,
         tags::EXTRASAMPLE_ASSOCALPHA,
@@ -672,6 +729,68 @@ fn diff_gray_alpha_variants() {
             assert_rust_eq_c_full(&bytes16, w, h, &format!("gray16+alpha extra={extra} planar={planar}"));
         }
     }
+
+    // MINISWHITE separate+alpha (8 & 16-bit, LE/BE, with ASSOC/UNASS and missing ExtraSamples)
+    // and Contig gray+alpha spp=3 parity
+    for mode in ["wl", "wb"] {
+        for bps in [8u16, 16] {
+            for extra_opt in [
+                None,
+                Some(tags::EXTRASAMPLE_ASSOCALPHA),
+                Some(tags::EXTRASAMPLE_UNASSALPHA),
+            ] {
+                let (w, h) = (7u32, 4u32);
+                let bytes = build_tiff_bytes(mode, |p| {
+                    setup_stripped_base(
+                        p,
+                        w,
+                        h,
+                        bps,
+                        2,
+                        tags::PHOTOMETRIC_MINISWHITE,
+                        tags::PLANARCONFIG_SEPARATE,
+                        4,
+                    );
+                    if let Some(ex) = extra_opt {
+                        p.set_field(tags::TIFFTAG_EXTRASAMPLES, TagValue::Short(vec![ex]))
+                            .unwrap();
+                    }
+                    let mut gp = Vec::new();
+                    let mut ap = Vec::new();
+                    for i in 0..(w * h) {
+                        if bps == 8 {
+                            gp.push(((i * 31 + 10) & 0xff) as u8);
+                            ap.push(((i * 57 + 20) & 0xff) as u8);
+                        } else {
+                            let gv = ((i * 2131) & 0xffff) as u16;
+                            let av = ((i * 1709) & 0xffff) as u16;
+                            gp.extend_from_slice(&gv.to_ne_bytes());
+                            ap.extend_from_slice(&av.to_ne_bytes());
+                        }
+                    }
+                    write_all_strips(p, &[gp, ap]);
+                });
+                assert_rust_eq_c_full(
+                    &bytes,
+                    w,
+                    h,
+                    &format!("miniswhite sep mode={mode} bps={bps} extra={extra_opt:?}"),
+                );
+            }
+        }
+    }
+
+    let contig_spp3 = build_tiff_bytes("wl", |p| {
+        setup_stripped_base(p, 4, 2, 8, 3, tags::PHOTOMETRIC_MINISBLACK, tags::PLANARCONFIG_CONTIG, 2);
+        p.set_field(
+            tags::TIFFTAG_EXTRASAMPLES,
+            TagValue::Short(vec![tags::EXTRASAMPLE_UNASSALPHA, tags::EXTRASAMPLE_UNSPECIFIED]),
+        )
+        .unwrap();
+        let data: Vec<u8> = (0..(4 * 2 * 3)).map(|i| ((i * 19 + 7) & 0xff) as u8).collect();
+        write_all_strips(p, &[data]);
+    });
+    assert_rust_eq_c_full(&contig_spp3, 4, 2, "contig gray8 spp=3");
 }
 
 #[test]
@@ -784,45 +903,66 @@ fn diff_palette_and_missing_colormap() {
         assert_rust_eq_c_full(&bytes, w, h, &format!("palette bps={bps}"));
     }
 
-    // 8-bit PALETTE with spp=2 extra sample (matches libtiff.so.6 alpha=255)
-    let pal_spp2 = build_tiff_bytes("wl", |p| {
-        setup_stripped_base(p, 4, 2, 8, 2, tags::PHOTOMETRIC_PALETTE, tags::PLANARCONFIG_CONTIG, 2);
-        let cmap: Vec<u16> = (0..(256 * 3)).map(|i| ((i * 257) & 0xffff) as u16).collect();
-        p.set_field(tags::TIFFTAG_COLORMAP, TagValue::Short(cmap)).unwrap();
-        p.set_field(
-            tags::TIFFTAG_EXTRASAMPLES,
-            TagValue::Short(vec![tags::EXTRASAMPLE_ASSOCALPHA]),
-        )
-        .unwrap();
-        p.write_encoded_strip(0, &(0..16u8).map(|i| i * 9).collect::<Vec<_>>())
-            .unwrap();
-    });
-    assert_rust_eq_c_full(&pal_spp2, 4, 2, "palette 8-bit spp=2");
+    // 8-bit PALETTE with spp=2 UNASSALPHA & ASSOCALPHA (matches libtiff.so.6 alpha=255)
+    for extra in [tags::EXTRASAMPLE_ASSOCALPHA, tags::EXTRASAMPLE_UNASSALPHA] {
+        let pal_spp2 = build_tiff_bytes("wl", |p| {
+            setup_stripped_base(p, 4, 2, 8, 2, tags::PHOTOMETRIC_PALETTE, tags::PLANARCONFIG_CONTIG, 2);
+            let cmap: Vec<u16> = (0..(256 * 3)).map(|i| ((i * 257) & 0xffff) as u16).collect();
+            p.set_field(tags::TIFFTAG_COLORMAP, TagValue::Short(cmap)).unwrap();
+            p.set_field(tags::TIFFTAG_EXTRASAMPLES, TagValue::Short(vec![extra]))
+                .unwrap();
+            p.write_encoded_strip(0, &(0..16u8).map(|i| i * 9).collect::<Vec<_>>())
+                .unwrap();
+        });
+        assert_rust_eq_c_full(&pal_spp2, 4, 2, &format!("palette 8-bit spp=2 extra={extra}"));
+    }
 
-    // Missing ColorMap in 8-bit PALETTE
-    let (w, h) = (8u32, 4u32);
-    let missing = build_tiff_bytes("wl", |p| {
-        setup_stripped_base(p, w, h, 8, 1, tags::PHOTOMETRIC_PALETTE, tags::PLANARCONFIG_CONTIG, 4);
-        let buf: Vec<u8> = (0..(w * h) as usize).map(|i| (i * 7) as u8).collect();
-        write_all_strips(p, &[buf]);
+    // Old-style 8-bit checkcmap (all entries < 256)
+    let cmap8_old = build_tiff_bytes("wl", |p| {
+        setup_stripped_base(p, 8, 2, 8, 1, tags::PHOTOMETRIC_PALETTE, tags::PLANARCONFIG_CONTIG, 2);
+        let cmap: Vec<u16> = (0..(256 * 3)).map(|i| ((i * 13) & 0xff) as u16).collect();
+        p.set_field(tags::TIFFTAG_COLORMAP, TagValue::Short(cmap)).unwrap();
+        let px: Vec<u8> = (0..16u8).map(|i| i * 15).collect();
+        write_all_strips(p, &[px]);
     });
-    assert_rust_eq_c_full(&missing, w, h, "palette 8-bit missing colormap");
+    assert_rust_eq_c_full(&cmap8_old, 8, 2, "palette checkcmap 8-bit entries < 256");
+
+    // Missing ColorMap in 1/4-bit PALETTE -> rejected in C (TIFFOpen error exit 2) and Rust Begin
+    for bps in [1u16, 4] {
+        let missing = build_tiff_bytes("wl", |p| {
+            setup_stripped_base(p, 8, 2, bps, 1, tags::PHOTOMETRIC_PALETTE, tags::PLANARCONFIG_CONTIG, 2);
+            write_all_strips(p, &[vec![0u8; 2 * (8 * bps as usize).div_ceil(8)]]);
+        });
+        let tif = TempPath::new("tif");
+        fs::write(tif.path(), &missing).unwrap();
+        let bin = probe_bin();
+        let out = Command::new(bin.path()).arg("check").arg(tif.path()).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(RgbaImage::begin(&mut open_mem_pipe(&missing), false).is_err());
+    }
 }
 
 #[test]
 fn diff_cmyk_separated() {
+    let _probe = probe_bin();
     for planar in [tags::PLANARCONFIG_CONTIG, tags::PLANARCONFIG_SEPARATE] {
-        for dot_range in [None, Some(vec![10u16, 240u16])] {
+        for (dot_range, spp, extra) in [
+            (None, 5u16, Some(tags::EXTRASAMPLE_ASSOCALPHA)),
+            (None, 4, None),
+            (Some(vec![10u16, 240u16]), 4, None),
+        ] {
+            if planar == tags::PLANARCONFIG_SEPARATE && spp > 4 {
+                continue;
+            }
             let (w, h, rps) = (8u32, 5u32, 3u32);
-            let spp = if planar == tags::PLANARCONFIG_CONTIG && dot_range.is_none() {
-                5
-            } else {
-                4
-            };
             let bytes = build_tiff_bytes("wl", |p| {
                 setup_stripped_base(p, w, h, 8, spp, tags::PHOTOMETRIC_SEPARATED, planar, rps);
                 p.set_field(tags::TIFFTAG_INKSET, TagValue::Short(vec![tags::INKSET_CMYK]))
                     .unwrap();
+                if let Some(ex) = extra {
+                    p.set_field(tags::TIFFTAG_EXTRASAMPLES, TagValue::Short(vec![ex]))
+                        .unwrap();
+                }
                 if let Some(dr) = &dot_range {
                     p.set_field(tags::TIFFTAG_DOTRANGE, TagValue::Short(dr.clone()))
                         .unwrap();
@@ -943,10 +1083,60 @@ fn diff_ycbcr_all_subsamplings_strips_tiles_and_custom_tags() {
         }
     });
     assert_rust_eq_c_full(&tiled, tw_img, th_img, "ycbcr tiled 21x19 [2,2]");
+
+    // MCU-aligned subwindow (col_offset=2, row_offset=2) on YCbCr [2, 2] contig
+    let ycbcr_sub = build_tiff_bytes("wl", |p| {
+        setup_stripped_base(
+            p,
+            8,
+            6,
+            8,
+            3,
+            tags::PHOTOMETRIC_YCBCR,
+            tags::PLANARCONFIG_CONTIG,
+            6,
+        );
+        p.set_field(tags::TIFFTAG_YCBCRSUBSAMPLING, TagValue::Short(vec![2, 2]))
+            .unwrap();
+        let mut raw = vec![0u8; (8 / 2) * (6 / 2) * 6];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = ((i * 23 + 30) & 0xff) as u8;
+        }
+        p.write_raw_strip(0, &raw).unwrap();
+    });
+    let tif = TempPath::new("tif");
+    let out_bin = TempPath::new("bin");
+    fs::write(tif.path(), &ycbcr_sub).unwrap();
+    let bin = probe_bin();
+    let out = Command::new(bin.path())
+        .args([
+            "read_subwindow",
+            tif.path().to_str().unwrap(),
+            "2",
+            "2",
+            "5",
+            "3",
+            "1",
+            out_bin.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let c_sub = read_u32_le_bin(out_bin.path());
+    let mut pipe_sub = open_mem_pipe(&ycbcr_sub);
+    let mut img_sub = RgbaImage::begin(&mut pipe_sub, true).unwrap();
+    img_sub.set_col_offset(2);
+    img_sub.set_row_offset(2);
+    img_sub.set_req_orientation(Orientation::TopLeft);
+    let mut r_sub = vec![0xDEAD_0001u32; 5 * 3];
+    assert!(img_sub.get(&mut pipe_sub, &mut r_sub, 5, 3).unwrap());
+    img_sub.end(&mut pipe_sub);
+    assert_eq!(r_sub, c_sub, "ycbcr [2,2] subwindow (col_offset=2, row_offset=2)");
 }
 
 #[test]
 fn diff_cielab_and_whitepoint() {
+    let _probe = probe_bin();
     for wp in [None, Some(vec![(3127, 10000), (3290, 10000)])] {
         for bps in [8u16, 16] {
             let (w, h) = (8u32, 4u32);
@@ -975,35 +1165,117 @@ fn diff_cielab_and_whitepoint() {
                 write_all_strips(p, &[buf]);
             });
             let (ok, beg, _, _) = run_c_check(&bytes);
-            if beg {
-                assert_rust_eq_c_full(&bytes, w, h, &format!("cielab bps={bps} wp={wp:?}"));
-            } else {
-                assert!(!ok || !beg);
-            }
+            assert!(ok && beg, "CIELAB bps={bps} wp={wp:?} must pass C check");
+            assert_rust_eq_c_full(&bytes, w, h, &format!("cielab bps={bps} wp={wp:?}"));
         }
     }
 }
 
 #[test]
 fn diff_special_codecs_sgilog_pixarlog_jpeg_ycbcr() {
-    for kind in ["logl", "logluv", "logluv24", "jpeg_ycbcr", "pixarlog"] {
+    let _probe = probe_bin();
+    for (kind, w, h) in [
+        ("logl", 12u32, 10u32),
+        ("logluv", 12, 10),
+        ("logluv24", 12, 10),
+        ("jpeg_ycbcr", 12, 10),
+        ("jpeg_ycbcr_1row", 12, 1),
+        ("pixarlog", 12, 10),
+        ("pixarlog16", 12, 10),
+    ] {
         let tmp = TempPath::new("tif");
-        let out = Command::new(probe_bin())
+        let bin = probe_bin();
+        let out = Command::new(bin.path())
             .arg("gen_special")
             .arg(kind)
             .arg(tmp.path())
             .output()
             .unwrap();
-        if !out.status.success() {
-            continue;
-        }
+        assert!(
+            out.status.success(),
+            "gen_special({kind}) failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let bytes = fs::read(tmp.path()).unwrap();
-        assert_rust_eq_c_full(&bytes, 12, 10, &format!("special codec {kind}"));
+        assert_rust_eq_c_full(&bytes, w, h, &format!("special codec {kind}"));
     }
+
+    // Compressed LZW / Deflate / PackBits + Predictor=2 RGBA & multi-strip separate YCbCr [1,1]
+    for (comp, pred) in [
+        (tags::COMPRESSION_LZW, tags::PREDICTOR_HORIZONTAL),
+        (tags::COMPRESSION_DEFLATE, tags::PREDICTOR_HORIZONTAL),
+        (tags::COMPRESSION_PACKBITS, tags::PREDICTOR_NONE),
+    ] {
+        let (w, h, rps) = (10u32, 6u32, 3u32);
+        let bytes = build_tiff_bytes("wl", |p| {
+            setup_stripped_base(p, w, h, 8, 4, tags::PHOTOMETRIC_RGB, tags::PLANARCONFIG_CONTIG, rps);
+            p.set_field(tags::TIFFTAG_COMPRESSION, TagValue::Short(vec![comp]))
+                .unwrap();
+            p.set_field(
+                tags::TIFFTAG_EXTRASAMPLES,
+                TagValue::Short(vec![tags::EXTRASAMPLE_UNASSALPHA]),
+            )
+            .unwrap();
+            if pred != tags::PREDICTOR_NONE {
+                p.set_field(tags::TIFFTAG_PREDICTOR, TagValue::Short(vec![pred]))
+                    .unwrap();
+            }
+            for s in 0..2u32 {
+                let mut buf = Vec::new();
+                for y in 0..rps {
+                    for x in 0..w {
+                        buf.push(((x * 23 + s * 37 + y * 13) & 0xff) as u8);
+                        buf.push(((x * 11 + s * 17 + y * 29) & 0xff) as u8);
+                        buf.push(((x * 7 + s * 53 + y * 19) & 0xff) as u8);
+                        buf.push((((x + y) * 31 + 10) & 0xff) as u8);
+                    }
+                }
+                p.write_encoded_strip(s, &buf).unwrap();
+            }
+        });
+        assert_rust_eq_c_full(&bytes, w, h, &format!("compressed rgba comp={comp} pred={pred}"));
+    }
+
+    // Multi-strip separate YCbCr [1, 1]
+    let (w, h, rps) = (8u32, 6u32, 2u32);
+    let ycbcr_sep_multi = build_tiff_bytes("wl", |p| {
+        setup_stripped_base(
+            p,
+            w,
+            h,
+            8,
+            3,
+            tags::PHOTOMETRIC_YCBCR,
+            tags::PLANARCONFIG_SEPARATE,
+            rps,
+        );
+        p.set_field(tags::TIFFTAG_YCBCRSUBSAMPLING, TagValue::Short(vec![1, 1]))
+            .unwrap();
+        let mut strips = Vec::new();
+        for plane in 0..3u32 {
+            for s in 0..3u32 {
+                let mut buf = Vec::new();
+                for y in 0..rps {
+                    for x in 0..w {
+                        let v = match plane {
+                            0 => (16 + ((x * 23 + (s * rps + y) * 19) % 219)) as u8,
+                            1 => (96 + ((x * 13 + s * 17) & 63)) as u8,
+                            _ => (96 + ((y * 29 + s * 11) & 63)) as u8,
+                        };
+                        buf.push(v);
+                    }
+                }
+                strips.push(buf);
+            }
+        }
+        write_all_strips(p, &strips);
+    });
+    assert_rust_eq_c_full(&ycbcr_sep_multi, w, h, "multi-strip separate ycbcr [1,1]");
 }
 
 #[test]
 fn diff_all_orientations_stripped_and_tiled() {
+    let _probe = probe_bin();
     let all_orients = [1u16, 2, 3, 4, 5, 6, 7, 8];
     // Asymmetric 13x9 RGB stripped and 21x17 RGB tiled (16x16 tiles)
     for is_tiled in [false, true] {
@@ -1076,7 +1348,7 @@ fn diff_all_orientations_stripped_and_tiled() {
                 let (c_ret, c_pixels) = c_read_oriented(&bytes, req_orient, true);
                 assert!(c_ret);
                 let mut pipe = open_mem_pipe(&bytes);
-                let mut rust_pixels = vec![0u32; (w * h) as usize];
+                let mut rust_pixels = vec![0xDEAD_0001u32; (w * h) as usize];
                 let orient_enum = Orientation::from_u16(req_orient).unwrap();
                 let r_ret =
                     read_rgba_image_oriented(&mut pipe, w, h, &mut rust_pixels, orient_enum, true)
@@ -1093,7 +1365,8 @@ fn diff_all_orientations_stripped_and_tiled() {
 
 #[test]
 fn diff_strip_tile_ext_and_subwindows() {
-    // 1. Stripped 11x7 with rps=3 -> strip row=0, 3, and partial last strip row=6
+    let _probe = probe_bin();
+    // 1. Stripped 11x7 with rps=3 -> strip row=0, 3, and partial last strip row=6 (BOTLEFT + orientations 5..=8)
     let (w, h, rps) = (11u32, 7u32, 3u32);
     let stripped = build_tiff_bytes("wl", |p| {
         setup_stripped_base(p, w, h, 8, 3, tags::PHOTOMETRIC_RGB, tags::PLANARCONFIG_CONTIG, rps);
@@ -1118,7 +1391,8 @@ fn diff_strip_tile_ext_and_subwindows() {
         let tif = TempPath::new("tif");
         let out_bin = TempPath::new("bin");
         fs::write(tif.path(), &stripped).unwrap();
-        let out = Command::new(probe_bin())
+        let bin = probe_bin();
+        let out = Command::new(bin.path())
             .args([
                 "read_strip",
                 tif.path().to_str().unwrap(),
@@ -1136,9 +1410,15 @@ fn diff_strip_tile_ext_and_subwindows() {
         assert_eq!(rust_pixels, c_pixels, "strip row={row}");
     }
 
-    // 2. Tiled 21x17 with 16x16 tiles, both TOPLEFT and TOPRIGHT (hflip on clipped tile!)
-    for orient in [tags::ORIENTATION_TOPLEFT, tags::ORIENTATION_TOPRIGHT] {
-        let (iw, ih, tw, tl) = (21u32, 17u32, 16u32, 16u32);
+    // 2. Non-square 32x16 tiles (SEPARATE and CONTIG) across BOTLEFT / 5..=8 / TOPRIGHT
+    for (orient, planar, tw, tl, iw, ih) in [
+        (tags::ORIENTATION_TOPLEFT, tags::PLANARCONFIG_CONTIG, 16u32, 16u32, 21u32, 17u32),
+        (tags::ORIENTATION_TOPRIGHT, tags::PLANARCONFIG_CONTIG, 16, 16, 21, 17),
+        (tags::ORIENTATION_BOTLEFT, tags::PLANARCONFIG_CONTIG, 32, 16, 40, 20),
+        (tags::ORIENTATION_LEFTTOP, tags::PLANARCONFIG_SEPARATE, 32, 16, 40, 20),
+        (tags::ORIENTATION_RIGHTBOT, tags::PLANARCONFIG_CONTIG, 32, 16, 40, 20),
+        (tags::ORIENTATION_LEFTBOT, tags::PLANARCONFIG_SEPARATE, 32, 16, 40, 20),
+    ] {
         let tiled = build_tiff_bytes("wl", |p| {
             setup_tiled_base(
                 p,
@@ -1149,25 +1429,39 @@ fn diff_strip_tile_ext_and_subwindows() {
                 8,
                 3,
                 tags::PHOTOMETRIC_RGB,
-                tags::PLANARCONFIG_CONTIG,
+                planar,
             );
             p.set_field(tags::TIFFTAG_ORIENTATION, TagValue::Short(vec![orient]))
                 .unwrap();
+            let tiles_per_plane = iw.div_ceil(tw) * ih.div_ceil(tl);
             let mut tiles = Vec::new();
-            for t in 0..4u32 {
-                let mut buf = vec![0u8; (tw * tl * 3) as usize];
-                for (i, b) in buf.iter_mut().enumerate() {
-                    *b = ((i * 17 + t as usize * 53 + 1) & 0xff) as u8;
+            if planar == tags::PLANARCONFIG_CONTIG {
+                for t in 0..tiles_per_plane {
+                    let mut buf = vec![0u8; (tw * tl * 3) as usize];
+                    for (i, b) in buf.iter_mut().enumerate() {
+                        *b = ((i * 17 + t as usize * 53 + 1) & 0xff) as u8;
+                    }
+                    tiles.push(buf);
                 }
-                tiles.push(buf);
+            } else {
+                for plane in 0..3u32 {
+                    for t in 0..tiles_per_plane {
+                        let mut buf = vec![0u8; (tw * tl) as usize];
+                        for (i, b) in buf.iter_mut().enumerate() {
+                            *b = ((i * 11 + t as usize * 37 + plane as usize * 61) & 0xff) as u8;
+                        }
+                        tiles.push(buf);
+                    }
+                }
             }
             write_all_tiles(p, &tiles);
         });
-        for (col, row) in [(0u32, 0u32), (16, 0), (0, 16), (16, 16)] {
+        for (col, row) in [(0u32, 0u32), (tw, 0), (0, tl), (tw, tl)] {
             let tif = TempPath::new("tif");
             let out_bin = TempPath::new("bin");
             fs::write(tif.path(), &tiled).unwrap();
-            let out = Command::new(probe_bin())
+            let bin = probe_bin();
+            let out = Command::new(bin.path())
                 .args([
                     "read_tile",
                     tif.path().to_str().unwrap(),
@@ -1183,45 +1477,114 @@ fn diff_strip_tile_ext_and_subwindows() {
             let mut pipe = open_mem_pipe(&tiled);
             let mut rust_pixels = vec![0xDEAD_BEEFu32; (tw * tl) as usize];
             assert!(read_rgba_tile_ext(&mut pipe, col, row, &mut rust_pixels, true).unwrap());
-            assert_eq!(rust_pixels, c_pixels, "tile orient={orient} ({col},{row})");
+            assert_eq!(rust_pixels, c_pixels, "tile orient={orient} planar={planar} ({col},{row})");
         }
     }
 
-    // 3. Subwindow with row_offset, col_offset, oversized raster_h (TOPLEFT vs BOTLEFT)
-    for req_o in [tags::ORIENTATION_TOPLEFT, tags::ORIENTATION_BOTLEFT] {
+    // 3. Subwindows (CONTIG + SEPARATE, TOPLEFT/BOTLEFT/5..=8, oversized raster_h, negative offset Err)
+    let stripped_sep = build_tiff_bytes("wl", |p| {
+        setup_stripped_base(
+            p,
+            w,
+            h,
+            8,
+            3,
+            tags::PHOTOMETRIC_RGB,
+            tags::PLANARCONFIG_SEPARATE,
+            rps,
+        );
+        let mut strips = Vec::new();
+        for plane in 0..3u32 {
+            for sr in 0..3u32 {
+                let r0 = sr * rps;
+                let r1 = (r0 + rps).min(h);
+                let mut buf = Vec::new();
+                for y in r0..r1 {
+                    for x in 0..w {
+                        buf.push(((x * 13 + y * 29 + plane * 43) & 0xff) as u8);
+                    }
+                }
+                strips.push(buf);
+            }
+        }
+        write_all_strips(p, &strips);
+    });
+    for doc_bytes in [&stripped, &stripped_sep] {
+        for req_o in [
+            tags::ORIENTATION_TOPLEFT,
+            tags::ORIENTATION_BOTLEFT,
+            tags::ORIENTATION_RIGHTTOP,
+            tags::ORIENTATION_LEFTBOT,
+        ] {
+            let tif = TempPath::new("tif");
+            let out_bin = TempPath::new("bin");
+            fs::write(tif.path(), doc_bytes).unwrap();
+            let (col_off, row_off, rw, rh) = (3i32, 2i32, 6u32, 8u32);
+            let bin = probe_bin();
+            let out = Command::new(bin.path())
+                .args([
+                    "read_subwindow",
+                    tif.path().to_str().unwrap(),
+                    &col_off.to_string(),
+                    &row_off.to_string(),
+                    &rw.to_string(),
+                    &rh.to_string(),
+                    &req_o.to_string(),
+                    out_bin.path().to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let c_pixels = read_u32_le_bin(out_bin.path());
+            let mut pipe = open_mem_pipe(doc_bytes);
+            let mut img = RgbaImage::begin(&mut pipe, false).unwrap();
+            img.set_col_offset(col_off);
+            img.set_row_offset(row_off);
+            img.set_req_orientation(Orientation::from_u16(req_o).unwrap());
+            let mut rust_pixels = vec![0x1122_3344u32; (rw * rh) as usize];
+            assert!(img.get(&mut pipe, &mut rust_pixels, rw, rh).unwrap());
+            img.end(&mut pipe);
+            assert_eq!(rust_pixels, c_pixels, "subwindow req_o={req_o}");
+        }
+    }
+
+    // Negative / OOB col_offset & row_offset parity (both C and Rust return error/false)
+    for (col_off, row_off) in [(-1i32, 0i32), (0, -1), (w as i32, 0), (0, h as i32)] {
         let tif = TempPath::new("tif");
         let out_bin = TempPath::new("bin");
         fs::write(tif.path(), &stripped).unwrap();
-        let (col_off, row_off, rw, rh) = (3i32, 2i32, 6u32, 8u32);
-        let out = Command::new(probe_bin())
+        let bin = probe_bin();
+        let out = Command::new(bin.path())
             .args([
                 "read_subwindow",
                 tif.path().to_str().unwrap(),
                 &col_off.to_string(),
                 &row_off.to_string(),
-                &rw.to_string(),
-                &rh.to_string(),
-                &req_o.to_string(),
+                "4",
+                "4",
+                "1",
                 out_bin.path().to_str().unwrap(),
             ])
             .output()
             .unwrap();
         assert!(out.status.success());
-        let c_pixels = read_u32_le_bin(out_bin.path());
+        assert!(
+            String::from_utf8_lossy(&out.stdout).lines().any(|l| l == "RET=0"),
+            "C must return RET=0 for ({col_off}, {row_off})"
+        );
         let mut pipe = open_mem_pipe(&stripped);
-        let mut img = RgbaImage::begin(&mut pipe, false).unwrap();
+        let mut img = RgbaImage::begin(&mut pipe, true).unwrap();
         img.set_col_offset(col_off);
         img.set_row_offset(row_off);
-        img.set_req_orientation(Orientation::from_u16(req_o).unwrap());
-        let mut rust_pixels = vec![0x1122_3344u32; (rw * rh) as usize];
-        assert!(img.get(&mut pipe, &mut rust_pixels, rw, rh).unwrap());
-        img.end();
-        assert_eq!(rust_pixels, c_pixels, "subwindow req_o={req_o}");
+        let mut rp = vec![0u32; 16];
+        assert!(img.get(&mut pipe, &mut rp, 4, 4).is_err());
+        img.end(&mut pipe);
     }
 }
 
 #[test]
 fn diff_validation_parity_with_libtiff() {
+    let _probe = probe_bin();
     // 32-bit uint -> both reject
     let u32_tiff = build_tiff_bytes("wl", |p| {
         setup_stripped_base(p, 4, 4, 32, 1, tags::PHOTOMETRIC_MINISBLACK, tags::PLANARCONFIG_CONTIG, 4);
@@ -1251,7 +1614,8 @@ fn diff_validation_parity_with_libtiff() {
         assert!(rgba_image_ok(&open_mem_pipe(&bytes)).is_err());
     }
 
-    // Begin rejects: 16-bit Palette (with ColorMap), separate Palette, 16-bit CMYK, separate CIELab, separate subsampled YCbCr, YCbCr [1,4]
+    // All 6 Begin rejections:
+    // 1. 16-bit Palette (with ColorMap)
     let pal16 = build_tiff_bytes("wl", |p| {
         setup_stripped_base(p, 4, 4, 16, 1, tags::PHOTOMETRIC_PALETTE, tags::PLANARCONFIG_CONTIG, 4);
         let cmap = vec![0u16; 65536 * 3];
@@ -1259,28 +1623,64 @@ fn diff_validation_parity_with_libtiff() {
             .unwrap();
         write_all_strips(p, &[vec![0u8; 4 * 4 * 2]]);
     });
-    let c_pal = run_c_check(&pal16);
-    assert!(!c_pal.1);
-    assert!(RgbaImage::begin(&mut open_mem_pipe(&pal16), false).is_err());
-
+    // 2. Separate Palette (spp=2 so planarconfig != single-plane contig coercion)
+    let pal_sep = build_tiff_bytes("wl", |p| {
+        setup_stripped_base(p, 4, 4, 8, 2, tags::PHOTOMETRIC_PALETTE, tags::PLANARCONFIG_SEPARATE, 4);
+        let cmap = vec![0u16; 256 * 3];
+        p.set_field(tags::TIFFTAG_COLORMAP, TagValue::Short(cmap))
+            .unwrap();
+        write_all_strips(p, &[vec![0u8; 16], vec![0u8; 16]]);
+    });
+    // 3. 16-bit CMYK
+    let cmyk16 = build_tiff_bytes("wl", |p| {
+        setup_stripped_base(p, 4, 4, 16, 4, tags::PHOTOMETRIC_SEPARATED, tags::PLANARCONFIG_CONTIG, 4);
+        write_all_strips(p, &[vec![0u8; 4 * 4 * 4 * 2]]);
+    });
+    // 4. Separate CIELab
+    let lab_sep = build_tiff_bytes("wl", |p| {
+        setup_stripped_base(p, 4, 4, 8, 3, tags::PHOTOMETRIC_CIELAB, tags::PLANARCONFIG_SEPARATE, 4);
+        write_all_strips(p, &[vec![0u8; 16], vec![0u8; 16], vec![0u8; 16]]);
+    });
+    // 5. Separate subsampled YCbCr [2, 2]
+    let ycbcr_sep_sub = build_tiff_bytes("wl", |p| {
+        setup_stripped_base(p, 4, 4, 8, 3, tags::PHOTOMETRIC_YCBCR, tags::PLANARCONFIG_SEPARATE, 4);
+        p.set_field(tags::TIFFTAG_YCBCRSUBSAMPLING, TagValue::Short(vec![2, 2]))
+            .unwrap();
+        write_all_strips(p, &[vec![128u8; 16], vec![128u8; 4], vec![128u8; 4]]);
+    });
+    // 6. YCbCr [1, 4]
     let ycbcr_14 = build_tiff_bytes("wl", |p| {
         setup_stripped_base(p, 8, 8, 8, 3, tags::PHOTOMETRIC_YCBCR, tags::PLANARCONFIG_CONTIG, 8);
         p.set_field(tags::TIFFTAG_YCBCRSUBSAMPLING, TagValue::Short(vec![1, 4]))
             .unwrap();
         p.write_raw_strip(0, &[128u8; 8 * 2 * 6]).unwrap();
     });
-    assert!(!run_c_check(&ycbcr_14).1);
-    assert!(RgbaImage::begin(&mut open_mem_pipe(&ycbcr_14), false).is_err());
+    for (idx, doc) in [pal16, pal_sep, cmyk16, lab_sep, ycbcr_sep_sub, ycbcr_14]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(!run_c_check(&doc).1, "Begin parity case {idx} must fail in C");
+        assert!(
+            RgbaImage::begin(&mut open_mem_pipe(&doc), false).is_err(),
+            "Begin parity case {idx} must fail in Rust"
+        );
+    }
 }
 
 #[test]
 fn diff_stop_on_error_corrupt_strip() {
+    let _probe = probe_bin();
     // Build a 3-strip LZW TIFF and corrupt strip 1 payload cleanly.
     let (w, h, rps) = (8u32, 6u32, 2u32);
     let mut bytes = build_tiff_bytes("wl", |p| {
         setup_stripped_base(p, w, h, 8, 3, tags::PHOTOMETRIC_RGB, tags::PLANARCONFIG_CONTIG, rps);
         p.set_field(tags::TIFFTAG_COMPRESSION, TagValue::Short(vec![tags::COMPRESSION_LZW]))
             .unwrap();
+        p.set_field(
+            tags::TIFFTAG_ORIENTATION,
+            TagValue::Short(vec![tags::ORIENTATION_TOPRIGHT]),
+        )
+        .unwrap();
         for s in 0..3u32 {
             let mut buf = Vec::new();
             for y in 0..rps {
@@ -1321,19 +1721,29 @@ fn diff_stop_on_error_corrupt_strip() {
     let mut r_stop = vec![0u32; (w * h) as usize];
     assert!(read_rgba_image(&mut pipe_stop, w, h, &mut r_stop, true).is_err());
 
-    // stop_on_error = false must still fill strip 0 (rows 4..6 in BOTLEFT) and strip 2 (rows 0..2 in BOTLEFT)!
-    let (_, c_cont) = c_read_oriented(&bytes, 0, false);
+    // stop_on_error = false returns true (1) matching upstream, sets had_nonfatal_error(),
+    // flips intact strips horizontally, and overwrites failed strip instead of leaving sentinel.
+    let (c_cont_ret, c_cont) = c_read_oriented(&bytes, 0, false);
+    assert!(c_cont_ret);
     let mut pipe_cont = open_mem_pipe(&bytes);
+    let mut img_cont = RgbaImage::begin(&mut pipe_cont, false).unwrap();
     let mut r_cont = vec![0xDEAD_0001u32; (w * h) as usize];
-    let ok = read_rgba_image(&mut pipe_cont, w, h, &mut r_cont, false).unwrap();
-    assert!(!ok, "stop_on_error=false must report ok=false when strip 1 failed");
-    // Strip 2 -> visual bottom -> BOTLEFT rows 0..2; Strip 0 -> visual top -> BOTLEFT rows 4..6
+    let r_ret = img_cont.get(&mut pipe_cont, &mut r_cont, w, h).unwrap();
+    assert_eq!(r_ret, c_cont_ret);
+    assert!(img_cont.had_nonfatal_error());
+    img_cont.end(&mut pipe_cont);
+    // Strip 2 -> BOTLEFT rows 0..2; Strip 0 -> BOTLEFT rows 4..6 (both horizontally flipped)
     assert_eq!(r_cont[0..(2 * w as usize)], c_cont[0..(2 * w as usize)]);
-    assert_eq!(r_cont[(4 * w as usize)..(6 * w as usize)], c_cont[(4 * w as usize)..(6 * w as usize)]);
+    assert_eq!(
+        r_cont[(4 * w as usize)..(6 * w as usize)],
+        c_cont[(4 * w as usize)..(6 * w as usize)]
+    );
+    assert!(!r_cont.contains(&0xDEAD_0001u32));
 }
 
 #[test]
 fn diff_tiled_separate_and_corrupt_tile_stop_on_error() {
+    let _probe = probe_bin();
     let (w, h, tw, tl) = (20u32, 18u32, 16u32, 16u32);
     // 1. Tiled separate RGB + unassociated alpha
     let tiled_sep = build_tiff_bytes("wl", |p| {
@@ -1396,10 +1806,24 @@ fn diff_tiled_separate_and_corrupt_tile_stop_on_error() {
     let mut r_stop = vec![0u32; (w * h) as usize];
     assert!(read_rgba_image(&mut open_mem_pipe(&lzw_tiled), w, h, &mut r_stop, true).is_err());
 
-    let (_, c_cont) = c_read_oriented(&lzw_tiled, 0, false);
+    let (c_cont_ret, c_cont) = c_read_oriented(&lzw_tiled, 0, false);
+    assert!(c_cont_ret);
+    let mut pipe_cont = open_mem_pipe(&lzw_tiled);
+    let mut img_cont = RgbaImage::begin(&mut pipe_cont, false).unwrap();
     let mut r_cont = vec![0xDEAD_0001u32; (w * h) as usize];
-    let ok = read_rgba_image(&mut open_mem_pipe(&lzw_tiled), w, h, &mut r_cont, false).unwrap();
-    assert!(!ok);
-    // Bottom two visual rows (rows 16..18 -> BOTLEFT rows 0..2) come from tiles 2 and 3 (both intact).
+    let r_ret = img_cont.get(&mut pipe_cont, &mut r_cont, w, h).unwrap();
+    assert_eq!(r_ret, c_cont_ret);
+    assert!(img_cont.had_nonfatal_error());
+    img_cont.end(&mut pipe_cont);
+    // Bottom two visual rows (tiles 2 & 3) and intact left tile 0 (cols 0..16, rows 2..18 in BOTLEFT) match C.
     assert_eq!(r_cont[0..(2 * w as usize)], c_cont[0..(2 * w as usize)]);
+    for row in 2..h as usize {
+        let row_base = row * w as usize;
+        assert_eq!(
+            r_cont[row_base..row_base + tw as usize],
+            c_cont[row_base..row_base + tw as usize],
+            "intact tile 0 row={row}"
+        );
+    }
+    assert!(!r_cont.contains(&0xDEAD_0001u32));
 }

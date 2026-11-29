@@ -570,26 +570,33 @@ impl TiffReader {
         orientation: Orientation,
         mode: RgbaDecodeMode,
     ) -> TiffResult<(RgbaBuffer, bool)> {
-        let mut img = RgbaImage::begin_with_mode(&mut self.pipe, self.stop_on_error, mode)
-            .map_err(TiffError::Unsupported)?;
+        let mut img = RgbaImage::begin_with_mode(&mut self.pipe, self.stop_on_error, mode)?;
         let width = img.meta().width;
         let height = img.meta().height;
-        let mut pixels = alloc_u32_raster(
+        let mut pixels = match alloc_u32_raster(
             self.pipe.doc().options(),
             width,
             height,
             "TiffReader::read_rgba",
-        )?;
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                img.end(&mut self.pipe);
+                return Err(e);
+            }
+        };
         img.set_req_orientation(orientation);
-        let ok = img.get(&mut self.pipe, &mut pixels, width, height)?;
-        img.end();
+        let res = img.get(&mut self.pipe, &mut pixels, width, height);
+        let clean = !img.had_nonfatal_error();
+        img.end(&mut self.pipe);
+        res?;
         Ok((
             RgbaBuffer {
                 width,
                 height,
                 pixels,
             },
-            ok,
+            clean,
         ))
     }
 

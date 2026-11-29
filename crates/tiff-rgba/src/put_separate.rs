@@ -28,9 +28,11 @@ use tiff_core::error::{TiffError, TiffResult};
 use tiff_core::tags;
 
 use crate::put_contig::{
-    check_buf_len, cmyk_to_abgr, lab16_sample_to_signed, lab8_sample_to_signed, premul_pixel,
-    read_u16_ne, require_ref, sample32_to_u8, scale_dot_range_u16, scale_dot_range_u8,
-    scale_subbyte_to_u8, unpack_subbyte_sample,
+    check_buf_len, check_lut_len, check_min_spp, check_ycbcr_params, checked_add,
+    checked_byte_row_layout, checked_mul, checked_src_stride, checked_subbyte_offset,
+    checked_subbyte_row_layout, put_cielab_rows, put_cmyk_rows, put_gray_32, put_gray_subbyte,
+    put_rgb_rows, put_rgb_subbyte, read_u16_ne, require_b16_lut, require_ref, require_ua_lut,
+    write_rgba_row_with,
 };
 use crate::types::{rgba_pack, AlphaKind, PutContext, PutRect, RgbaDecodeMode, SeparatePlanes};
 
@@ -46,6 +48,26 @@ fn check_planes(planes: SeparatePlanes<'_>, needs: [usize; 4]) -> TiffResult<()>
     Ok(())
 }
 
+fn check_plane_pair(p0: &[u8], pa: &[u8], need: usize, has_alpha: bool) -> TiffResult<()> {
+    check_buf_len(p0, need, "Truncated separate gray plane buffer")?;
+    if has_alpha {
+        check_buf_len(pa, need, "Truncated separate alpha plane buffer")?;
+    }
+    Ok(())
+}
+
+fn resolve_gray_alpha_plane<'a>(planes: SeparatePlanes<'a>, has_alpha: bool) -> &'a [u8] {
+    if !has_alpha {
+        &[]
+    } else if planes.p2.is_empty() && planes.p3.is_empty() {
+        // Backward-compatible direct `(gray, alpha, &[], &[])` caller convention.
+        planes.p1
+    } else {
+        // LibTIFF `(p0, p0, p0, pa)` convention used by engine.
+        planes.p3
+    }
+}
+
 fn put_gray_separate(
     ctx: &PutContext<'_>,
     raster: &mut [u32],
@@ -55,101 +77,137 @@ fn put_gray_separate(
     let w = rect.w as usize;
     let h = rect.h as usize;
     let bps = ctx.effective_bps;
-    let spp = ctx.effective_spp as usize;
-    let src_stride = ctx.src_stride_pixels as usize;
-    let src_x = ctx.src_x as usize;
-    let src_y = ctx.src_y as usize;
+    let spp = check_min_spp(ctx.effective_spp, 1)?;
     let has_alpha = spp >= 2 && ctx.meta.alpha != AlphaKind::None;
+    let a_plane = resolve_gray_alpha_plane(planes, has_alpha);
+    let src_stride = checked_src_stride(&rect)?;
+
+    // Upstream PickSeparateCase handles 8/16-bit separate grayscale via putRGBseparate*
+    // on `(p0, p0, p0, pa)` with NO MINISWHITE inversion.
+    if ctx.meta.mode == RgbaDecodeMode::LibTiff {
+        if !matches!(bps, 8 | 16) {
+            return Err(TiffError::Unsupported(format!(
+                "Sorry, can not handle separate grayscale image with {bps}-bit samples"
+            )));
+        }
+        let sample_bytes = (bps as usize) / 8;
+        let (row_bytes, need) =
+            checked_byte_row_layout(src_stride, w, h, sample_bytes, sample_bytes)?;
+        check_plane_pair(planes.p0, a_plane, need, has_alpha)?;
+        let effective_alpha = if has_alpha {
+            ctx.meta.alpha
+        } else {
+            AlphaKind::None
+        };
+        return put_rgb_rows(
+            ctx,
+            raster,
+            rect,
+            [planes.p0, planes.p0, planes.p0, a_plane],
+            row_bytes,
+            sample_bytes,
+            effective_alpha,
+        );
+    }
+
+    // Extended mode: full bit-depth support (1, 2, 4, 8, 16, 32) with MINISWHITE inversion.
     let is_white = ctx.effective_photometric == tags::PHOTOMETRIC_MINISWHITE;
-    let ua = ctx.luts.ua_to_aa.as_deref().unwrap_or(&[]);
-
     if bps < 8 {
-        let row_bytes = (src_stride * bps as usize).div_ceil(8);
-        let need = (src_y + h - 1) * row_bytes + ((src_x + w) * bps as usize).div_ceil(8);
-        check_planes(planes, [need, usize::from(has_alpha) * need, 0, 0])?;
-        for row_idx in 0..h {
-            let off = (src_y + row_idx) * row_bytes;
-            let g_row = &planes.p0[off..];
-            let a_row = if has_alpha { &planes.p1[off..] } else { &[] };
-            let dst_row = rect.dst_row_mut(raster, row_idx);
-            for (px, dst) in dst_row.iter_mut().enumerate() {
-                let s = src_x + px;
-                let mut g = scale_subbyte_to_u8(unpack_subbyte_sample(g_row, s, bps as usize), bps);
-                if is_white {
-                    g = 255 - g;
-                }
-                let a = if has_alpha {
-                    scale_subbyte_to_u8(unpack_subbyte_sample(a_row, s, bps as usize), bps)
-                } else {
-                    0xff
-                };
-                *dst = premul_pixel(g, g, g, a, ctx.meta.alpha, ua);
-            }
-        }
-        return Ok(());
+        let bit_off = checked_subbyte_offset(ctx.src_bit_offset, bps)?;
+        let (row_bytes, need) =
+            checked_subbyte_row_layout(src_stride, w, h, bps as usize, 1, bit_off)?;
+        check_plane_pair(planes.p0, a_plane, need, has_alpha)?;
+        return put_gray_subbyte(
+            ctx,
+            raster,
+            rect,
+            planes.p0,
+            has_alpha.then_some(a_plane),
+            row_bytes,
+            bit_off,
+            is_white,
+            ctx.meta.alpha,
+        );
     }
 
+    if !matches!(bps, 8 | 16 | 32) {
+        return Err(TiffError::Unsupported(format!(
+            "Unsupported separate grayscale BitsPerSample={bps}"
+        )));
+    }
     let bytes_per_sample = (bps as usize) / 8;
-    let row_bytes = src_stride * bytes_per_sample;
-    let need = (src_y + h - 1) * row_bytes + (src_x + w) * bytes_per_sample;
-    check_planes(planes, [need, usize::from(has_alpha) * need, 0, 0])?;
+    let (row_bytes, need) =
+        checked_byte_row_layout(src_stride, w, h, bytes_per_sample, bytes_per_sample)?;
+    check_plane_pair(planes.p0, a_plane, need, has_alpha)?;
 
-    for row_idx in 0..h {
-        let off = (src_y + row_idx) * row_bytes + src_x * bytes_per_sample;
-        let g_row = &planes.p0[off..];
-        let a_row = if has_alpha { &planes.p1[off..] } else { &[] };
-        let dst_row = rect.dst_row_mut(raster, row_idx);
+    let effective_alpha = if has_alpha {
+        ctx.meta.alpha
+    } else {
+        AlphaKind::None
+    };
 
-        match bps {
-            8 => {
-                let map = ctx.luts.map.as_deref();
-                for (px, dst) in dst_row.iter_mut().enumerate() {
-                    let g = map.map_or(g_row[px], |m| m[g_row[px] as usize]);
+    match bps {
+        8 => {
+            if let Some(m) = ctx.luts.map.as_deref() {
+                check_lut_len(m, 256, "Grayscale Map LUT shorter than 256 entries")?;
+            }
+            let map = ctx.luts.map.as_deref();
+            let ua = require_ua_lut(ctx, effective_alpha)?;
+            for row_idx in 0..h {
+                let off = row_idx * row_bytes;
+                let g_row = &planes.p0[off..];
+                let a_row = if has_alpha { &a_plane[off..] } else { &[] };
+                let dst_row = rect.try_dst_row_mut(raster, row_idx)?;
+                write_rgba_row_with(dst_row, effective_alpha, ua, |px| {
+                    let g = if let Some(m) = map {
+                        m[g_row[px] as usize]
+                    } else if is_white {
+                        255 - g_row[px]
+                    } else {
+                        g_row[px]
+                    };
                     let a = if has_alpha { a_row[px] } else { 0xff };
-                    *dst = premul_pixel(g, g, g, a, ctx.meta.alpha, ua);
-                }
+                    [g, g, g, a]
+                });
             }
-            16 => {
-                let b16 = require_ref(
-                    ctx.luts.bitdepth_16_to_8.as_deref(),
-                    "Missing Bitdepth16To8 LUT",
-                )?;
-                for (px, dst) in dst_row.iter_mut().enumerate() {
-                    let mut g = b16[read_u16_ne(&g_row[px * 2..]) as usize];
-                    if is_white {
-                        g = 255 - g;
-                    }
-                    let a = if has_alpha {
-                        b16[read_u16_ne(&a_row[px * 2..]) as usize]
-                    } else {
-                        0xff
-                    };
-                    *dst = premul_pixel(g, g, g, a, ctx.meta.alpha, ua);
-                }
-            }
-            32 => {
-                let sf = ctx.meta.sampleformat;
-                for (px, dst) in dst_row.iter_mut().enumerate() {
-                    let mut g = sample32_to_u8(&g_row[px * 4..], sf);
-                    if is_white {
-                        g = 255 - g;
-                    }
-                    let a = if has_alpha {
-                        sample32_to_u8(&a_row[px * 4..], sf)
-                    } else {
-                        0xff
-                    };
-                    *dst = premul_pixel(g, g, g, a, ctx.meta.alpha, ua);
-                }
-            }
-            _ => {
-                return Err(TiffError::Unsupported(format!(
-                    "Unsupported separate grayscale BitsPerSample={bps}"
-                )));
-            }
+            Ok(())
         }
+        16 => {
+            let b16 = require_b16_lut(ctx)?;
+            let ua = require_ua_lut(ctx, effective_alpha)?;
+            for row_idx in 0..h {
+                let off = row_idx * row_bytes;
+                let g_row = &planes.p0[off..];
+                let a_row = if has_alpha { &a_plane[off..] } else { &[] };
+                let dst_row = rect.try_dst_row_mut(raster, row_idx)?;
+                write_rgba_row_with(dst_row, effective_alpha, ua, |px| {
+                    let si = px * 2;
+                    let mut g = b16[read_u16_ne(&g_row[si..]) as usize];
+                    if is_white {
+                        g = 255 - g;
+                    }
+                    let a = if has_alpha {
+                        b16[read_u16_ne(&a_row[si..]) as usize]
+                    } else {
+                        0xff
+                    };
+                    [g, g, g, a]
+                });
+            }
+            Ok(())
+        }
+        _ => put_gray_32(
+            ctx,
+            raster,
+            rect,
+            planes.p0,
+            has_alpha.then_some(a_plane),
+            row_bytes,
+            4,
+            is_white,
+            effective_alpha,
+        ),
     }
-    Ok(())
 }
 
 fn put_rgb_separate(
@@ -161,101 +219,52 @@ fn put_rgb_separate(
     let w = rect.w as usize;
     let h = rect.h as usize;
     let bps = ctx.effective_bps;
-    let spp = ctx.effective_spp as usize;
-    let src_stride = ctx.src_stride_pixels as usize;
-    let src_x = ctx.src_x as usize;
-    let src_y = ctx.src_y as usize;
+    let spp = check_min_spp(ctx.effective_spp, 3)?;
     let has_alpha = spp >= 4 && ctx.meta.alpha != AlphaKind::None;
-    let ua = ctx.luts.ua_to_aa.as_deref().unwrap_or(&[]);
+    let src_stride = checked_src_stride(&rect)?;
 
     if bps < 8 {
-        let row_bytes = (src_stride * bps as usize).div_ceil(8);
-        let need = (src_y + h - 1) * row_bytes + ((src_x + w) * bps as usize).div_ceil(8);
+        let bit_off = checked_subbyte_offset(ctx.src_bit_offset, bps)?;
+        let bps_usize = bps as usize;
+        let (row_bytes, need) =
+            checked_subbyte_row_layout(src_stride, w, h, bps_usize, 1, bit_off)?;
         check_planes(planes, [need, need, need, usize::from(has_alpha) * need])?;
-        for row_idx in 0..h {
-            let off = (src_y + row_idx) * row_bytes;
-            let r_row = &planes.p0[off..];
-            let g_row = &planes.p1[off..];
-            let b_row = &planes.p2[off..];
-            let a_row = if has_alpha { &planes.p3[off..] } else { &[] };
-            let dst_row = rect.dst_row_mut(raster, row_idx);
-            for (px, dst) in dst_row.iter_mut().enumerate() {
-                let s = src_x + px;
-                let r = scale_subbyte_to_u8(unpack_subbyte_sample(r_row, s, bps as usize), bps);
-                let g = scale_subbyte_to_u8(unpack_subbyte_sample(g_row, s, bps as usize), bps);
-                let b = scale_subbyte_to_u8(unpack_subbyte_sample(b_row, s, bps as usize), bps);
-                let a = if has_alpha {
-                    scale_subbyte_to_u8(unpack_subbyte_sample(a_row, s, bps as usize), bps)
-                } else {
-                    0xff
-                };
-                *dst = premul_pixel(r, g, b, a, ctx.meta.alpha, ua);
-            }
-        }
-        return Ok(());
+        return put_rgb_subbyte(
+            ctx,
+            raster,
+            rect,
+            [planes.p0, planes.p1, planes.p2, planes.p3],
+            [bit_off; 4],
+            bps_usize,
+            row_bytes,
+            has_alpha,
+            ctx.meta.alpha,
+        );
     }
 
+    if !matches!(bps, 8 | 16 | 32) {
+        return Err(TiffError::Unsupported(format!(
+            "Unsupported separate RGB BitsPerSample={bps}"
+        )));
+    }
     let bytes_per_sample = (bps as usize) / 8;
-    let row_bytes = src_stride * bytes_per_sample;
-    let need = (src_y + h - 1) * row_bytes + (src_x + w) * bytes_per_sample;
+    let (row_bytes, need) =
+        checked_byte_row_layout(src_stride, w, h, bytes_per_sample, bytes_per_sample)?;
     check_planes(planes, [need, need, need, usize::from(has_alpha) * need])?;
-
-    for row_idx in 0..h {
-        let off = (src_y + row_idx) * row_bytes + src_x * bytes_per_sample;
-        let r_row = &planes.p0[off..];
-        let g_row = &planes.p1[off..];
-        let b_row = &planes.p2[off..];
-        let a_row = if has_alpha { &planes.p3[off..] } else { &[] };
-        let dst_row = rect.dst_row_mut(raster, row_idx);
-
-        match bps {
-            8 => {
-                for (px, dst) in dst_row.iter_mut().enumerate() {
-                    let a = if has_alpha { a_row[px] } else { 0xff };
-                    *dst = premul_pixel(r_row[px], g_row[px], b_row[px], a, ctx.meta.alpha, ua);
-                }
-            }
-            16 => {
-                let b16 = require_ref(
-                    ctx.luts.bitdepth_16_to_8.as_deref(),
-                    "Missing Bitdepth16To8 LUT",
-                )?;
-                for (px, dst) in dst_row.iter_mut().enumerate() {
-                    let si = px * 2;
-                    let r = b16[read_u16_ne(&r_row[si..]) as usize];
-                    let g = b16[read_u16_ne(&g_row[si..]) as usize];
-                    let b = b16[read_u16_ne(&b_row[si..]) as usize];
-                    let a = if has_alpha {
-                        b16[read_u16_ne(&a_row[si..]) as usize]
-                    } else {
-                        0xff
-                    };
-                    *dst = premul_pixel(r, g, b, a, ctx.meta.alpha, ua);
-                }
-            }
-            32 => {
-                let sf = ctx.meta.sampleformat;
-                for (px, dst) in dst_row.iter_mut().enumerate() {
-                    let si = px * 4;
-                    let r = sample32_to_u8(&r_row[si..], sf);
-                    let g = sample32_to_u8(&g_row[si..], sf);
-                    let b = sample32_to_u8(&b_row[si..], sf);
-                    let a = if has_alpha {
-                        sample32_to_u8(&a_row[si..], sf)
-                    } else {
-                        0xff
-                    };
-                    *dst = premul_pixel(r, g, b, a, ctx.meta.alpha, ua);
-                }
-            }
-            _ => {
-                return Err(TiffError::Unsupported(format!(
-                    "Unsupported separate RGB BitsPerSample={bps}"
-                )));
-            }
-        }
-    }
-    Ok(())
+    let effective_alpha = if has_alpha {
+        ctx.meta.alpha
+    } else {
+        AlphaKind::None
+    };
+    put_rgb_rows(
+        ctx,
+        raster,
+        rect,
+        [planes.p0, planes.p1, planes.p2, planes.p3],
+        row_bytes,
+        bytes_per_sample,
+        effective_alpha,
+    )
 }
 
 fn put_cmyk_separate(
@@ -267,55 +276,25 @@ fn put_cmyk_separate(
     let w = rect.w as usize;
     let h = rect.h as usize;
     let bps = ctx.effective_bps;
-    let src_stride = ctx.src_stride_pixels as usize;
-    let src_x = ctx.src_x as usize;
-    let src_y = ctx.src_y as usize;
-    let bytes_per_sample = (bps as usize) / 8;
-    let row_bytes = src_stride * bytes_per_sample;
-    let need = (src_y + h - 1) * row_bytes + (src_x + w) * bytes_per_sample;
-    check_planes(planes, [need, need, need, need])?;
-
-    let extended = ctx.meta.mode == RgbaDecodeMode::Extended;
-    for row_idx in 0..h {
-        let off = (src_y + row_idx) * row_bytes + src_x * bytes_per_sample;
-        let c_row = &planes.p0[off..];
-        let m_row = &planes.p1[off..];
-        let y_row = &planes.p2[off..];
-        let k_row = &planes.p3[off..];
-        let dst_row = rect.dst_row_mut(raster, row_idx);
-
-        match bps {
-            8 => {
-                for (px, dst) in dst_row.iter_mut().enumerate() {
-                    let c = scale_dot_range_u8(c_row[px], ctx.meta.dot_range, extended);
-                    let m = scale_dot_range_u8(m_row[px], ctx.meta.dot_range, extended);
-                    let y = scale_dot_range_u8(y_row[px], ctx.meta.dot_range, extended);
-                    let k = scale_dot_range_u8(k_row[px], ctx.meta.dot_range, extended);
-                    *dst = cmyk_to_abgr(c, m, y, k);
-                }
-            }
-            16 => {
-                let b16 = require_ref(
-                    ctx.luts.bitdepth_16_to_8.as_deref(),
-                    "Missing Bitdepth16To8 LUT",
-                )?;
-                for (px, dst) in dst_row.iter_mut().enumerate() {
-                    let si = px * 2;
-                    let c = scale_dot_range_u16(read_u16_ne(&c_row[si..]), ctx.meta.dot_range, b16);
-                    let m = scale_dot_range_u16(read_u16_ne(&m_row[si..]), ctx.meta.dot_range, b16);
-                    let y = scale_dot_range_u16(read_u16_ne(&y_row[si..]), ctx.meta.dot_range, b16);
-                    let k = scale_dot_range_u16(read_u16_ne(&k_row[si..]), ctx.meta.dot_range, b16);
-                    *dst = cmyk_to_abgr(c, m, y, k);
-                }
-            }
-            _ => {
-                return Err(TiffError::Unsupported(format!(
-                    "Unsupported separate CMYK BitsPerSample={bps}"
-                )));
-            }
-        }
+    check_min_spp(ctx.effective_spp, 4)?;
+    if !matches!(bps, 8 | 16) {
+        return Err(TiffError::Unsupported(format!(
+            "Unsupported separate CMYK BitsPerSample={bps}"
+        )));
     }
-    Ok(())
+    let bytes_per_sample = (bps as usize) / 8;
+    let src_stride = checked_src_stride(&rect)?;
+    let (row_bytes, need) =
+        checked_byte_row_layout(src_stride, w, h, bytes_per_sample, bytes_per_sample)?;
+    check_planes(planes, [need, need, need, need])?;
+    put_cmyk_rows(
+        ctx,
+        raster,
+        rect,
+        [planes.p0, planes.p1, planes.p2, planes.p3],
+        row_bytes,
+        bytes_per_sample,
+    )
 }
 
 fn put_ycbcr_separate(
@@ -324,33 +303,49 @@ fn put_ycbcr_separate(
     rect: PutRect,
     planes: SeparatePlanes<'_>,
 ) -> TiffResult<()> {
+    let (h_sub, v_sub, x_off, y_off) = check_ycbcr_params(ctx)?;
     let w = rect.w as usize;
     let h = rect.h as usize;
-    let src_stride = ctx.src_stride_pixels as usize;
-    let [hs, vs] = ctx.meta.ycbcr_subsampling;
-    let h_sub = hs as usize;
-    let v_sub = vs as usize;
-    let x_start = ctx.src_x as usize;
-    let y_start = ctx.src_y as usize;
 
-    let need_y = (y_start + h - 1) * src_stride + x_start + w;
-    let c_stride = src_stride.div_ceil(h_sub);
-    let need_c = ((y_start + h - 1) / v_sub) * c_stride + ((x_start + w - 1) / h_sub) + 1;
+    let y_stride = checked_src_stride(&rect)?;
+    let (_, need_y) = checked_byte_row_layout(y_stride, w, h, 1, 1)?;
+    let c_stride = checked_add(y_stride, h_sub - 1)? / h_sub;
+    let max_cy = checked_add(y_off, h - 1)? / v_sub;
+    let max_cx = checked_add(x_off, w - 1)? / h_sub;
+    let need_c = checked_add(checked_mul(max_cy, c_stride)?, checked_add(max_cx, 1)?)?;
     check_planes(planes, [need_y, need_c, need_c, 0])?;
 
     let conv = require_ref(ctx.luts.ycbcr_to_rgb.as_deref(), "Missing YCbCrToRgb converter")?;
 
     for row_idx in 0..h {
-        let y_row = &planes.p0[(y_start + row_idx) * src_stride..];
-        let c_row_off = ((y_start + row_idx) / v_sub) * c_stride;
+        let y_row = &planes.p0[row_idx * y_stride..];
+        let c_row_off = ((y_off + row_idx) / v_sub) * c_stride;
         let cb_row = &planes.p1[c_row_off..];
         let cr_row = &planes.p2[c_row_off..];
-        let dst_row = rect.dst_row_mut(raster, row_idx);
-        for (px, dst) in dst_row.iter_mut().enumerate() {
-            let sx = x_start + px;
-            let cx = sx / h_sub;
-            let [r, g, b] = conv.ycbcr8_to_rgb8(y_row[sx], cb_row[cx], cr_row[cx]);
-            *dst = rgba_pack(r, g, b, 0xff);
+        let dst_row = rect.try_dst_row_mut(raster, row_idx)?;
+        let mut px = 0usize;
+        let mut cx = 0usize;
+        if x_off > 0 {
+            let take = (h_sub - x_off).min(w);
+            let cb = cb_row[0];
+            let cr = cr_row[0];
+            for k in 0..take {
+                let [r, g, b] = conv.ycbcr8_to_rgb8(y_row[k], cb, cr);
+                dst_row[k] = rgba_pack(r, g, b, 0xff);
+            }
+            px = take;
+            cx = 1;
+        }
+        while px < w {
+            let cb = cb_row[cx];
+            let cr = cr_row[cx];
+            let take = h_sub.min(w - px);
+            for k in 0..take {
+                let [r, g, b] = conv.ycbcr8_to_rgb8(y_row[px + k], cb, cr);
+                dst_row[px + k] = rgba_pack(r, g, b, 0xff);
+            }
+            px += take;
+            cx += 1;
         }
     }
     Ok(())
@@ -365,49 +360,25 @@ fn put_cielab_separate(
     let w = rect.w as usize;
     let h = rect.h as usize;
     let bps = ctx.effective_bps;
-    let src_stride = ctx.src_stride_pixels as usize;
-    let src_x = ctx.src_x as usize;
-    let src_y = ctx.src_y as usize;
-    let bytes_per_sample = (bps as usize) / 8;
-    let row_bytes = src_stride * bytes_per_sample;
-    let need = (src_y + h - 1) * row_bytes + (src_x + w) * bytes_per_sample;
-    check_planes(planes, [need, need, need, 0])?;
-
-    let conv = require_ref(
-        ctx.luts.cielab_to_rgb.as_deref(),
-        "Missing CieLabToRgb converter",
-    )?;
-
-    for row_idx in 0..h {
-        let off = (src_y + row_idx) * row_bytes + src_x * bytes_per_sample;
-        let l_row = &planes.p0[off..];
-        let a_row = &planes.p1[off..];
-        let b_row = &planes.p2[off..];
-        let dst_row = rect.dst_row_mut(raster, row_idx);
-        for (px, dst) in dst_row.iter_mut().enumerate() {
-            let (x, y, z) = if bps == 8 {
-                let l = l_row[px] as u32;
-                let a = lab8_sample_to_signed(a_row[px], ctx.effective_photometric);
-                let b = lab8_sample_to_signed(b_row[px], ctx.effective_photometric);
-                conv.cielab_to_xyz(l, a, b)
-            } else {
-                let si = px * 2;
-                let l = read_u16_ne(&l_row[si..]) as u32;
-                let a = lab16_sample_to_signed(
-                    read_u16_ne(&a_row[si..]),
-                    ctx.effective_photometric,
-                );
-                let b = lab16_sample_to_signed(
-                    read_u16_ne(&b_row[si..]),
-                    ctx.effective_photometric,
-                );
-                conv.cielab16_to_xyz(l, a, b)
-            };
-            let (r, g, b) = conv.xyz_to_rgb(x, y, z);
-            *dst = rgba_pack(r as u8, g as u8, b as u8, 0xff);
-        }
+    check_min_spp(ctx.effective_spp, 3)?;
+    if !matches!(bps, 8 | 16) {
+        return Err(TiffError::Unsupported(format!(
+            "Unsupported separate CIE L*a*b* BitsPerSample={bps}"
+        )));
     }
-    Ok(())
+    let bytes_per_sample = (bps as usize) / 8;
+    let src_stride = checked_src_stride(&rect)?;
+    let (row_bytes, need) =
+        checked_byte_row_layout(src_stride, w, h, bytes_per_sample, bytes_per_sample)?;
+    check_planes(planes, [need, need, need, 0])?;
+    put_cielab_rows(
+        ctx,
+        raster,
+        rect,
+        [planes.p0, planes.p1, planes.p2],
+        row_bytes,
+        bytes_per_sample,
+    )
 }
 
 /// Default [`crate::RgbaPutSink::put_separate`] implementation.

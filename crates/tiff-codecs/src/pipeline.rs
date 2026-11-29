@@ -381,6 +381,16 @@ impl TiffPipeline {
         &self.registry
     }
 
+    /// Returns a shared reference to the live cumulative [`AllocTracker`].
+    pub const fn tracker(&self) -> &AllocTracker {
+        self.doc.tracker()
+    }
+
+    /// Returns a mutable reference to the live cumulative [`AllocTracker`].
+    pub fn tracker_mut(&mut self) -> &mut AllocTracker {
+        self.doc.tracker_mut()
+    }
+
     /// Returns the active [`CompressionBombGuard`].
     pub const fn bomb_guard(&self) -> CompressionBombGuard {
         self.guard

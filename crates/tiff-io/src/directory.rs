@@ -1467,6 +1467,17 @@ impl TiffDocument {
         self.encode_dirty = dirty;
     }
 
+    /// Sets the current directory's dirty flag (and clears `non_strile_dirty` / `strile_dirty`
+    /// when `dirty` is `false`) so temporary format toggles can restore a clean directory state
+    /// on `"r+"` handles.
+    pub fn set_dir_dirty(&mut self, dirty: bool) {
+        self.current_dir.dirty = dirty;
+        if !dirty {
+            self.current_dir.non_strile_dirty = false;
+            self.current_dir.strile_dirty = false;
+        }
+    }
+
     /// Returns `true` when `set_directory` must resolve from header `first_dir_offset` / main chain.
     pub const fn force_absolute_dir_lookup(&self) -> bool {
         self.force_absolute_dir_lookup

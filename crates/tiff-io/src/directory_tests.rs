@@ -4836,3 +4836,58 @@ fn test_validate_post_read_ojpeg_fixups_and_interchange_fallback() {
     .is_err());
 }
 
+#[test]
+fn test_set_dir_dirty_restores_clean_state_in_r_plus() {
+    struct SharedBufIo(Arc<Mutex<MemoryIo>>);
+    impl TiffIo for SharedBufIo {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> TiffResult<usize> {
+            self.0.lock().unwrap().read_at(offset, buf)
+        }
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> TiffResult<usize> {
+            self.0.lock().unwrap().write_at(offset, buf)
+        }
+        fn size(&mut self) -> TiffResult<u64> {
+            self.0.lock().unwrap().size()
+        }
+        fn flush(&mut self) -> TiffResult<()> {
+            self.0.lock().unwrap().flush()
+        }
+        fn seek_end(&mut self) -> TiffResult<u64> {
+            self.0.lock().unwrap().seek_end()
+        }
+    }
+
+    let wbuf = Arc::new(Mutex::new(MemoryIo::new("rplus_dirty")));
+    let mut wdoc = TiffDocument::open(Box::new(SharedBufIo(Arc::clone(&wbuf))), "wl").unwrap();
+    wdoc.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![4])).unwrap();
+    wdoc.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![4])).unwrap();
+    wdoc.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![16])).unwrap();
+    wdoc.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![1])).unwrap();
+    wdoc.set_field(TIFFTAG_STRIPOFFSETS, TagValue::Long(vec![200])).unwrap();
+    wdoc.set_field(TIFFTAG_STRIPBYTECOUNTS, TagValue::Long(vec![32])).unwrap();
+    wdoc.write_directory().unwrap();
+    let original_bytes = wbuf.lock().unwrap().as_slice().to_vec();
+
+    let rbuf = Arc::new(Mutex::new(MemoryIo::from_vec(original_bytes.clone(), "rplus_dirty")));
+    let mut rdoc = TiffDocument::open(Box::new(SharedBufIo(Arc::clone(&rbuf))), "r+").unwrap();
+    assert!(!rdoc.current_dir().is_dirty());
+    assert!(!rdoc.current_dir().is_non_strile_dirty());
+
+    rdoc.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8])).unwrap();
+    assert!(rdoc.current_dir().is_dirty());
+    assert!(rdoc.current_dir().is_non_strile_dirty());
+
+    rdoc.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![16])).unwrap();
+    rdoc.set_dir_dirty(false);
+    assert!(!rdoc.current_dir().is_dirty());
+    assert!(!rdoc.current_dir().is_non_strile_dirty());
+    assert!(!rdoc.current_dir().is_strile_dirty());
+    rdoc.flush().unwrap();
+    let after_bytes = rbuf.lock().unwrap().as_slice().to_vec();
+    assert_eq!(after_bytes, original_bytes);
+
+    let mut rdoc2 = TiffDocument::open(mem_io_with_bytes(original_bytes), "r+").unwrap();
+    rdoc2.set_dir_dirty(true);
+    assert!(rdoc2.current_dir().is_dirty());
+}
+

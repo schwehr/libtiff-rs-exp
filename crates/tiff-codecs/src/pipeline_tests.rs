@@ -4158,3 +4158,31 @@ fn test_wave3d_pipeline_remaining_branches() {
         .unwrap();
 }
 
+#[test]
+fn test_pipeline_tracker_shares_cumulative_doc_budget() {
+    let opts = OpenOptions::new()
+        .with_max_single_mem_alloc(1024)
+        .with_max_cumulated_mem_alloc(1536);
+    let mut pipe = TiffPipeline::open_with_options(
+        mem_io_rw(Vec::new()),
+        "wl",
+        opts,
+        Arc::new(NoopDiagnosticHandler),
+        CodecRegistry::new(),
+    )
+    .unwrap();
+    let baseline = pipe.tracker().current_cumulated();
+    assert_eq!(pipe.tracker().max_cumulated(), 1536);
+
+    let first = pipe.tracker_mut().alloc_bytes(900, "test_first").unwrap();
+    assert_eq!(pipe.tracker().current_cumulated(), baseline + 900);
+    // Second 900-byte allocation shares the cumulative doc budget and must fail.
+    assert!(pipe.tracker_mut().alloc_bytes(900, "test_second").is_err());
+
+    pipe.tracker_mut().free_vec_bytes(first);
+    assert_eq!(pipe.tracker().current_cumulated(), baseline);
+    let second = pipe.tracker_mut().alloc_bytes(900, "test_second").unwrap();
+    pipe.tracker_mut().free_vec_bytes(second);
+    assert_eq!(pipe.tracker().current_cumulated(), baseline);
+}
+
