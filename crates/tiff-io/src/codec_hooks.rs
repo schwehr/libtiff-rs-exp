@@ -27,12 +27,14 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use tiff_core::error::TiffResult;
+use tiff_core::alloc::AllocTracker;
+use tiff_core::error::{Diagnostic, TiffError, TiffResult};
 use tiff_core::tags::{
     COMPRESSION_NONE, FILLORDER_MSB2LSB, PHOTOMETRIC_MINISBLACK, PLANARCONFIG_CONTIG,
     PREDICTOR_NONE, SAMPLEFORMAT_UINT,
 };
 
+use crate::field::FieldDescriptor;
 use crate::geometry::ImageGeometry;
 
 #[cfg(test)]
@@ -40,8 +42,6 @@ use crate::geometry::ImageGeometry;
 mod codec_hooks_tests;
 
 /// Lightweight owned value passed across [`CodecHooks`] tag setters and getters.
-///
-/// Kept independent of `tag_value.rs` so `tiff-io` submodules remain cleanly layered.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CodecFieldVal {
     /// 16-bit unsigned value.
@@ -54,9 +54,17 @@ pub enum CodecFieldVal {
     U64(u64),
     /// 64-bit IEEE floating-point value.
     F64(f64),
+    /// NUL-terminated ASCII byte payload (preserving multi-NUL segments).
+    Ascii(Vec<u8>),
     /// Slice of 16-bit unsigned values.
     U16Slice(Vec<u16>),
-    /// Arbitrary byte payload (e.g. `JPEGTables`, LERC parameters, ICC/custom blobs).
+    /// Slice of 32-bit unsigned values (e.g. `LercParameters`).
+    U32Slice(Vec<u32>),
+    /// Slice of 32-bit IEEE floating-point values.
+    F32Slice(Vec<f32>),
+    /// Slice of 64-bit IEEE floating-point values.
+    F64Slice(Vec<f64>),
+    /// Arbitrary binary byte payload (e.g. `JPEGTables`, ICC/custom blobs).
     Bytes(Vec<u8>),
 }
 
@@ -101,10 +109,51 @@ impl CodecFieldVal {
         }
     }
 
+    /// Returns the inner raw ASCII byte slice if this value is [`Self::Ascii`].
+    pub fn as_ascii(&self) -> Option<&[u8]> {
+        match self {
+            Self::Ascii(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns the first NUL-terminated UTF-8 string if this value is [`Self::Ascii`].
+    pub fn as_str(&self) -> Option<&str> {
+        let Self::Ascii(bytes) = self else {
+            return None;
+        };
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        std::str::from_utf8(&bytes[..end]).ok()
+    }
+
     /// Returns the inner slice if this value is [`Self::U16Slice`].
     pub fn as_u16_slice(&self) -> Option<&[u16]> {
         match self {
             Self::U16Slice(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner slice if this value is [`Self::U32Slice`].
+    pub fn as_u32_slice(&self) -> Option<&[u32]> {
+        match self {
+            Self::U32Slice(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner slice if this value is [`Self::F32Slice`].
+    pub fn as_f32_slice(&self) -> Option<&[f32]> {
+        match self {
+            Self::F32Slice(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner slice if this value is [`Self::F64Slice`].
+    pub fn as_f64_slice(&self) -> Option<&[f64]> {
+        match self {
+            Self::F64Slice(v) => Some(v.as_slice()),
             _ => None,
         }
     }
@@ -166,6 +215,11 @@ pub struct CodecDirSnapshot {
     pub is_big_tiff: bool,
     /// `true` if the stream is opened in a read-capable inspection mode.
     pub read_mode: bool,
+    /// `true` when the active codec upsamples subsampled chroma output (e.g. `JPEGCOLORMODE_RGB`).
+    ///
+    /// When set, [`Self::upsampled_scanline_size64`] and [`ImageGeometry::scanline_size64_upsampled`]
+    /// compute the unpacked RGB scanline byte width instead of the packed YCbCr width.
+    pub is_upsampled: bool,
     /// Precomputed scanline size in bytes (`0` if unavailable).
     pub scanline_size: u64,
     /// Precomputed nominal strip size in bytes (`0` if unavailable).
@@ -199,6 +253,7 @@ impl Default for CodecDirSnapshot {
             is_big_endian: false,
             is_big_tiff: false,
             read_mode: true,
+            is_upsampled: false,
             scanline_size: 0,
             strip_size: 0,
             tile_size: 0,
@@ -248,6 +303,77 @@ impl CodecDirSnapshot {
             compression: self.compression,
         }
     }
+
+    /// Computes scanline byte size accounting for [`Self::is_upsampled`] (`TIFFScanlineSize64`).
+    ///
+    /// When `is_upsampled` is `true` (e.g. JPEG with `JPEGCOLORMODE_RGB`), returns the upsampled
+    /// sample row size instead of the subsampled YCbCr packed block row size.
+    pub fn upsampled_scanline_size64(&self) -> TiffResult<u64> {
+        self.to_geometry().scanline_size64_upsampled(self.is_upsampled)
+    }
+}
+
+/// Positional stream, strile array, diagnostic, and allocation context supplied to
+/// [`CodecHooks::fixup_tags_with_io`] and [`CodecHooks::setup_decode_with_io`].
+pub trait CodecIoContext {
+    /// Reads up to `buf.len()` raw bytes starting at byte `offset` from the underlying stream.
+    fn read_raw_at(&mut self, offset: u64, buf: &mut [u8]) -> TiffResult<usize>;
+
+    /// Returns the byte offset of strip or tile `index`.
+    fn strile_offset(&mut self, index: u64) -> TiffResult<u64>;
+
+    /// Returns the byte count of strip or tile `index`.
+    fn strile_byte_count(&mut self, index: u64) -> TiffResult<u64>;
+
+    /// Emits a structured warning or error diagnostic (`TIFFWarningExtR` / `TIFFErrorExtR`).
+    fn emit_diagnostic(&self, diag: &Diagnostic);
+
+    /// Returns the live [`AllocTracker`] used to bound codec allocations.
+    fn tracker(&mut self) -> &mut AllocTracker;
+}
+
+/// No-op [`CodecIoContext`] for unit tests and callers without an active I/O stream.
+#[derive(Debug, Default)]
+pub struct NoopCodecIoContext {
+    tracker: AllocTracker,
+}
+
+impl NoopCodecIoContext {
+    /// Creates a [`NoopCodecIoContext`] backed by an unlimited [`AllocTracker`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a [`NoopCodecIoContext`] with an explicit [`AllocTracker`].
+    pub fn with_tracker(tracker: AllocTracker) -> Self {
+        Self { tracker }
+    }
+}
+
+impl CodecIoContext for NoopCodecIoContext {
+    fn read_raw_at(&mut self, _offset: u64, _buf: &mut [u8]) -> TiffResult<usize> {
+        Err(TiffError::Unsupported(
+            "Raw stream read is unavailable in NoopCodecIoContext".into(),
+        ))
+    }
+
+    fn strile_offset(&mut self, _index: u64) -> TiffResult<u64> {
+        Err(TiffError::Unsupported(
+            "Strile offset lookup is unavailable in NoopCodecIoContext".into(),
+        ))
+    }
+
+    fn strile_byte_count(&mut self, _index: u64) -> TiffResult<u64> {
+        Err(TiffError::Unsupported(
+            "Strile byte count lookup is unavailable in NoopCodecIoContext".into(),
+        ))
+    }
+
+    fn emit_diagnostic(&self, _diag: &Diagnostic) {}
+
+    fn tracker(&mut self) -> &mut AllocTracker {
+        &mut self.tracker
+    }
 }
 
 /// Descriptive metadata for a compression codec (`TIFFCodec` equivalent).
@@ -274,6 +400,17 @@ pub trait CodecHooks: Send {
         Ok(())
     }
 
+    /// Prepares codec state for decoding with raw stream/strile access (used e.g. by OJPEG/JPEG).
+    ///
+    /// Default implementation delegates to [`Self::setup_decode`].
+    fn setup_decode_with_io(
+        &mut self,
+        dir: &CodecDirSnapshot,
+        _io: &mut dyn CodecIoContext,
+    ) -> TiffResult<()> {
+        self.setup_decode(dir)
+    }
+
     /// Prepares codec state for encoding (`tif_setupencode`).
     fn setup_encode(&mut self, _dir: &CodecDirSnapshot) -> TiffResult<()> {
         Ok(())
@@ -282,6 +419,18 @@ pub trait CodecHooks: Send {
     /// Applies codec-specific tag fixups after reading or before writing (`tif_fixuptags`).
     fn fixup_tags(&mut self, _dir: &mut CodecDirSnapshot) -> TiffResult<()> {
         Ok(())
+    }
+
+    /// Applies codec-specific tag fixups with raw stream/strile access (used e.g. to inspect
+    /// JPEG SOF subsampling or OJPEG tables before decoding).
+    ///
+    /// Default implementation delegates to [`Self::fixup_tags`].
+    fn fixup_tags_with_io(
+        &mut self,
+        dir: &mut CodecDirSnapshot,
+        _io: &mut dyn CodecIoContext,
+    ) -> TiffResult<()> {
+        self.fixup_tags(dir)
     }
 
     /// Sets a codec-owned tag or pseudo-tag; returns `Ok(true)` if handled by the codec.
@@ -312,12 +461,27 @@ pub trait CodecHooks: Send {
     /// Releases codec scratch state on directory reset or close (`tif_cleanup`).
     fn cleanup(&mut self) {}
 
-    /// Computes codec-preferred default `RowsPerStrip` (`tif_defstripsize`).
+    /// Computes codec-preferred default `RowsPerStrip` from parent nominal value `s` (`tif_defstripsize`).
+    ///
+    /// Codecs such as JPEG override this to round `s` to MCU vertical alignment (`8 * v_sampling`).
     fn default_strip_size(&self, s: u32) -> u32 {
         s
     }
 
-    /// Returns `true` if the codec upsamples subsampled output (e.g. JPEG `JPEGCOLORMODE_RGB`).
+    /// Computes codec-preferred default tile dimensions from parent nominal `(w, l)` (`tif_deftilesize`).
+    ///
+    /// Codecs such as JPEG override this to align tile dimensions to MCU block multiples.
+    fn default_tile_size(&self, w: u32, l: u32) -> (u32, u32) {
+        (w, l)
+    }
+
+    /// Returns codec-specific field descriptors merged when this scheme becomes active.
+    fn codec_fields(&self) -> &'static [FieldDescriptor] {
+        &[]
+    }
+
+    /// Returns `true` if the codec upsamples subsampled output (e.g. JPEG `JPEGCOLORMODE_RGB`),
+    /// causing scanline/strip/tile sizes to reflect unpacked RGB bytes (`TIFFIsUpSampled`).
     fn is_upsampled(&self) -> bool {
         false
     }
@@ -345,6 +509,66 @@ pub trait CodecFactory: Send + Sync {
     fn is_configured(&self, scheme: u16) -> bool {
         self.find_codec(scheme)
             .is_some_and(|info| info.is_configured)
+    }
+}
+
+/// Fail-closed [`CodecHooks`] for unconfigured or unknown compression schemes (`_TIFFNoCodec` /
+/// `NotConfigured` equivalent).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotConfiguredCodecHooks {
+    scheme: u16,
+    name: Cow<'static, str>,
+}
+
+impl NotConfiguredCodecHooks {
+    /// Creates a [`NotConfiguredCodecHooks`] labeled with `scheme` and `name`.
+    pub fn new(scheme: u16, name: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            scheme,
+            name: name.into(),
+        }
+    }
+
+    fn not_configured_err(&self) -> TiffError {
+        TiffError::Unsupported(format!("{} compression support is not configured", self.name))
+    }
+}
+
+impl CodecHooks for NotConfiguredCodecHooks {
+    fn scheme(&self) -> u16 {
+        self.scheme
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn setup_decode(&mut self, _dir: &CodecDirSnapshot) -> TiffResult<()> {
+        Err(self.not_configured_err())
+    }
+
+    fn setup_encode(&mut self, _dir: &CodecDirSnapshot) -> TiffResult<()> {
+        Err(self.not_configured_err())
+    }
+
+    fn fixup_tags(&mut self, _dir: &mut CodecDirSnapshot) -> TiffResult<()> {
+        Err(self.not_configured_err())
+    }
+
+    fn pre_encode(&mut self, _sample: u16, _dir: &CodecDirSnapshot) -> TiffResult<()> {
+        Err(self.not_configured_err())
+    }
+
+    fn post_encode(&mut self) -> TiffResult<()> {
+        Err(self.not_configured_err())
+    }
+
+    fn can_encode(&self) -> bool {
+        false
+    }
+
+    fn can_decode(&self) -> bool {
+        false
     }
 }
 

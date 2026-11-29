@@ -23,13 +23,21 @@
  */
 
 use super::*;
-use tiff_core::tags::{COMPRESSION_JPEG, COMPRESSION_LZW, TIFFTAG_JPEGQUALITY};
+use tiff_core::alloc::OpenOptions;
+use tiff_core::tags::{
+    COMPRESSION_JBIG, COMPRESSION_JPEG, COMPRESSION_LZW, PHOTOMETRIC_YCBCR, TIFFTAG_JPEGQUALITY,
+};
 
 #[test]
 fn test_codec_field_val_accessors() {
     let v16 = CodecFieldVal::U16(8);
     assert_eq!(v16.as_u16(), Some(8));
     assert_eq!(v16.as_u32(), None);
+    assert_eq!(v16.as_ascii(), None);
+    assert_eq!(v16.as_str(), None);
+    assert_eq!(v16.as_u32_slice(), None);
+    assert_eq!(v16.as_f32_slice(), None);
+    assert_eq!(v16.as_f64_slice(), None);
 
     let v32 = CodecFieldVal::U32(1024);
     assert_eq!(v32.as_u32(), Some(1024));
@@ -47,9 +55,30 @@ fn test_codec_field_val_accessors() {
     assert_eq!(vf64.as_f64(), Some(0.25));
     assert_eq!(vf64.as_u16_slice(), None);
 
+    let vascii = CodecFieldVal::Ascii(b"libtiff\0extra\0".to_vec());
+    assert_eq!(vascii.as_ascii(), Some(&b"libtiff\0extra\0"[..]));
+    assert_eq!(vascii.as_str(), Some("libtiff"));
+    assert_eq!(vascii.as_bytes(), None);
+    assert_eq!(
+        CodecFieldVal::Ascii(vec![0xff, 0x00]).as_str(),
+        None
+    );
+
     let vs16 = CodecFieldVal::U16Slice(vec![2, 2]);
     assert_eq!(vs16.as_u16_slice(), Some(&[2, 2][..]));
     assert_eq!(vs16.as_f64(), None);
+
+    let vs32 = CodecFieldVal::U32Slice(vec![4, 1, 0]);
+    assert_eq!(vs32.as_u32_slice(), Some(&[4, 1, 0][..]));
+    assert_eq!(vs32.as_u16_slice(), None);
+
+    let vsf32 = CodecFieldVal::F32Slice(vec![1.5, -2.25]);
+    assert_eq!(vsf32.as_f32_slice(), Some(&[1.5_f32, -2.25][..]));
+    assert_eq!(vsf32.as_f64_slice(), None);
+
+    let vsf64 = CodecFieldVal::F64Slice(vec![0.125, 3.5]);
+    assert_eq!(vsf64.as_f64_slice(), Some(&[0.125_f64, 3.5][..]));
+    assert_eq!(vsf64.as_f32_slice(), None);
 
     let vbytes = CodecFieldVal::Bytes(vec![0xFF, 0xD8]);
     assert_eq!(vbytes.as_bytes(), Some(&[0xFF, 0xD8][..]));
@@ -58,7 +87,7 @@ fn test_codec_field_val_accessors() {
 }
 
 #[test]
-fn test_codec_dir_snapshot_geometry_roundtrip() {
+fn test_codec_dir_snapshot_geometry_and_upsampled_scanline() {
     let geom = ImageGeometry {
         width: 640,
         length: 480,
@@ -67,26 +96,50 @@ fn test_codec_dir_snapshot_geometry_roundtrip() {
         tile_width: 256,
         tile_length: 256,
         compression: COMPRESSION_JPEG,
+        photometric: PHOTOMETRIC_YCBCR,
+        ycbcr_subsampling: [2, 2],
         ..Default::default()
     };
-    let snap = CodecDirSnapshot::from_geometry(&geom);
+    let mut snap = CodecDirSnapshot::from_geometry(&geom);
     assert!(snap.is_tiled);
+    assert!(!snap.is_upsampled);
     assert_eq!(snap.compression, COMPRESSION_JPEG);
     assert_eq!(snap.fill_order, FILLORDER_MSB2LSB);
     assert_eq!(snap.predictor, PREDICTOR_NONE);
     assert_eq!(snap.to_geometry(), geom);
+
+    // Non-upsampled YCbCr [2,2] packed scanline: (640/2) * 6 / 2 = 960
+    assert_eq!(snap.upsampled_scanline_size64().unwrap(), 960);
+    // Upsampled RGB scanline: 640 * 3 = 1920
+    snap.is_upsampled = true;
+    assert_eq!(snap.upsampled_scanline_size64().unwrap(), 1920);
 }
 
 #[test]
-fn test_noop_codec_hooks_and_factory() {
+fn test_noop_codec_hooks_context_and_factory() {
     let mut hooks = NoopCodecHooks::default();
     assert_eq!(hooks.scheme(), COMPRESSION_NONE);
     assert_eq!(hooks.name(), "None");
 
     let mut snap = CodecDirSnapshot::default();
+    let mut noop_ctx = NoopCodecIoContext::new();
+    let mut buf = [0_u8; 4];
+    assert!(noop_ctx.read_raw_at(0, &mut buf).is_err());
+    assert!(noop_ctx.strile_offset(0).is_err());
+    assert!(noop_ctx.strile_byte_count(0).is_err());
+    noop_ctx.emit_diagnostic(&Diagnostic::warning("test", "msg", Vec::new()));
+    assert_eq!(noop_ctx.tracker().max_single(), 0);
+
+    let mut limited_ctx = NoopCodecIoContext::with_tracker(AllocTracker::new(
+        &OpenOptions::new().with_max_single_mem_alloc(64),
+    ));
+    assert_eq!(limited_ctx.tracker().max_single(), 64);
+
     hooks.setup_decode(&snap).unwrap();
+    hooks.setup_decode_with_io(&snap, &mut noop_ctx).unwrap();
     hooks.setup_encode(&snap).unwrap();
     hooks.fixup_tags(&mut snap).unwrap();
+    hooks.fixup_tags_with_io(&mut snap, &mut noop_ctx).unwrap();
     assert!(!hooks
         .vset_field(TIFFTAG_JPEGQUALITY, CodecFieldVal::I32(75))
         .unwrap());
@@ -100,6 +153,8 @@ fn test_noop_codec_hooks_and_factory() {
     hooks.post_encode().unwrap();
     hooks.cleanup();
     assert_eq!(hooks.default_strip_size(64), 64);
+    assert_eq!(hooks.default_tile_size(256, 256), (256, 256));
+    assert!(hooks.codec_fields().is_empty());
     assert!(!hooks.is_upsampled());
     assert!(hooks.can_encode());
     assert!(hooks.can_decode());
@@ -112,6 +167,31 @@ fn test_noop_codec_hooks_and_factory() {
     assert!(noop_factory.create_hooks(COMPRESSION_NONE).is_none());
     assert!(noop_factory.find_codec(COMPRESSION_NONE).is_none());
     assert!(!noop_factory.is_configured(COMPRESSION_NONE));
+}
+
+#[test]
+fn test_not_configured_codec_hooks_fail_closed() {
+    let mut hooks = NotConfiguredCodecHooks::new(COMPRESSION_JBIG, "JBIG");
+    assert_eq!(hooks.scheme(), COMPRESSION_JBIG);
+    assert_eq!(hooks.name(), "JBIG");
+    assert!(!hooks.can_encode());
+    assert!(!hooks.can_decode());
+    assert!(hooks.codec_fields().is_empty());
+
+    let mut snap = CodecDirSnapshot::default();
+    let mut ctx = NoopCodecIoContext::new();
+    let expected = "JBIG compression support is not configured";
+    for res in [
+        hooks.setup_decode(&snap),
+        hooks.setup_decode_with_io(&snap, &mut ctx),
+        hooks.setup_encode(&snap),
+        hooks.fixup_tags(&mut snap),
+        hooks.fixup_tags_with_io(&mut snap, &mut ctx),
+        hooks.pre_encode(0, &snap),
+        hooks.post_encode(),
+    ] {
+        assert!(matches!(res, Err(TiffError::Unsupported(ref m)) if m == expected));
+    }
 }
 
 struct MockCodecFactory;

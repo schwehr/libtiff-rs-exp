@@ -596,13 +596,15 @@ fn tag_value_to_codec_val(val: &TagValue, sg_hint: Option<SetGetFieldType>) -> O
         TagValue::Short(v) if v.len() == 1 => Some(CodecFieldVal::U16(v[0])),
         TagValue::Short(v) => Some(CodecFieldVal::U16Slice(v.clone())),
         TagValue::Long(v) | TagValue::Ifd(v) if v.len() == 1 => Some(CodecFieldVal::U32(v[0])),
+        TagValue::Long(v) | TagValue::Ifd(v) => Some(CodecFieldVal::U32Slice(v.clone())),
         TagValue::SLong(v) if v.len() == 1 => Some(CodecFieldVal::I32(v[0])),
         TagValue::Long8(v) | TagValue::Ifd8(v) if v.len() == 1 => Some(CodecFieldVal::U64(v[0])),
         TagValue::Double(v) if v.len() == 1 => Some(CodecFieldVal::F64(v[0])),
+        TagValue::Double(v) => Some(CodecFieldVal::F64Slice(v.clone())),
         TagValue::Float(v) if v.len() == 1 => Some(CodecFieldVal::F64(f64::from(v[0]))),
-        TagValue::Byte(v) | TagValue::Ascii(v) | TagValue::Undefined(v) => {
-            Some(CodecFieldVal::Bytes(v.clone()))
-        }
+        TagValue::Float(v) => Some(CodecFieldVal::F32Slice(v.clone())),
+        TagValue::Ascii(v) => Some(CodecFieldVal::Ascii(v.clone())),
+        TagValue::Byte(v) | TagValue::Undefined(v) => Some(CodecFieldVal::Bytes(v.clone())),
         _ => None,
     }
 }
@@ -615,6 +617,10 @@ fn codec_val_to_tag_value(val: CodecFieldVal) -> TagValue {
         CodecFieldVal::U64(v) => TagValue::Long8(vec![v]),
         CodecFieldVal::F64(v) => TagValue::Double(vec![v]),
         CodecFieldVal::U16Slice(v) => TagValue::Short(v),
+        CodecFieldVal::U32Slice(v) => TagValue::Long(v),
+        CodecFieldVal::F32Slice(v) => TagValue::Float(v),
+        CodecFieldVal::F64Slice(v) => TagValue::Double(v),
+        CodecFieldVal::Ascii(v) => TagValue::Ascii(v),
         CodecFieldVal::Bytes(v) => TagValue::Undefined(v),
     }
 }
@@ -1025,7 +1031,7 @@ impl TiffDocument {
                         field_bit: FIELD_CUSTOM,
                         ok_to_change: true,
                         pass_count: true,
-                        name: format!("Tag {tag}"),
+                        name: std::borrow::Cow::Owned(format!("Tag {tag}")),
                         is_anonymous: true,
                         set_get_type: SetGetFieldType::Undefined,
                         sub_fields: None,

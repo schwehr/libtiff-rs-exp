@@ -805,7 +805,7 @@ fn parse_ifd_entries(
 
         if let Some(desc) = registry.field_with_tag(u32::from(tag)) {
             if !desc.check_type(field_type) {
-                let name = desc.name.clone();
+                let name = desc.name.as_ref().to_owned();
                 diag.emit(&Diagnostic::warning(
                     "TIFFReadDirectory",
                     "Incompatible type for \"%s\"; tag ignored",

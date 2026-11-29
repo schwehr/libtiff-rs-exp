@@ -26,11 +26,12 @@
 //! (`TIFFMergeFieldInfo`), tag extenders (`TIFFSetTagExtender`), anonymous fields, and
 //! `TIFFPrintDirectory`-compatible formatting.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use tiff_core::error::{TiffError, TiffResult};
+use tiff_core::error::{DiagArg, Diagnostic, TiffError, TiffResult};
 use tiff_core::tags::{
     self, TiffDataType, COMPRESSION_ADOBE_DEFLATE, COMPRESSION_CCITTFAX3, COMPRESSION_CCITTFAX4,
     COMPRESSION_CCITTRLE, COMPRESSION_CCITTRLEW, COMPRESSION_DEFLATE, COMPRESSION_JBIG,
@@ -63,6 +64,8 @@ pub const FIELD_COUNT_CUSTOM: i16 = -4;
 
 /// LibTIFF `field_bit` constants matching `tif_dir.h`.
 pub const FIELD_PSEUDO: u16 = 0;
+/// Alias for [`FIELD_PSEUDO`] (`0`): tags ignored when reading/writing IFDs (`tif_dir.h` `FIELD_IGNORE`).
+pub const FIELD_IGNORE: u16 = 0;
 pub const FIELD_IMAGEDIMENSIONS: u16 = 1;
 pub const FIELD_TILEDIMENSIONS: u16 = 2;
 pub const FIELD_RESOLUTION: u16 = 3;
@@ -338,7 +341,7 @@ pub struct FieldDescriptor {
     /// Whether C `TIFFSetField` / `TIFFGetField` passes an explicit count argument.
     pub pass_count: bool,
     /// Human-readable field name (`"Tag <N>"` when anonymous).
-    pub name: String,
+    pub name: Cow<'static, str>,
     /// `true` if synthesized for an unrecognized tag (`_TIFFCreateAnonField`).
     pub is_anonymous: bool,
     /// C varargs `TIFFSetField`/`TIFFGetField` passing convention.
@@ -400,6 +403,12 @@ impl FieldDescriptor {
     #[inline]
     pub fn is_anonymous(&self) -> bool {
         self.is_anonymous
+    }
+
+    /// Returns `true` if this field has `field_bit == FIELD_IGNORE` (`0`).
+    #[inline]
+    pub const fn is_ignored(&self) -> bool {
+        self.field_bit == FIELD_IGNORE
     }
 
     /// Returns the `SetGetFieldType` element size in bytes (`TIFFFieldSetGetSize`).
@@ -479,13 +488,13 @@ const fn is_numeric_type(dt: TiffDataType) -> bool {
 pub struct FieldInfo {
     /// Numeric tag identifier.
     pub tag: u32,
-    /// C `short` read count (`>= 0`, `TIFF_VARIABLE`, `TIFF_SPP`, `TIFF_VARIABLE2`).
+    /// C `short` read count (`>= -3`; `0` allowed only when `field_bit == FIELD_IGNORE`).
     pub read_count: i16,
-    /// C `short` write count (`>= 0`, `TIFF_VARIABLE`, `TIFF_SPP`, `TIFF_VARIABLE2`).
+    /// C `short` write count (`>= -3`; `0` allowed only when `field_bit == FIELD_IGNORE`).
     pub write_count: i16,
-    /// TIFF data type (`TIFF_NOTYPE` is rejected).
+    /// TIFF data type (`TIFF_NOTYPE` maps to [`SetGetFieldType::Undefined`]).
     pub field_type: TiffDataType,
-    /// Directory field bit (`FIELD_CUSTOM` for user tags).
+    /// Directory field bit (`FIELD_CUSTOM` for user tags, `FIELD_IGNORE` for ignored tags).
     pub field_bit: u16,
     /// Whether the field can be changed after initial directory write.
     pub ok_to_change: bool,
@@ -497,13 +506,27 @@ pub struct FieldInfo {
 
 impl FieldInfo {
     /// Converts this [`FieldInfo`] into a [`FieldDescriptor`] matching LibTIFF 4.7.2
-    /// `TIFFMergeFieldInfo` `set_field_type` assignment rules.
+    /// `TIFFMergeFieldInfo` validation and `set_field_type` assignment rules.
     pub fn to_descriptor(&self) -> TiffResult<FieldDescriptor> {
-        if self.field_type == TiffDataType::Notype {
-            return Err(TiffError::invalid_argument(
+        if self.read_count < -3 || self.write_count < -3 {
+            return Err(TiffError::Diagnostic(Diagnostic::error(
                 "TIFFMergeFieldInfo",
-                "Invalid field_type TIFF_NOTYPE in %s",
-            ));
+                "The value of field_readcount %d and field_writecount %d must be greater than or equal to -3.",
+                vec![
+                    DiagArg::I32(i32::from(self.read_count)),
+                    DiagArg::I32(i32::from(self.write_count)),
+                ],
+            )));
+        }
+        if (self.read_count == 0 || self.write_count == 0) && self.field_bit != FIELD_IGNORE {
+            return Err(TiffError::Diagnostic(Diagnostic::error(
+                "TIFFMergeFieldInfo",
+                "The value of field_readcount %d and field_writecount %d may only be zero for field_bit = 0 (i.e. ignored tags).",
+                vec![
+                    DiagArg::I32(i32::from(self.read_count)),
+                    DiagArg::I32(i32::from(self.write_count)),
+                ],
+            )));
         }
         let read_count = FieldCount::from_raw(self.read_count);
         let write_count = FieldCount::from_raw(self.write_count);
@@ -516,7 +539,7 @@ impl FieldInfo {
             field_bit: self.field_bit,
             ok_to_change: self.ok_to_change,
             pass_count: self.pass_count,
-            name: self.name.clone(),
+            name: Cow::Owned(self.name.clone()),
             is_anonymous: false,
             set_get_type,
             sub_fields: None,
@@ -610,9 +633,12 @@ pub fn invoke_tag_extender(registry: &mut FieldRegistry) {
 }
 
 /// Sorted, extensible registry of TIFF [`FieldDescriptor`] definitions (`tif_fields`).
+///
+/// Built-in base tables are cached globally in [`OnceLock`] with copy-on-write (`Arc`) sharing
+/// and `Cow<'static, str>` names so opening a directory allocates zero descriptor strings.
 #[derive(Clone)]
 pub struct FieldRegistry {
-    fields: Vec<FieldDescriptor>,
+    fields: Arc<Vec<FieldDescriptor>>,
     extender: Option<TagExtender>,
 }
 
@@ -634,31 +660,51 @@ impl Default for FieldRegistry {
 impl FieldRegistry {
     /// Creates an empty [`FieldRegistry`].
     pub fn empty() -> Self {
+        static EMPTY_CACHE: OnceLock<Arc<Vec<FieldDescriptor>>> = OnceLock::new();
         Self {
-            fields: Vec::new(),
+            fields: Arc::clone(EMPTY_CACHE.get_or_init(|| Arc::new(Vec::new()))),
             extender: None,
         }
     }
 
     /// Creates a registry populated with standard TIFF 6.0, BigTIFF, GeoTIFF, GDAL, DNG, and
-    /// codec/pseudo-tag descriptors.
+    /// codec/pseudo-tag descriptors (equivalent to [`Self::with_extensions`]).
     pub fn standard() -> Self {
-        Self::from_descriptors(standard_fields())
+        Self::with_extensions()
     }
 
-    /// Creates a registry populated strictly with the 153 built-in LibTIFF 4.7.2 `tiffFields`.
+    /// Creates a registry populated with core TIFF plus GeoTIFF, GDAL, extended DNG, and
+    /// codec/pseudo-tag descriptors (cached via [`OnceLock`]).
+    pub fn with_extensions() -> Self {
+        Self {
+            fields: Arc::clone(cached_with_extensions_arc()),
+            extender: None,
+        }
+    }
+
+    /// Creates a registry populated strictly with the 153 built-in LibTIFF 4.7.2 `tiffFields`
+    /// (cached via [`OnceLock`]; excludes GeoTIFF, GDAL, extended DNG, and codec/pseudo tags).
     pub fn core_tiff() -> Self {
-        Self::from_descriptors(core_tiff_fields())
+        Self {
+            fields: Arc::clone(cached_core_tiff_arc()),
+            extender: None,
+        }
     }
 
     /// Creates a registry populated with the 81 EXIF private directory fields (`_TIFFGetExifFields`).
     pub fn exif() -> Self {
-        Self::from_descriptors(exif_fields())
+        Self {
+            fields: Arc::clone(cached_exif_arc()),
+            extender: None,
+        }
     }
 
     /// Creates a registry populated with the 32 GPS private directory fields (`_TIFFGetGpsFields`).
     pub fn gps() -> Self {
-        Self::from_descriptors(gps_fields())
+        Self {
+            fields: Arc::clone(cached_gps_arc()),
+            extender: None,
+        }
     }
 
     /// Builds a sorted registry from an iterator of [`FieldDescriptor`]s, deduplicating by `tag`.
@@ -669,17 +715,34 @@ impl FieldRegistry {
         reg
     }
 
-    fn insert_descriptors_vec(&mut self, descriptors: Vec<FieldDescriptor>) -> usize {
+    fn insert_descriptors_vec(&mut self, mut descriptors: Vec<FieldDescriptor>) -> usize {
+        if descriptors.is_empty() {
+            return 0;
+        }
+        let fields = Arc::make_mut(&mut self.fields);
+        if fields.is_empty() {
+            descriptors.sort_by_key(|d| d.tag);
+            descriptors.dedup_by_key(|d| d.tag);
+            let added = descriptors.len();
+            *fields = descriptors;
+            return added;
+        }
         let mut added = 0usize;
         for desc in descriptors {
-            let idx = self.fields.partition_point(|f| f.tag < desc.tag);
-            if idx < self.fields.len() && self.fields[idx].tag == desc.tag {
+            let idx = fields.partition_point(|f| f.tag < desc.tag);
+            if idx < fields.len() && fields[idx].tag == desc.tag {
                 continue;
             }
-            self.fields.insert(idx, desc);
+            fields.insert(idx, desc);
             added += 1;
         }
         added
+    }
+
+    /// Merges pre-built [`FieldDescriptor`] entries (such as [`codec_fields_for_scheme`] or
+    /// [`geotiff_and_gdal_fields`]), skipping tags that are already registered.
+    pub fn merge_descriptors(&mut self, descriptors: &[FieldDescriptor]) -> usize {
+        self.insert_descriptors_vec(descriptors.to_vec())
     }
 
     /// Merges custom [`FieldInfo`] entries (`TIFFMergeFieldInfo`), validating all entries before
@@ -722,11 +785,13 @@ impl FieldRegistry {
     /// named `"Tag {tag}"` matching `_TIFFCreateAnonField`.
     pub fn register_anonymous(&mut self, tag: u32, data_type: TiffDataType) -> &FieldDescriptor {
         let start = self.fields.partition_point(|f| f.tag < tag);
-        if start < self.fields.len()
-            && self.fields[start].tag == tag
-            && (data_type == TiffDataType::Notype || self.fields[start].field_type == data_type)
-        {
-            return &self.fields[start];
+        let existing_idx = self.fields[start..]
+            .iter()
+            .take_while(|f| f.tag == tag)
+            .position(|f| data_type == TiffDataType::Notype || f.field_type == data_type)
+            .map(|rel| start + rel);
+        if let Some(idx) = existing_idx {
+            return &self.fields[idx];
         }
         let desc = FieldDescriptor {
             tag,
@@ -736,14 +801,23 @@ impl FieldRegistry {
             field_bit: FIELD_CUSTOM,
             ok_to_change: true,
             pass_count: true,
-            name: format!("Tag {tag}"),
+            name: Cow::Owned(format!("Tag {tag}")),
             is_anonymous: true,
             set_get_type: map_type_by_group(data_type, SetGetGroup::C32),
             sub_fields: None,
         };
-        let insert_at = self.fields.partition_point(|f| f.tag <= tag);
-        self.fields.insert(insert_at, desc);
-        &self.fields[insert_at]
+        let fields = Arc::make_mut(&mut self.fields);
+        let insert_at = fields.partition_point(|f| f.tag <= tag);
+        fields.insert(insert_at, desc);
+        &fields[insert_at]
+    }
+
+    /// Removes all synthesized anonymous field descriptors (`is_anonymous == true`) from the
+    /// registry, matching LibTIFF's per-directory cleanup before reading the next IFD.
+    pub fn clear_anonymous_fields(&mut self) {
+        if self.fields.iter().any(|f| f.is_anonymous) {
+            Arc::make_mut(&mut self.fields).retain(|f| !f.is_anonymous);
+        }
     }
 
     /// Installs a per-registry [`TagExtender`] callback, returning the previous callback.
@@ -831,27 +905,37 @@ macro_rules! fspec_sub {
     };
 }
 
-fn build_descriptors(specs: &[FieldSpec]) -> Vec<FieldDescriptor> {
-    specs
-        .iter()
-        .map(|s| FieldDescriptor {
-            tag: s.tag,
-            read_count: FieldCount::from_raw(s.read),
-            write_count: FieldCount::from_raw(s.write),
-            field_type: s.dt,
-            field_bit: s.bit,
-            ok_to_change: s.ok,
-            pass_count: s.pass,
-            name: s.name.to_owned(),
-            is_anonymous: false,
-            set_get_type: s.sg,
-            sub_fields: match s.sub {
-                SubFieldsKind::None => None,
-                SubFieldsKind::Exif => Some(exif_fields()),
-                SubFieldsKind::Gps => Some(gps_fields()),
-            },
-        })
-        .collect()
+fn spec_to_descriptor(s: &FieldSpec) -> FieldDescriptor {
+    FieldDescriptor {
+        tag: s.tag,
+        read_count: FieldCount::from_raw(s.read),
+        write_count: FieldCount::from_raw(s.write),
+        field_type: s.dt,
+        field_bit: s.bit,
+        ok_to_change: s.ok,
+        pass_count: s.pass,
+        name: Cow::Borrowed(s.name),
+        is_anonymous: false,
+        set_get_type: s.sg,
+        sub_fields: match s.sub {
+            SubFieldsKind::None => None,
+            SubFieldsKind::Exif => Some(exif_fields()),
+            SubFieldsKind::Gps => Some(gps_fields()),
+        },
+    }
+}
+
+fn build_sorted_unique(groups: &[&[FieldSpec]]) -> Arc<Vec<FieldDescriptor>> {
+    let total: usize = groups.iter().map(|g| g.len()).sum();
+    let mut vec = Vec::with_capacity(total);
+    for &specs in groups {
+        for s in specs {
+            vec.push(spec_to_descriptor(s));
+        }
+    }
+    vec.sort_by_key(|d| d.tag);
+    vec.dedup_by_key(|d| d.tag);
+    Arc::new(vec)
 }
 
 use SetGetFieldType as SG;
@@ -1263,35 +1347,219 @@ const GPS_SPECS: &[FieldSpec] = &[
     fspec!(tags::GPSTAG_GPSHPOSITIONINGERROR, 1, 1, DT::Rational, SG::Double, FIELD_CUSTOM, true, false, "HorizontalPositioningError"),
 ];
 
+fn cached_core_tiff_arc() -> &'static Arc<Vec<FieldDescriptor>> {
+    static CACHE: OnceLock<Arc<Vec<FieldDescriptor>>> = OnceLock::new();
+    CACHE.get_or_init(|| build_sorted_unique(&[CORE_TIFF_SPECS]))
+}
+
+fn cached_exif_arc() -> &'static Arc<Vec<FieldDescriptor>> {
+    static CACHE: OnceLock<Arc<Vec<FieldDescriptor>>> = OnceLock::new();
+    CACHE.get_or_init(|| build_sorted_unique(&[EXIF_SPECS]))
+}
+
+fn cached_gps_arc() -> &'static Arc<Vec<FieldDescriptor>> {
+    static CACHE: OnceLock<Arc<Vec<FieldDescriptor>>> = OnceLock::new();
+    CACHE.get_or_init(|| build_sorted_unique(&[GPS_SPECS]))
+}
+
+fn cached_geotiff_gdal_arc() -> &'static Arc<Vec<FieldDescriptor>> {
+    static CACHE: OnceLock<Arc<Vec<FieldDescriptor>>> = OnceLock::new();
+    CACHE.get_or_init(|| build_sorted_unique(&[GEOTIFF_GDAL_SPECS]))
+}
+
+fn cached_with_extensions_arc() -> &'static Arc<Vec<FieldDescriptor>> {
+    static CACHE: OnceLock<Arc<Vec<FieldDescriptor>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        build_sorted_unique(&[
+            CORE_TIFF_SPECS,
+            GEOTIFF_GDAL_SPECS,
+            EXTENDED_DNG_AND_SPEC_SPECS,
+            CODEC_AND_PSEUDO_SPECS,
+        ])
+    })
+}
+
+fn codec_descriptors_by_tags(tags_list: &[u32]) -> Vec<FieldDescriptor> {
+    let mut out = Vec::with_capacity(tags_list.len());
+    for &t in tags_list {
+        if let Some(spec) = CODEC_AND_PSEUDO_SPECS.iter().find(|s| s.tag == t) {
+            out.push(spec_to_descriptor(spec));
+        }
+    }
+    out.sort_by_key(|d| d.tag);
+    out
+}
+
 /// Returns the 153 built-in LibTIFF 4.7.2 `tiffFields` descriptors.
 pub fn core_tiff_fields() -> Vec<FieldDescriptor> {
-    build_descriptors(CORE_TIFF_SPECS)
+    cached_core_tiff_arc().as_ref().clone()
 }
 
 /// Returns the 81 EXIF private directory field descriptors (`_TIFFGetExifFields`).
 pub fn exif_fields() -> Vec<FieldDescriptor> {
-    build_descriptors(EXIF_SPECS)
+    cached_exif_arc().as_ref().clone()
 }
 
 /// Returns the 32 GPS private directory field descriptors (`_TIFFGetGpsFields`).
 pub fn gps_fields() -> Vec<FieldDescriptor> {
-    build_descriptors(GPS_SPECS)
+    cached_gps_arc().as_ref().clone()
+}
+
+/// Returns GeoTIFF (`33550..34737`) and GDAL (`42112`, `42113`, `50844`) descriptors as a
+/// cached static slice.
+pub fn geotiff_and_gdal_fields() -> &'static [FieldDescriptor] {
+    cached_geotiff_gdal_arc().as_slice()
 }
 
 /// Returns GeoTIFF (`33550..34737`) and GDAL (`42112`, `42113`, `50844`) descriptors.
 pub fn geotiff_gdal_fields() -> Vec<FieldDescriptor> {
-    build_descriptors(GEOTIFF_GDAL_SPECS)
+    geotiff_and_gdal_fields().to_vec()
 }
 
-/// Returns the complete built-in descriptor table (core TIFF + GeoTIFF/GDAL + extended DNG +
+/// Returns codec-specific field descriptors (tags + pseudo-tags) registered when compression
+/// `scheme` is activated, matching LibTIFF 4.7.2 `TIFFInit*` codec tables.
+pub fn codec_fields_for_scheme(scheme: u16) -> &'static [FieldDescriptor] {
+    static CCITT_RLE: OnceLock<Vec<FieldDescriptor>> = OnceLock::new();
+    static CCITT_FAX3: OnceLock<Vec<FieldDescriptor>> = OnceLock::new();
+    static CCITT_FAX4: OnceLock<Vec<FieldDescriptor>> = OnceLock::new();
+    static LZW: OnceLock<Vec<FieldDescriptor>> = OnceLock::new();
+    static OJPEG: OnceLock<Vec<FieldDescriptor>> = OnceLock::new();
+    static JPEG: OnceLock<Vec<FieldDescriptor>> = OnceLock::new();
+    static DEFLATE: OnceLock<Vec<FieldDescriptor>> = OnceLock::new();
+    static PIXARLOG: OnceLock<Vec<FieldDescriptor>> = OnceLock::new();
+    static SGILOG: OnceLock<Vec<FieldDescriptor>> = OnceLock::new();
+    static LERC: OnceLock<Vec<FieldDescriptor>> = OnceLock::new();
+    static LZMA: OnceLock<Vec<FieldDescriptor>> = OnceLock::new();
+    static ZSTD: OnceLock<Vec<FieldDescriptor>> = OnceLock::new();
+    static WEBP: OnceLock<Vec<FieldDescriptor>> = OnceLock::new();
+
+    match scheme {
+        COMPRESSION_CCITTRLE | COMPRESSION_CCITTRLEW => CCITT_RLE
+            .get_or_init(|| {
+                codec_descriptors_by_tags(&[
+                    tags::TIFFTAG_BADFAXLINES,
+                    tags::TIFFTAG_CLEANFAXDATA,
+                    tags::TIFFTAG_CONSECUTIVEBADFAXLINES,
+                    tags::TIFFTAG_FAXMODE,
+                    tags::TIFFTAG_FAXFILLFUNC,
+                ])
+            })
+            .as_slice(),
+        COMPRESSION_CCITTFAX3 => CCITT_FAX3
+            .get_or_init(|| {
+                codec_descriptors_by_tags(&[
+                    tags::TIFFTAG_GROUP3OPTIONS,
+                    tags::TIFFTAG_BADFAXLINES,
+                    tags::TIFFTAG_CLEANFAXDATA,
+                    tags::TIFFTAG_CONSECUTIVEBADFAXLINES,
+                    tags::TIFFTAG_FAXMODE,
+                    tags::TIFFTAG_FAXFILLFUNC,
+                ])
+            })
+            .as_slice(),
+        COMPRESSION_CCITTFAX4 => CCITT_FAX4
+            .get_or_init(|| {
+                codec_descriptors_by_tags(&[
+                    tags::TIFFTAG_GROUP4OPTIONS,
+                    tags::TIFFTAG_BADFAXLINES,
+                    tags::TIFFTAG_CLEANFAXDATA,
+                    tags::TIFFTAG_CONSECUTIVEBADFAXLINES,
+                    tags::TIFFTAG_FAXMODE,
+                    tags::TIFFTAG_FAXFILLFUNC,
+                ])
+            })
+            .as_slice(),
+        COMPRESSION_LZW => LZW
+            .get_or_init(|| codec_descriptors_by_tags(&[tags::TIFFTAG_PREDICTOR]))
+            .as_slice(),
+        COMPRESSION_OJPEG => OJPEG
+            .get_or_init(|| {
+                codec_descriptors_by_tags(&[
+                    tags::TIFFTAG_JPEGPROC,
+                    tags::TIFFTAG_JPEGIFOFFSET,
+                    tags::TIFFTAG_JPEGIFBYTECOUNT,
+                    tags::TIFFTAG_JPEGRESTARTINTERVAL,
+                    tags::TIFFTAG_JPEGQTABLES,
+                    tags::TIFFTAG_JPEGDCTABLES,
+                    tags::TIFFTAG_JPEGACTABLES,
+                ])
+            })
+            .as_slice(),
+        COMPRESSION_JPEG => JPEG
+            .get_or_init(|| {
+                codec_descriptors_by_tags(&[
+                    tags::TIFFTAG_JPEGTABLES,
+                    tags::TIFFTAG_JPEGQUALITY,
+                    tags::TIFFTAG_JPEGCOLORMODE,
+                    tags::TIFFTAG_JPEGTABLESMODE,
+                ])
+            })
+            .as_slice(),
+        COMPRESSION_ADOBE_DEFLATE | COMPRESSION_DEFLATE => DEFLATE
+            .get_or_init(|| {
+                codec_descriptors_by_tags(&[
+                    tags::TIFFTAG_PREDICTOR,
+                    tags::TIFFTAG_ZIPQUALITY,
+                    tags::TIFFTAG_DEFLATE_SUBCODEC,
+                ])
+            })
+            .as_slice(),
+        COMPRESSION_PIXARLOG => PIXARLOG
+            .get_or_init(|| {
+                codec_descriptors_by_tags(&[
+                    tags::TIFFTAG_PREDICTOR,
+                    tags::TIFFTAG_PIXARLOGDATAFMT,
+                    tags::TIFFTAG_PIXARLOGQUALITY,
+                ])
+            })
+            .as_slice(),
+        COMPRESSION_SGILOG | COMPRESSION_SGILOG24 => SGILOG
+            .get_or_init(|| {
+                codec_descriptors_by_tags(&[
+                    tags::TIFFTAG_SGILOGDATAFMT,
+                    tags::TIFFTAG_SGILOGENCODE,
+                ])
+            })
+            .as_slice(),
+        COMPRESSION_LERC => LERC
+            .get_or_init(|| {
+                codec_descriptors_by_tags(&[
+                    tags::TIFFTAG_LERC_PARAMETERS,
+                    tags::TIFFTAG_ZIPQUALITY,
+                    tags::TIFFTAG_ZSTD_LEVEL,
+                    tags::TIFFTAG_LERC_VERSION,
+                    tags::TIFFTAG_LERC_ADD_COMPRESSION,
+                    tags::TIFFTAG_LERC_MAXZERROR,
+                ])
+            })
+            .as_slice(),
+        COMPRESSION_LZMA => LZMA
+            .get_or_init(|| {
+                codec_descriptors_by_tags(&[tags::TIFFTAG_PREDICTOR, tags::TIFFTAG_LZMAPRESET])
+            })
+            .as_slice(),
+        COMPRESSION_ZSTD => ZSTD
+            .get_or_init(|| {
+                codec_descriptors_by_tags(&[tags::TIFFTAG_PREDICTOR, tags::TIFFTAG_ZSTD_LEVEL])
+            })
+            .as_slice(),
+        COMPRESSION_WEBP => WEBP
+            .get_or_init(|| {
+                codec_descriptors_by_tags(&[
+                    tags::TIFFTAG_WEBP_LEVEL,
+                    tags::TIFFTAG_WEBP_LOSSLESS,
+                    tags::TIFFTAG_WEBP_LOSSLESS_EXACT,
+                ])
+            })
+            .as_slice(),
+        _ => &[],
+    }
+}
+
+/// Returns the complete extended descriptor table (core TIFF + GeoTIFF/GDAL + extended DNG +
 /// codec/pseudo tags), sorted by `tag`.
 pub fn standard_fields() -> Vec<FieldDescriptor> {
-    let mut reg = FieldRegistry::empty();
-    reg.insert_descriptors_vec(core_tiff_fields());
-    reg.insert_descriptors_vec(geotiff_gdal_fields());
-    reg.insert_descriptors_vec(build_descriptors(EXTENDED_DNG_AND_SPEC_SPECS));
-    reg.insert_descriptors_vec(build_descriptors(CODEC_AND_PSEUDO_SPECS));
-    reg.fields
+    cached_with_extensions_arc().as_ref().clone()
 }
 
 const COMPRESSION_NAMES: &[(u16, &str)] = &[
@@ -1349,7 +1617,7 @@ const SAMPLE_FORMAT_NAMES: &[(u16, &str)] = &[
     (SAMPLEFORMAT_UINT, "unsigned integer"),
     (SAMPLEFORMAT_INT, "signed integer"),
     (SAMPLEFORMAT_IEEEFP, "IEEE floating point"),
-    (SAMPLEFORMAT_VOID, "untyped data"),
+    (SAMPLEFORMAT_VOID, "void"),
     (SAMPLEFORMAT_COMPLEXINT, "complex signed integer"),
     (SAMPLEFORMAT_COMPLEXIEEEFP, "complex IEEE floating point"),
 ];
@@ -1412,7 +1680,7 @@ fn format_subfile_type(out: &mut dyn fmt::Write, val: u32) -> fmt::Result {
         parts.push("transparency mask");
     }
     if parts.is_empty() {
-        writeln!(out, "  Subfile Type: {val} (0x{val:x})")
+        writeln!(out, "  Subfile Type: ({val} = 0x{val:x})")
     } else {
         writeln!(out, "  Subfile Type: {} ({val} = 0x{val:x})", parts.join("/"))
     }
@@ -1424,6 +1692,19 @@ fn value_as_u64_vec(val: &TagValue) -> Vec<u64> {
         TagValue::Long(v) | TagValue::Ifd(v) => v.iter().map(|&x| u64::from(x)).collect(),
         TagValue::Long8(v) | TagValue::Ifd8(v) => v.clone(),
         _ => Vec::new(),
+    }
+}
+
+fn value_as_f64_vec(val: &TagValue) -> Option<Vec<f64>> {
+    match val {
+        TagValue::Rational(v) => Some(
+            v.iter()
+                .map(|&(n, d)| if d == 0 { 0.0 } else { f64::from(n) / f64::from(d) })
+                .collect(),
+        ),
+        TagValue::Float(v) => Some(v.iter().map(|&x| f64::from(x)).collect()),
+        TagValue::Double(v) => Some(v.clone()),
+        _ => None,
     }
 }
 
@@ -1514,6 +1795,119 @@ fn format_pair_tag(
     Ok(())
 }
 
+fn format_dims_line(
+    out: &mut dyn fmt::Write,
+    kind: &str,
+    w: u32,
+    l_val: Option<&TagValue>,
+    d_val: Option<&TagValue>,
+) -> fmt::Result {
+    let mut line = format!("  {kind} Width: {w}");
+    if let Some(l) = l_val.and_then(TagValue::as_u32) {
+        line.push_str(&format!(" {kind} Length: {l}"));
+    }
+    if let Some(d) = d_val.and_then(TagValue::as_u32) {
+        line.push_str(&format!(" {kind} Depth: {d}"));
+    }
+    writeln!(out, "{line}")
+}
+
+fn format_collapsed_u16_or_list(
+    out: &mut dyn fmt::Write,
+    label: &str,
+    val: &TagValue,
+) -> fmt::Result {
+    if let Some(s) = val.as_u16_slice() {
+        if s.is_empty() {
+            return Ok(());
+        }
+        if s.iter().all(|&x| x == s[0]) {
+            return writeln!(out, "  {label}: {}", s[0]);
+        }
+        return writeln!(out, "  {label}: {}", join_fmt(s, |x| x.to_string()));
+    }
+    if let Some(v) = val.as_u16() {
+        writeln!(out, "  {label}: {v}")?;
+    }
+    Ok(())
+}
+
+fn format_sample_format(out: &mut dyn fmt::Write, val: &TagValue) -> fmt::Result {
+    if let Some(s) = val.as_u16_slice() {
+        if s.is_empty() {
+            return Ok(());
+        }
+        if s.iter().all(|&c| c == s[0]) {
+            return format_enum_line(out, "Sample Format", s[0], SAMPLE_FORMAT_NAMES);
+        }
+        let formatted = join_fmt(s, |&code| {
+            lookup_name(SAMPLE_FORMAT_NAMES, code)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{code} (0x{code:x})"))
+        });
+        return writeln!(out, "  Sample Format: {formatted}");
+    }
+    if let Some(code) = val.as_u16() {
+        format_enum_line(out, "Sample Format", code, SAMPLE_FORMAT_NAMES)?;
+    }
+    Ok(())
+}
+
+fn format_present_bytes(out: &mut dyn fmt::Write, label: &str, val: &TagValue) -> fmt::Result {
+    if let Some(bytes) = val.as_bytes() {
+        writeln!(out, "  {label}: <present>, {} bytes", bytes.len())?;
+    }
+    Ok(())
+}
+
+fn is_fixed_or_strile_tag(tag: u32) -> bool {
+    matches!(
+        tag,
+        tags::TIFFTAG_SUBFILETYPE
+            | tags::TIFFTAG_IMAGEWIDTH
+            | tags::TIFFTAG_IMAGELENGTH
+            | tags::TIFFTAG_IMAGEDEPTH
+            | tags::TIFFTAG_TILEWIDTH
+            | tags::TIFFTAG_TILELENGTH
+            | tags::TIFFTAG_TILEDEPTH
+            | tags::TIFFTAG_XRESOLUTION
+            | tags::TIFFTAG_YRESOLUTION
+            | tags::TIFFTAG_RESOLUTIONUNIT
+            | tags::TIFFTAG_XPOSITION
+            | tags::TIFFTAG_YPOSITION
+            | tags::TIFFTAG_BITSPERSAMPLE
+            | tags::TIFFTAG_SAMPLEFORMAT
+            | tags::TIFFTAG_COMPRESSION
+            | tags::TIFFTAG_PHOTOMETRIC
+            | tags::TIFFTAG_EXTRASAMPLES
+            | tags::TIFFTAG_INKNAMES
+            | tags::TIFFTAG_NUMBEROFINKS
+            | tags::TIFFTAG_THRESHHOLDING
+            | tags::TIFFTAG_FILLORDER
+            | tags::TIFFTAG_HALFTONEHINTS
+            | tags::TIFFTAG_YCBCRSUBSAMPLING
+            | tags::TIFFTAG_YCBCRPOSITIONING
+            | tags::TIFFTAG_ORIENTATION
+            | tags::TIFFTAG_SAMPLESPERPIXEL
+            | tags::TIFFTAG_ROWSPERSTRIP
+            | tags::TIFFTAG_MINSAMPLEVALUE
+            | tags::TIFFTAG_MAXSAMPLEVALUE
+            | tags::TIFFTAG_SMINSAMPLEVALUE
+            | tags::TIFFTAG_SMAXSAMPLEVALUE
+            | tags::TIFFTAG_PLANARCONFIG
+            | tags::TIFFTAG_PAGENUMBER
+            | tags::TIFFTAG_COLORMAP
+            | tags::TIFFTAG_REFERENCEBLACKWHITE
+            | tags::TIFFTAG_TRANSFERFUNCTION
+            | tags::TIFFTAG_GRAYRESPONSECURVE
+            | tags::TIFFTAG_SUBIFD
+            | tags::TIFFTAG_STRIPOFFSETS
+            | tags::TIFFTAG_STRIPBYTECOUNTS
+            | tags::TIFFTAG_TILEOFFSETS
+            | tags::TIFFTAG_TILEBYTECOUNTS
+    )
+}
+
 /// Formats directory fields into `out` in `TIFFPrintDirectory`-compatible layout controlled by
 /// `flags` (`TIFFPRINT_*`).
 pub fn format_directory_fields<'a, I>(
@@ -1536,137 +1930,221 @@ fn format_directory_fields_slice(
     list.sort_by_key(|(d, _)| d.tag);
     let by_tag: HashMap<u32, &TagValue> = list.iter().map(|(d, v)| (d.tag, *v)).collect();
 
+    // Fixed LibTIFF 4.7.2 core section order (`tif_print.c`).
+    if let Some(v) = by_tag.get(&tags::TIFFTAG_SUBFILETYPE).and_then(|v| v.as_u32()) {
+        format_subfile_type(out, v)?;
+    }
+    if let Some(w) = by_tag.get(&tags::TIFFTAG_IMAGEWIDTH).and_then(|v| v.as_u32()) {
+        format_dims_line(
+            out,
+            "Image",
+            w,
+            by_tag.get(&tags::TIFFTAG_IMAGELENGTH).copied(),
+            by_tag.get(&tags::TIFFTAG_IMAGEDEPTH).copied(),
+        )?;
+    }
+    if let Some(w) = by_tag.get(&tags::TIFFTAG_TILEWIDTH).and_then(|v| v.as_u32()) {
+        format_dims_line(
+            out,
+            "Tile",
+            w,
+            by_tag.get(&tags::TIFFTAG_TILELENGTH).copied(),
+            by_tag.get(&tags::TIFFTAG_TILEDEPTH).copied(),
+        )?;
+    }
+    if let Some(xr) = by_tag.get(&tags::TIFFTAG_XRESOLUTION).and_then(|v| v.as_f64()) {
+        let yr = by_tag
+            .get(&tags::TIFFTAG_YRESOLUTION)
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let unit = match by_tag.get(&tags::TIFFTAG_RESOLUTIONUNIT).and_then(|v| v.as_u16()) {
+            Some(u) => lookup_name(RESUNIT_NAMES, u)
+                .map(Cow::Borrowed)
+                .unwrap_or_else(|| Cow::Owned(format!(" (unit {u} = 0x{u:x})"))),
+            None => Cow::Borrowed(""),
+        };
+        writeln!(out, "  Resolution: {xr}, {yr}{unit}")?;
+    }
+    if let Some(xp) = by_tag.get(&tags::TIFFTAG_XPOSITION).and_then(|v| v.as_f64()) {
+        let yp = by_tag
+            .get(&tags::TIFFTAG_YPOSITION)
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        writeln!(out, "  Position: {xp}, {yp}")?;
+    }
+    if let Some(val) = by_tag.get(&tags::TIFFTAG_BITSPERSAMPLE) {
+        format_collapsed_u16_or_list(out, "Bits/Sample", val)?;
+    }
+    if let Some(val) = by_tag.get(&tags::TIFFTAG_SAMPLEFORMAT) {
+        format_sample_format(out, val)?;
+    }
+    if let Some(code) = by_tag.get(&tags::TIFFTAG_COMPRESSION).and_then(|v| v.as_u16()) {
+        format_enum_line(out, "Compression Scheme", code, COMPRESSION_NAMES)?;
+    }
+    if let Some(code) = by_tag.get(&tags::TIFFTAG_PHOTOMETRIC).and_then(|v| v.as_u16()) {
+        format_enum_line(out, "Photometric Interpretation", code, PHOTOMETRIC_NAMES)?;
+    }
+    if let Some(s) = by_tag.get(&tags::TIFFTAG_EXTRASAMPLES).and_then(|v| v.as_u16_slice()) {
+        let labels = join_fmt(s, |&code| {
+            lookup_name(EXTRASAMPLE_NAMES, code)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{code}"))
+        });
+        writeln!(out, "  Extra Samples: {}<{labels}>", s.len())?;
+    }
+    if let Some(parts) = by_tag.get(&tags::TIFFTAG_INKNAMES).and_then(|v| v.as_str_list()) {
+        writeln!(out, "  Ink Names: {}", parts.join(", "))?;
+    }
+    if let Some(n) = by_tag.get(&tags::TIFFTAG_NUMBEROFINKS).and_then(|v| v.as_u16()) {
+        writeln!(out, "  NumberOfInks: {n}")?;
+    }
+    if let Some(code) = by_tag.get(&tags::TIFFTAG_THRESHHOLDING).and_then(|v| v.as_u16()) {
+        format_enum_line(out, "Thresholding", code, THRESH_NAMES)?;
+    }
+    if let Some(code) = by_tag.get(&tags::TIFFTAG_FILLORDER).and_then(|v| v.as_u16()) {
+        format_enum_line(out, "FillOrder", code, FILLORDER_NAMES)?;
+    }
+    if let Some(val) = by_tag.get(&tags::TIFFTAG_HALFTONEHINTS) {
+        format_pair_tag(out, val, |a, b| format!("Halftone Hints: light {a} dark {b}"))?;
+    }
+    if let Some(val) = by_tag.get(&tags::TIFFTAG_YCBCRSUBSAMPLING) {
+        format_pair_tag(out, val, |a, b| format!("YCbCr Subsampling: {a}, {b}"))?;
+    }
+    if let Some(code) = by_tag
+        .get(&tags::TIFFTAG_YCBCRPOSITIONING)
+        .and_then(|v| v.as_u16())
+    {
+        format_enum_line(out, "YCbCr Positioning", code, YCBCR_POS_NAMES)?;
+    }
+    if let Some(code) = by_tag.get(&tags::TIFFTAG_ORIENTATION).and_then(|v| v.as_u16()) {
+        format_enum_line(out, "Orientation", code, ORIENTATION_NAMES)?;
+    }
+    if let Some(spp) = by_tag
+        .get(&tags::TIFFTAG_SAMPLESPERPIXEL)
+        .and_then(|v| v.as_u16())
+    {
+        writeln!(out, "  Samples/Pixel: {spp}")?;
+    }
+    if let Some(rps) = by_tag.get(&tags::TIFFTAG_ROWSPERSTRIP).and_then(|v| v.as_u32()) {
+        if rps == u32::MAX {
+            writeln!(out, "  Rows/Strip: (infinite)")?;
+        } else {
+            writeln!(out, "  Rows/Strip: {rps}")?;
+        }
+    }
+    if let Some(val) = by_tag.get(&tags::TIFFTAG_MINSAMPLEVALUE) {
+        format_collapsed_u16_or_list(out, "Min Sample Value", val)?;
+    }
+    if let Some(val) = by_tag.get(&tags::TIFFTAG_MAXSAMPLEVALUE) {
+        format_collapsed_u16_or_list(out, "Max Sample Value", val)?;
+    }
+    if let Some(val) = by_tag.get(&tags::TIFFTAG_SMINSAMPLEVALUE) {
+        if let Some(v) = val.as_f64() {
+            writeln!(out, "  SMin Sample Value: {v}")?;
+        }
+    }
+    if let Some(val) = by_tag.get(&tags::TIFFTAG_SMAXSAMPLEVALUE) {
+        if let Some(v) = val.as_f64() {
+            writeln!(out, "  SMax Sample Value: {v}")?;
+        }
+    }
+    if let Some(code) = by_tag.get(&tags::TIFFTAG_PLANARCONFIG).and_then(|v| v.as_u16()) {
+        format_enum_line(out, "Planar Configuration", code, PLANAR_NAMES)?;
+    }
+    if let Some(val) = by_tag.get(&tags::TIFFTAG_PAGENUMBER) {
+        format_pair_tag(out, val, |a, b| format!("Page Number: {a}-{b}"))?;
+    }
+    if let Some(s) = by_tag.get(&tags::TIFFTAG_COLORMAP).and_then(|v| v.as_u16_slice()) {
+        if flags & (TIFFPRINT_COLORMAP as u32) == 0 {
+            writeln!(out, "  Color Map: (present)")?;
+        } else {
+            let n = s.len() / 3;
+            writeln!(out, "  Color Map:")?;
+            for i in 0..n {
+                writeln!(out, "  {i:6}: {:5} {:5} {:5}", s[i], s[i + n], s[i + 2 * n])?;
+            }
+        }
+    }
+    if let Some(vals) = by_tag
+        .get(&tags::TIFFTAG_REFERENCEBLACKWHITE)
+        .and_then(|v| value_as_f64_vec(v))
+    {
+        if vals.len() >= 2 {
+            writeln!(out, "  Reference Black/White:")?;
+            for (i, pair) in vals.chunks_exact(2).enumerate() {
+                let a = format!("{}", pair[0]);
+                let b = format!("{}", pair[1]);
+                writeln!(out, "    {i:2}: {a:>5} {b:>5}")?;
+            }
+        }
+    }
+    for (tag, heading) in [
+        (tags::TIFFTAG_TRANSFERFUNCTION, "Transfer Function"),
+        (tags::TIFFTAG_GRAYRESPONSECURVE, "Gray Response Curve"),
+    ] {
+        if let Some(s) = by_tag.get(&tag).and_then(|v| v.as_u16_slice()) {
+            if flags & (TIFFPRINT_CURVES as u32) == 0 {
+                writeln!(out, "  {heading}: (present)")?;
+            } else {
+                writeln!(out, "  {heading}:")?;
+                for (i, v) in s.iter().enumerate() {
+                    writeln!(out, "    {i:2}: {v:5}")?;
+                }
+            }
+        }
+    }
+    if let Some(val) = by_tag.get(&tags::TIFFTAG_SUBIFD) {
+        let offs = value_as_u64_vec(val);
+        if !offs.is_empty() {
+            write!(out, "  SubIFD Offsets:")?;
+            for off in offs {
+                write!(out, " {off:5}")?;
+            }
+            writeln!(out)?;
+        }
+    }
+
+    // Remaining tags (standard ASCII/chromaticity metadata, custom/EXIF/GPS/GeoTIFF, JPEG tables)
+    // in sorted ascending tag order.
     for (desc, val) in list.iter() {
+        if is_fixed_or_strile_tag(desc.tag) {
+            continue;
+        }
         match desc.tag {
-            tags::TIFFTAG_SUBFILETYPE => {
-                if let Some(v) = val.as_u32() {
-                    format_subfile_type(out, v)?;
-                }
-            }
-            tags::TIFFTAG_IMAGEWIDTH => {
-                if let Some(w) = val.as_u32() {
-                    let mut line = format!("  Image Width: {w}");
-                    if let Some(l) = by_tag.get(&tags::TIFFTAG_IMAGELENGTH).and_then(|v| v.as_u32()) {
-                        line.push_str(&format!(" Image Length: {l}"));
+            tags::TIFFTAG_WHITEPOINT => {
+                if let Some(v) = value_as_f64_vec(val) {
+                    if v.len() >= 2 {
+                        writeln!(out, "  White Point: {}-{}", v[0], v[1])?;
                     }
-                    if let Some(d) = by_tag.get(&tags::TIFFTAG_IMAGEDEPTH).and_then(|v| v.as_u32()) {
-                        line.push_str(&format!(" Image Depth: {d}"));
+                }
+            }
+            tags::TIFFTAG_DOTRANGE => {
+                format_pair_tag(out, val, |a, b| format!("Dot Range: {a}-{b}"))?;
+            }
+            tags::TIFFTAG_XMLPACKET => {
+                if let Some(bytes) = val.as_bytes() {
+                    let trimmed = match bytes.iter().rposition(|&b| b != 0) {
+                        Some(end) => &bytes[..=end],
+                        None => &[],
+                    };
+                    if let Ok(text) = std::str::from_utf8(trimmed) {
+                        writeln!(out, "  XMLPacket (XMP Metadata):")?;
+                        writeln!(out, "{text}")?;
+                    } else {
+                        writeln!(
+                            out,
+                            "  XMLPacket (XMP Metadata): <present>, {} bytes",
+                            bytes.len()
+                        )?;
                     }
-                    writeln!(out, "{line}")?;
                 }
             }
-            tags::TIFFTAG_IMAGELENGTH | tags::TIFFTAG_IMAGEDEPTH => {}
-            tags::TIFFTAG_TILEWIDTH => {
-                if let Some(w) = val.as_u32() {
-                    let mut line = format!("  Tile Width: {w}");
-                    if let Some(l) = by_tag.get(&tags::TIFFTAG_TILELENGTH).and_then(|v| v.as_u32()) {
-                        line.push_str(&format!(" Tile Length: {l}"));
-                    }
-                    if let Some(d) = by_tag.get(&tags::TIFFTAG_TILEDEPTH).and_then(|v| v.as_u32()) {
-                        line.push_str(&format!(" Tile Depth: {d}"));
-                    }
-                    writeln!(out, "{line}")?;
-                }
-            }
-            tags::TIFFTAG_TILELENGTH | tags::TIFFTAG_TILEDEPTH => {}
-            tags::TIFFTAG_XRESOLUTION => {
-                if let Some(xr) = val.as_f64() {
-                    let yr = by_tag
-                        .get(&tags::TIFFTAG_YRESOLUTION)
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0);
-                    let unit = by_tag
-                        .get(&tags::TIFFTAG_RESOLUTIONUNIT)
-                        .and_then(|v| v.as_u16())
-                        .and_then(|u| lookup_name(RESUNIT_NAMES, u))
-                        .unwrap_or("");
-                    writeln!(out, "  Resolution: {xr}, {yr}{unit}")?;
-                }
-            }
-            tags::TIFFTAG_YRESOLUTION | tags::TIFFTAG_RESOLUTIONUNIT => {}
-            tags::TIFFTAG_XPOSITION => {
-                if let Some(xp) = val.as_f64() {
-                    let yp = by_tag
-                        .get(&tags::TIFFTAG_YPOSITION)
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0);
-                    writeln!(out, "  Position: {xp}, {yp}")?;
-                }
-            }
-            tags::TIFFTAG_YPOSITION => {}
-            tags::TIFFTAG_BITSPERSAMPLE => {
-                format_named_inline(out, "Bits/Sample", val)?;
-            }
-            tags::TIFFTAG_SAMPLEFORMAT => {
-                if let Some(code) = val.as_u16() {
-                    format_enum_line(out, "Sample Format", code, SAMPLE_FORMAT_NAMES)?;
-                }
-            }
-            tags::TIFFTAG_COMPRESSION => {
-                if let Some(code) = val.as_u16() {
-                    format_enum_line(out, "Compression Scheme", code, COMPRESSION_NAMES)?;
-                }
-            }
-            tags::TIFFTAG_PHOTOMETRIC => {
-                if let Some(code) = val.as_u16() {
-                    format_enum_line(out, "Photometric Interpretation", code, PHOTOMETRIC_NAMES)?;
-                }
-            }
-            tags::TIFFTAG_THRESHHOLDING => {
-                if let Some(code) = val.as_u16() {
-                    format_enum_line(out, "Thresholding", code, THRESH_NAMES)?;
-                }
-            }
-            tags::TIFFTAG_FILLORDER => {
-                if let Some(code) = val.as_u16() {
-                    format_enum_line(out, "FillOrder", code, FILLORDER_NAMES)?;
-                }
-            }
-            tags::TIFFTAG_ORIENTATION => {
-                if let Some(code) = val.as_u16() {
-                    format_enum_line(out, "Orientation", code, ORIENTATION_NAMES)?;
-                }
-            }
-            tags::TIFFTAG_SAMPLESPERPIXEL => {
-                if let Some(spp) = val.as_u16() {
-                    writeln!(out, "  Samples/Pixel: {spp}")?;
-                }
-            }
-            tags::TIFFTAG_ROWSPERSTRIP => {
-                if let Some(rps) = val.as_u32() {
-                    writeln!(out, "  Rows/Strip: {rps}")?;
-                }
-            }
-            tags::TIFFTAG_PLANARCONFIG => {
-                if let Some(code) = val.as_u16() {
-                    format_enum_line(out, "Planar Configuration", code, PLANAR_NAMES)?;
-                }
-            }
-            tags::TIFFTAG_PAGENUMBER => {
-                format_pair_tag(out, val, |a, b| format!("Page Number: {a}-{b}"))?;
-            }
-            tags::TIFFTAG_HALFTONEHINTS => {
-                format_pair_tag(out, val, |a, b| format!("Halftone Hints: light {a} dark {b}"))?;
-            }
-            tags::TIFFTAG_YCBCRSUBSAMPLING => {
-                format_pair_tag(out, val, |a, b| format!("YCbCr Subsampling: {a}, {b}"))?;
-            }
-            tags::TIFFTAG_YCBCRPOSITIONING => {
-                if let Some(code) = val.as_u16() {
-                    format_enum_line(out, "YCbCr Positioning", code, YCBCR_POS_NAMES)?;
-                }
-            }
-            tags::TIFFTAG_EXTRASAMPLES => {
-                if let Some(s) = val.as_u16_slice() {
-                    let labels: Vec<String> = s
-                        .iter()
-                        .map(|&code| {
-                            lookup_name(EXTRASAMPLE_NAMES, code)
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| format!("{code}"))
-                        })
-                        .collect();
-                    writeln!(out, "  Extra Samples: {}<{}>", s.len(), labels.join(","))?;
+            tags::TIFFTAG_RICHTIFFIPTC => format_present_bytes(out, "RichTIFFIPTC Data", val)?,
+            tags::TIFFTAG_PHOTOSHOP => format_present_bytes(out, "Photoshop Data", val)?,
+            tags::TIFFTAG_ICCPROFILE => format_present_bytes(out, "ICC Profile", val)?,
+            tags::TIFFTAG_STONITS => {
+                if let Some(v) = val.as_f64() {
+                    writeln!(out, "  Sample to Nits conversion factor: {v}")?;
                 }
             }
             tags::TIFFTAG_PREDICTOR => {
@@ -1675,54 +2153,6 @@ fn format_directory_fields_slice(
                     writeln!(out, "  Predictor: {label} {code} (0x{code:x})")?;
                 }
             }
-            tags::TIFFTAG_COLORMAP => {
-                if flags & (TIFFPRINT_COLORMAP as u32) == 0 {
-                    writeln!(out, "  Color Map: (present)")?;
-                } else if let Some(s) = val.as_u16_slice() {
-                    let n = s.len() / 3;
-                    writeln!(out, "  Color Map:")?;
-                    for i in 0..n {
-                        writeln!(out, "    {i:3}: {:5} {:5} {:5}", s[i], s[i + n], s[i + 2 * n])?;
-                    }
-                }
-            }
-            tags::TIFFTAG_TRANSFERFUNCTION | tags::TIFFTAG_GRAYRESPONSECURVE => {
-                let heading = if desc.tag == tags::TIFFTAG_TRANSFERFUNCTION {
-                    "Transfer Function"
-                } else {
-                    "Gray Response Curve"
-                };
-                if flags & (TIFFPRINT_CURVES as u32) == 0 {
-                    writeln!(out, "  {heading}: (present)")?;
-                } else if let Some(s) = val.as_u16_slice() {
-                    writeln!(out, "  {heading}:")?;
-                    for (i, v) in s.iter().enumerate() {
-                        writeln!(out, "    {i:3}: {v:5}")?;
-                    }
-                }
-            }
-            tags::TIFFTAG_STRIPOFFSETS => {
-                if flags & (TIFFPRINT_STRIPS as u32) != 0 {
-                    format_striles(
-                        out,
-                        "Strips",
-                        val,
-                        by_tag.get(&tags::TIFFTAG_STRIPBYTECOUNTS).copied(),
-                    )?;
-                }
-            }
-            tags::TIFFTAG_STRIPBYTECOUNTS => {}
-            tags::TIFFTAG_TILEOFFSETS => {
-                if flags & (TIFFPRINT_STRIPS as u32) != 0 {
-                    format_striles(
-                        out,
-                        "Tiles",
-                        val,
-                        by_tag.get(&tags::TIFFTAG_TILEBYTECOUNTS).copied(),
-                    )?;
-                }
-            }
-            tags::TIFFTAG_TILEBYTECOUNTS => {}
             tags::TIFFTAG_JPEGQTABLES => {
                 if flags & (TIFFPRINT_JPEGQTABLES as u32) != 0 {
                     format_named_inline(out, &desc.name, val)?;
@@ -1734,6 +2164,26 @@ fn format_directory_fields_slice(
                 }
             }
             _ => format_named_inline(out, &desc.name, val)?,
+        }
+    }
+
+    // Strips and Tiles are printed last when `TIFFPRINT_STRIPS` is enabled.
+    if flags & (TIFFPRINT_STRIPS as u32) != 0 {
+        if let Some(offs) = by_tag.get(&tags::TIFFTAG_STRIPOFFSETS) {
+            format_striles(
+                out,
+                "Strips",
+                offs,
+                by_tag.get(&tags::TIFFTAG_STRIPBYTECOUNTS).copied(),
+            )?;
+        }
+        if let Some(offs) = by_tag.get(&tags::TIFFTAG_TILEOFFSETS) {
+            format_striles(
+                out,
+                "Tiles",
+                offs,
+                by_tag.get(&tags::TIFFTAG_TILEBYTECOUNTS).copied(),
+            )?;
         }
     }
     Ok(())

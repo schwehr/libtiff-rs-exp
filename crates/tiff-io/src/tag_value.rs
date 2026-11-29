@@ -26,12 +26,19 @@
 //! tag data types.
 
 use tiff_core::alloc::AllocTracker;
-use tiff_core::error::{TiffError, TiffResult};
+use tiff_core::error::{DiagArg, Diagnostic, TiffError, TiffResult};
 use tiff_core::tags::TiffDataType;
+
+use crate::stream::DiagnosticHandler;
 
 #[cfg(test)]
 #[path = "tag_value_tests.rs"]
 mod tag_value_tests;
+
+const FMT_ASCII_NO_NUL: &str =
+    "ASCII value for tag \"%s\" does not end in null byte. Forcing it to be null";
+const FMT_ASCII_EMBEDDED_NUL: &str =
+    "ASCII value for tag \"%s\" contains null byte in value; value incorrectly truncated during reading due to implementation limitations";
 
 /// Typed payload of a TIFF/BigTIFF directory entry across all 16 concrete [`TiffDataType`] kinds.
 #[derive(Debug, Clone, PartialEq)]
@@ -265,6 +272,14 @@ impl TagValue {
         }
     }
 
+    /// Returns the underlying `&[f32]` slice when `self` is [`TagValue::Float`].
+    pub fn as_f32_slice(&self) -> Option<&[f32]> {
+        match self {
+            Self::Float(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
     /// Returns the underlying `&[f64]` slice when `self` is [`TagValue::Double`].
     pub fn as_f64_slice(&self) -> Option<&[f64]> {
         match self {
@@ -288,7 +303,7 @@ impl TagValue {
         is_big_endian: bool,
         tracker: &mut AllocTracker,
     ) -> TiffResult<Vec<u8>> {
-        let byte_len = self.len() * (self.data_type().data_width() as usize);
+        let byte_len = self.encoded_byte_len().unwrap_or(usize::MAX);
         let mut out = Vec::new();
         tracker.try_reserve_vec(&mut out, byte_len, "TagValue::encode_bytes")?;
 
@@ -338,6 +353,28 @@ impl TagValue {
         is_big_endian: bool,
         tracker: &mut AllocTracker,
     ) -> TiffResult<Self> {
+        Self::decode_bytes_with_diag(data_type, raw, is_big_endian, tracker, "", false, None)
+    }
+
+    /// Decodes raw TIFF bytes for `data_type` in the specified byte order, emitting upstream
+    /// LibTIFF 4.7.2 ASCII NUL diagnostics via `diag` when present.
+    ///
+    /// When `data_type` is [`TiffDataType::Ascii`]:
+    /// - Non-empty payloads lacking a trailing `0` emit `"TIFFReadDirectory"` warning
+    ///   `"ASCII value for tag \"%s\" does not end in null byte. Forcing it to be null"` and
+    ///   append a trailing NUL.
+    /// - When `!multi_string_ascii`, payloads containing an internal NUL before the last byte
+    ///   emit `"TIFFReadDirectory"` warning
+    ///   `"ASCII value for tag \"%s\" contains null byte in value; value incorrectly truncated during reading due to implementation limitations"`.
+    pub fn decode_bytes_with_diag(
+        data_type: TiffDataType,
+        raw: &[u8],
+        is_big_endian: bool,
+        tracker: &mut AllocTracker,
+        tag_name: &str,
+        multi_string_ascii: bool,
+        diag: Option<&dyn DiagnosticHandler>,
+    ) -> TiffResult<Self> {
         let width = data_type.data_width() as usize;
         #[allow(clippy::manual_is_multiple_of)]
         if raw.len() % width != 0 {
@@ -360,6 +397,25 @@ impl TagValue {
             TiffDataType::Undefined => Ok(Self::Undefined(copy_bytes(raw, false, tracker)?)),
             TiffDataType::Ascii => {
                 let append_nul = !raw.is_empty() && !raw.ends_with(&[0]);
+                if let Some(handler) = diag {
+                    if !raw.is_empty() {
+                        if append_nul {
+                            handler.emit(&Diagnostic::warning(
+                                "TIFFReadDirectory",
+                                FMT_ASCII_NO_NUL,
+                                vec![DiagArg::Str(tag_name.to_owned())],
+                            ));
+                        }
+                        if !multi_string_ascii && raw.len() > 1 && raw[..raw.len() - 1].contains(&0)
+                        {
+                            handler.emit(&Diagnostic::warning(
+                                "TIFFReadDirectory",
+                                FMT_ASCII_EMBEDDED_NUL,
+                                vec![DiagArg::Str(tag_name.to_owned())],
+                            ));
+                        }
+                    }
+                }
                 Ok(Self::Ascii(copy_bytes(raw, append_nul, tracker)?))
             }
             TiffDataType::Sbyte => {
