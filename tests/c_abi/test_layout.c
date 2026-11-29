@@ -34,8 +34,25 @@ _Static_assert(sizeof(toff_t) == sizeof(uint64_t), "toff_t size");
 _Static_assert(sizeof(tdir_t) == sizeof(uint32_t), "tdir_t size");
 _Static_assert(sizeof(TIFFRational_t) == 8, "TIFFRational_t size");
 _Static_assert(sizeof(TIFFHeaderCommon) == 4, "TIFFHeaderCommon size");
+_Static_assert(_Alignof(TIFFHeaderCommon) == 2, "TIFFHeaderCommon align");
+_Static_assert(offsetof(TIFFHeaderCommon, tiff_magic) == 0, "TIFFHeaderCommon.tiff_magic offset");
+_Static_assert(offsetof(TIFFHeaderCommon, tiff_version) == 2, "TIFFHeaderCommon.tiff_version offset");
+
 _Static_assert(sizeof(TIFFHeaderClassic) == 8, "TIFFHeaderClassic size");
+_Static_assert(_Alignof(TIFFHeaderClassic) == 4, "TIFFHeaderClassic align");
+_Static_assert(offsetof(TIFFHeaderClassic, tiff_magic) == 0, "TIFFHeaderClassic.tiff_magic offset");
+_Static_assert(offsetof(TIFFHeaderClassic, tiff_version) == 2, "TIFFHeaderClassic.tiff_version offset");
+_Static_assert(offsetof(TIFFHeaderClassic, tiff_diroff) == 4, "TIFFHeaderClassic.tiff_diroff offset");
+_Static_assert(sizeof(((TIFFHeaderClassic *)0)->tiff_diroff) == 4, "TIFFHeaderClassic.tiff_diroff size");
+
 _Static_assert(sizeof(TIFFHeaderBig) == 16, "TIFFHeaderBig size");
+_Static_assert(_Alignof(TIFFHeaderBig) == 8, "TIFFHeaderBig align");
+_Static_assert(offsetof(TIFFHeaderBig, tiff_magic) == 0, "TIFFHeaderBig.tiff_magic offset");
+_Static_assert(offsetof(TIFFHeaderBig, tiff_version) == 2, "TIFFHeaderBig.tiff_version offset");
+_Static_assert(offsetof(TIFFHeaderBig, tiff_offsetsize) == 4, "TIFFHeaderBig.tiff_offsetsize offset");
+_Static_assert(offsetof(TIFFHeaderBig, tiff_unused) == 6, "TIFFHeaderBig.tiff_unused offset");
+_Static_assert(offsetof(TIFFHeaderBig, tiff_diroff) == 8, "TIFFHeaderBig.tiff_diroff offset");
+_Static_assert(sizeof(((TIFFHeaderBig *)0)->tiff_diroff) == 8, "TIFFHeaderBig.tiff_diroff size");
 
 /* TIFFDisplay (matches CTiffDisplay / TiffDisplay in color.rs & handle.rs) */
 _Static_assert(sizeof(TIFFDisplay) == 84, "TIFFDisplay sizeof");
@@ -98,6 +115,13 @@ _Static_assert(offsetof(TIFFRGBAImage, greencmap) == 48, "TIFFRGBAImage.greencma
 _Static_assert(offsetof(TIFFRGBAImage, bluecmap) == 56, "TIFFRGBAImage.bluecmap offset");
 _Static_assert(offsetof(TIFFRGBAImage, get) == 64, "TIFFRGBAImage.get offset");
 _Static_assert(offsetof(TIFFRGBAImage, put) == 72, "TIFFRGBAImage.put offset");
+_Static_assert(sizeof(((TIFFRGBAImage *)0)->put) == 8, "TIFFRGBAImage.put size");
+_Static_assert(offsetof(TIFFRGBAImage, put.any) == 72, "TIFFRGBAImage.put.any offset");
+_Static_assert(offsetof(TIFFRGBAImage, put.contig) == 72, "TIFFRGBAImage.put.contig offset");
+_Static_assert(offsetof(TIFFRGBAImage, put.separate) == 72, "TIFFRGBAImage.put.separate offset");
+_Static_assert(sizeof(((TIFFRGBAImage *)0)->put.any) == 8, "TIFFRGBAImage.put.any size");
+_Static_assert(sizeof(((TIFFRGBAImage *)0)->put.contig) == 8, "TIFFRGBAImage.put.contig size");
+_Static_assert(sizeof(((TIFFRGBAImage *)0)->put.separate) == 8, "TIFFRGBAImage.put.separate size");
 _Static_assert(offsetof(TIFFRGBAImage, Map) == 80, "TIFFRGBAImage.Map offset");
 _Static_assert(offsetof(TIFFRGBAImage, BWmap) == 88, "TIFFRGBAImage.BWmap offset");
 _Static_assert(offsetof(TIFFRGBAImage, PALmap) == 96, "TIFFRGBAImage.PALmap offset");

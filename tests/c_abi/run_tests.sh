@@ -44,33 +44,24 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/libtiff_c_abi_test.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 export TEST_WORK_DIR="$WORK"
 
-mapfile -t PC_STATIC_FLAGS < <(
-    PKG_CONFIG_PATH="$DIST_LIB/pkgconfig" pkg-config --static --cflags --libs libtiff-4 \
-        | tr ' ' '\n' | sed '/^$/d'
-)
-STATIC_LINK_ARGS=()
-for item in "${PC_STATIC_FLAGS[@]}"; do
-    if [ "$item" = "-ltiff" ]; then
-        STATIC_LINK_ARGS+=(-Wl,-Bstatic -ltiff -Wl,-Bdynamic)
-    else
-        STATIC_LINK_ARGS+=("$item")
-    fi
-done
-
 run_suite_with_toolchain() {
     local label="$1"
-    local cc="$2"
-    local cxx="$3"
-    local extra_cflags="${4:-}"
-    local extra_cxxflags="${5:-}"
-    local extra_static_flags="${6:-}"
-    local run_static="${7:-1}"
+    local cur_dist="$2"
+    local cc="$3"
+    local cxx="$4"
+    local extra_cflags="${5:-}"
+    local extra_cxxflags="${6:-}"
+    local extra_static_flags="${7:-}"
+    local run_static="${8:-1}"
+    local run_static_cxx="${9:-0}"
+    local cur_lib="$cur_dist/lib"
+    local cur_inc="$cur_dist/include"
     local out_sub="$WORK/$label"
     mkdir -p "$out_sub"
 
-    echo "=== Building & running C ABI tests [$label: $cc / $cxx] ==="
-    local c_base=(-std=c11 -Wall -Wextra -Werror -O2 -g -I"$DIST_INC")
-    local cxx_base=(-std=c++17 -Wall -Wextra -Werror -O2 -g -I"$DIST_INC")
+    echo "=== Building & running C ABI tests [$label: $cc / $cxx against $cur_dist] ==="
+    local c_base=(-std=c11 -Wall -Wextra -Werror -O2 -g -I"$cur_inc")
+    local cxx_base=(-std=c++17 -Wall -Wextra -Werror -O2 -g -I"$cur_inc")
     if [ -n "$extra_cflags" ]; then
         # shellcheck disable=SC2206
         c_base+=($extra_cflags)
@@ -81,57 +72,110 @@ run_suite_with_toolchain() {
     fi
 
     "$cc" "${c_base[@]}" "$TEST_DIR/test_layout.c" \
-        -L"$DIST_LIB" -Wl,-rpath,"$DIST_LIB" -ltiff \
+        -L"$cur_lib" -Wl,-rpath,"$cur_lib" -ltiff \
         -o "$out_sub/test_layout"
-    "$out_sub/test_layout"
+    LD_LIBRARY_PATH="$cur_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$out_sub/test_layout"
 
     "$cc" "${c_base[@]}" "$TEST_DIR/test_c_api.c" \
-        -L"$DIST_LIB" -Wl,-rpath,"$DIST_LIB" -ltiff -lpthread -lm \
+        -L"$cur_lib" -Wl,-rpath,"$cur_lib" -ltiff -lpthread -lm \
         -o "$out_sub/test_c_api"
-    "$out_sub/test_c_api" "$WORK"
+    LD_LIBRARY_PATH="$cur_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$out_sub/test_c_api" "$WORK"
 
     "$cxx" "${cxx_base[@]}" "$TEST_DIR/test_tiffxx.cpp" \
-        -L"$DIST_LIB" -Wl,-rpath,"$DIST_LIB" -ltiffxx -ltiff \
+        -L"$cur_lib" -Wl,-rpath,"$cur_lib" -ltiffxx -ltiff \
         -o "$out_sub/test_tiffxx"
-    "$out_sub/test_tiffxx"
+    LD_LIBRARY_PATH="$cur_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$out_sub/test_tiffxx"
 
-    if [ "$run_static" = "1" ]; then
-        local static_args=("${STATIC_LINK_ARGS[@]}")
+    if [ "$run_static" = "1" ] || [ "$run_static_cxx" = "1" ]; then
+        local -a pc_static_flags=()
+        mapfile -t pc_static_flags < <(
+            PKG_CONFIG_PATH="$cur_lib/pkgconfig" pkg-config --static --cflags --libs libtiff-4 \
+                | tr ' ' '\n' | sed '/^$/d'
+        )
+        local -a static_c_args=()
+        local -a static_cxx_args=()
+        local item
+        for item in "${pc_static_flags[@]}"; do
+            if [ "$item" = "-ltiff" ]; then
+                static_c_args+=(-Wl,-Bstatic -ltiff -Wl,-Bdynamic)
+                static_cxx_args+=(-Wl,-Bstatic -ltiffxx -ltiff -Wl,-Bdynamic)
+            else
+                static_c_args+=("$item")
+                static_cxx_args+=("$item")
+            fi
+        done
         if [ -n "$extra_static_flags" ]; then
             # shellcheck disable=SC2206
-            static_args+=($extra_static_flags)
+            static_c_args+=($extra_static_flags)
+            # shellcheck disable=SC2206
+            static_cxx_args+=($extra_static_flags)
         fi
-        "$cc" -std=c11 -Wall -Wextra -Werror -O2 -g \
-            "$TEST_DIR/test_static_api.c" \
-            "${static_args[@]}" \
-            -o "$out_sub/test_static_api"
-        if ldd "$out_sub/test_static_api" | grep -q 'libtiff\.so'; then
-            echo "ERROR: test_static_api linked libtiff.so dynamically instead of libtiff.a!" >&2
-            exit 1
+
+        if [ "$run_static" = "1" ]; then
+            "$cc" -std=c11 -Wall -Wextra -Werror -O2 -g \
+                "$TEST_DIR/test_static_api.c" \
+                "${static_c_args[@]}" \
+                -o "$out_sub/test_static_api"
+            if ldd "$out_sub/test_static_api" | grep -q 'libtiff\.so'; then
+                echo "ERROR: test_static_api linked libtiff.so dynamically instead of libtiff.a!" >&2
+                exit 1
+            fi
+            "$out_sub/test_static_api" "$WORK"
         fi
-        "$out_sub/test_static_api" "$WORK"
+
+        if [ "$run_static_cxx" = "1" ]; then
+            "$cxx" -std=c++17 -Wall -Wextra -Werror -O2 -g \
+                "$TEST_DIR/test_tiffxx.cpp" \
+                "${static_cxx_args[@]}" \
+                -o "$out_sub/test_tiffxx_static"
+            if ldd "$out_sub/test_tiffxx_static" | grep -qE 'libtiff(xx)?\.so'; then
+                echo "ERROR: test_tiffxx_static linked libtiff/libtiffxx dynamically instead of static archives!" >&2
+                exit 1
+            fi
+            "$out_sub/test_tiffxx_static"
+        fi
     fi
 }
 
 if [ "${LIBTIFF_RS_COV_RUN:-0}" = "1" ]; then
     COV_CC="${CC:-clang}"
     COV_CXX="${CXX:-clang++}"
-    run_suite_with_toolchain "cov" "$COV_CC" "$COV_CXX" "" "" "-fprofile-instr-generate" "1"
+    run_suite_with_toolchain "cov" "$DIST_DIR" "$COV_CC" "$COV_CXX" "" "" "-fprofile-instr-generate" "1" "0"
     exit 0
+fi
+
+DEFAULT_CLANG="clang"
+DEFAULT_CLANGXX="clang++"
+if [ -x /usr/lib/llvm-22/bin/clang ]; then
+    DEFAULT_CLANG="/usr/lib/llvm-22/bin/clang"
+fi
+if [ -x /usr/lib/llvm-22/bin/clang++ ]; then
+    DEFAULT_CLANGXX="/usr/lib/llvm-22/bin/clang++"
 fi
 
 GCC_BIN="${GCC:-gcc}"
 GXX_BIN="${GXX:-g++}"
-CLANG_BIN="${CLANG:-clang}"
-CLANGXX_BIN="${CLANGXX:-clang++}"
+CLANG_BIN="${CLANG:-$DEFAULT_CLANG}"
+CLANGXX_BIN="${CLANGXX:-$DEFAULT_CLANGXX}"
 
-run_suite_with_toolchain "gcc" "$GCC_BIN" "$GXX_BIN" "" "" "" "1"
-run_suite_with_toolchain "clang" "$CLANG_BIN" "$CLANGXX_BIN" "" "" "" "1"
+run_suite_with_toolchain "gcc" "$DIST_DIR" "$GCC_BIN" "$GXX_BIN" "" "" "" "1" "1"
+run_suite_with_toolchain "clang" "$DIST_DIR" "$CLANG_BIN" "$CLANGXX_BIN" "" "" "" "1" "1"
 
-SAN_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
-echo "=== Running ASan + UBSan suite (detect_leaks=1) ==="
+echo "=== Building ASan + UBSan instrumented dist in $WORK/dist-san ==="
+CC="$CLANG_BIN" \
+CXX="$CLANGXX_BIN" \
+LIBTIFF_RS_CC="$CLANG_BIN" \
+SANITIZE=1 \
+DIST_DIR="$WORK/dist-san" \
+CARGO_TARGET_DIR="$WORK/target-san" \
+DIST_RPATH=1 \
+    "$ROOT/scripts/build_release_libs.sh" debug
+
+SAN_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -O1"
+echo "=== Running ASan + UBSan suite (detect_leaks=1) against instrumented c_shim/* ==="
 ASAN_OPTIONS="detect_leaks=1" \
 UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
-    run_suite_with_toolchain "clang-asan-ubsan" "$CLANG_BIN" "$CLANGXX_BIN" "$SAN_FLAGS" "$SAN_FLAGS" "" "0"
+    run_suite_with_toolchain "clang-asan-ubsan" "$WORK/dist-san" "$CLANG_BIN" "$CLANGXX_BIN" \
+        "$SAN_FLAGS" "$SAN_FLAGS" "$SAN_FLAGS" "1" "1"
 
-echo "PASS: All C ABI, static archive, C++ tiffxx, and ASan/UBSan checks passed."
+echo "PASS: All C ABI, static C/C++ archive, C++ tiffxx, and instrumented ASan/UBSan checks passed."

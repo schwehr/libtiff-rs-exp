@@ -22,17 +22,21 @@
  * OF THIS SOFTWARE.
  */
 
+#define _POSIX_C_SOURCE 200809L
+
 #include "tiffio.hxx"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <streambuf>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #define CHECK(cond)                                                                                \
@@ -47,6 +51,16 @@ namespace {
 
 void silent_error_handler(const char *, const char *, va_list) {}
 
+void throwing_error_handler(const char *, const char *, va_list) {
+    throw std::runtime_error("vw_err");
+}
+
+struct ScopedErrorHandler {
+    TIFFErrorHandler prev;
+    explicit ScopedErrorHandler(TIFFErrorHandler h) : prev(TIFFSetErrorHandler(h)) {}
+    ~ScopedErrorHandler() { (void)TIFFSetErrorHandler(prev); }
+};
+
 // Custom streambuf wrapping an in-memory byte vector with programmable fault/throw injection.
 class FaultyBuf : public std::streambuf {
   public:
@@ -59,9 +73,11 @@ class FaultyBuf : public std::streambuf {
     bool throw_on_seek = false;
     bool throw_on_seek_end = false;
     bool fail_write_short = false;
+    int fail_write_after_puts = -1;
     int fail_tellp_after_puts = -1;
     bool fail_all_seeks = false;
     bool shrink_end_to_zero = false;
+    bool reject_seek_past_eof = false;
     int puts_seen = 0;
 
     FaultyBuf() = default;
@@ -90,7 +106,8 @@ class FaultyBuf : public std::streambuf {
         if (throw_on_put) {
             throw std::runtime_error("injected xsputn throw");
         }
-        if (fail_write_short) {
+        if (fail_write_short ||
+            (fail_write_after_puts >= 0 && puts_seen >= fail_write_after_puts)) {
             return 0;
         }
         if (n <= 0) {
@@ -167,6 +184,9 @@ class FaultyBuf : public std::streambuf {
         if (target < 0) {
             return pos_type(off_type(-1));
         }
+        if (reject_seek_past_eof && static_cast<std::size_t>(target) > data.size()) {
+            return pos_type(off_type(-1));
+        }
         pos = static_cast<std::size_t>(target);
         return pos_type(target);
     }
@@ -178,6 +198,53 @@ class FaultyBuf : public std::streambuf {
         return seekoff(off_type(sp), std::ios_base::beg, which);
     }
 };
+
+struct ScopedTempDir {
+    std::string dir;
+    std::vector<std::string> files;
+    ScopedTempDir() {
+        const char *tmp_base = std::getenv("TEST_WORK_DIR");
+        if (!tmp_base || tmp_base[0] == '\0') {
+            tmp_base = std::getenv("TMPDIR");
+        }
+        if (!tmp_base || tmp_base[0] == '\0') {
+            tmp_base = "/tmp";
+        }
+        char dir_tmpl[512];
+        int tn = std::snprintf(dir_tmpl, sizeof(dir_tmpl), "%s/libtiff_cxx_test.XXXXXX", tmp_base);
+        CHECK(tn > 0 && static_cast<std::size_t>(tn) < sizeof(dir_tmpl));
+        char *tdir = mkdtemp(dir_tmpl);
+        CHECK(tdir != nullptr);
+        dir = tdir;
+    }
+    std::string file(const char *name) {
+        std::string p = dir + "/" + name;
+        files.push_back(p);
+        return p;
+    }
+    ~ScopedTempDir() {
+        for (const auto &f : files) {
+            unlink(f.c_str());
+        }
+        if (!dir.empty()) {
+            rmdir(dir.c_str());
+        }
+    }
+};
+
+std::string slurp_file(const std::string &path) {
+    std::ifstream ifs(path, std::ios::in | std::ios::binary | std::ios::ate);
+    CHECK(ifs.is_open());
+    std::ifstream::pos_type sz = ifs.tellg();
+    CHECK(sz >= 0);
+    std::string out(static_cast<std::size_t>(sz), '\0');
+    ifs.seekg(0, std::ios::beg);
+    if (sz > 0) {
+        ifs.read(&out[0], static_cast<std::streamsize>(sz));
+        CHECK(ifs.good());
+    }
+    return out;
+}
 
 void write_4x2_gray_tiff(TIFF *tif, uint8_t base_val) {
     CHECK(TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, 4U) == 1);
@@ -235,7 +302,7 @@ void test_null_and_invalid_open_guards() {
 }
 
 void test_sstream_roundtrip_and_uninit_tellp() {
-    // 1. std::ostringstream -> std::istringstream roundtrip
+    // 1. std::ostringstream -> std::istringstream roundtrip + tellp() at true EOF after close (`F7`)
     std::ostringstream oss;
     TIFF *wt = TIFFStreamOpen("oss_mem", &oss);
     CHECK(wt != nullptr);
@@ -244,6 +311,10 @@ void test_sstream_roundtrip_and_uninit_tellp() {
 
     std::string bytes = oss.str();
     CHECK(bytes.size() > 20);
+    CHECK(oss.tellp() == static_cast<std::streampos>(bytes.size()));
+    oss.write("TAIL", 4);
+    CHECK(oss.str().size() == bytes.size() + 4U);
+    CHECK(oss.str().compare(bytes.size(), 4U, "TAIL") == 0);
 
     std::istringstream iss(bytes);
     TIFF *rt = TIFFStreamOpen("iss_mem", &iss);
@@ -273,9 +344,10 @@ void test_sstream_roundtrip_and_uninit_tellp() {
     TIFFUnmapFileProc unmap_fn = TIFFGetUnmapFileProc(wt2);
     thandle_t os_fd = TIFFClientdata(wt2);
 
-    // _tiffosReadProc returns 0, map/unmap no-ops.
+    // _tiffosReadProc returns 0, map/unmap no-ops, (nullptr, 0) read/write return 0 cleanly.
     uint8_t tmp[4] = {0};
     CHECK(os_read(os_fd, tmp, 4) == 0);
+    CHECK(os_write(os_fd, nullptr, 0) == 0);
     void *mbase = nullptr;
     toff_t msz = 0;
     CHECK(map_fn(os_fd, &mbase, &msz) == 0);
@@ -298,11 +370,27 @@ void test_sstream_roundtrip_and_uninit_tellp() {
     CHECK(gseek(gfd, 12ULL, SEEK_CUR) == cur_sz + 12ULL);
     // SEEK_END past EOF -> zero-fills gap.
     CHECK(gseek(gfd, 4ULL, SEEK_END) == cur_sz + 16ULL);
-    // Invalid whence / negative seek / null fd / overflow checks on _tiffosSeekProc & _tiffosWriteProc.
+    // Verify actual '\0' zero-fill bytes in gap_oss.str()
+    {
+        std::string gbytes = gap_oss.str();
+        CHECK(gbytes.size() == cur_sz + 16ULL);
+        for (std::size_t idx = static_cast<std::size_t>(cur_sz); idx < gbytes.size(); idx++) {
+            CHECK(gbytes[idx] == '\0');
+        }
+    }
+    // Clear-state checks first so _tiffosSeekProc exercises invalid whence & INT64_MAX+1 bounds
     CHECK(gseek(nullptr, 0ULL, SEEK_SET) == static_cast<toff_t>(-1));
     CHECK(gseek(gfd, 0ULL, 99) == static_cast<toff_t>(-1));
     CHECK(gseek(gfd, static_cast<toff_t>(std::numeric_limits<int64_t>::max()) + 1ULL, SEEK_SET) ==
           static_cast<toff_t>(-1));
+    // INT64_MAX seek guard when orig_u > 0 across SEEK_CUR and SEEK_END (clear failbit between)
+    CHECK(gseek(gfd, static_cast<toff_t>(std::numeric_limits<int64_t>::max()), SEEK_CUR) ==
+          static_cast<toff_t>(-1));
+    gap_oss.clear();
+    CHECK(gseek(gfd, static_cast<toff_t>(std::numeric_limits<int64_t>::max()), SEEK_END) ==
+          static_cast<toff_t>(-1));
+    gap_oss.clear();
+    // Negative seek past start sets fail state -> os->fail() early return in seek, write, size!
     CHECK(gseek(gfd, static_cast<toff_t>(-1000), SEEK_CUR) == static_cast<toff_t>(-1));
     // Now gap_oss is in fail state -> os->fail() early return in seek, write, size!
     CHECK(gseek(gfd, 0ULL, SEEK_SET) == static_cast<toff_t>(-1));
@@ -337,6 +425,7 @@ void test_sstream_roundtrip_and_uninit_tellp() {
     TIFFSizeProc is_size = TIFFGetSizeProc(rt2);
 
     CHECK(is_write(ifd, tmp, 4) == 0);
+    CHECK(is_read(ifd, nullptr, 0) == 0);
     CHECK(is_size(ifd) == prefixed.size() - 4U);
     CHECK(is_size(nullptr) == 0ULL);
     CHECK(is_read(nullptr, tmp, 4) == -1);
@@ -365,6 +454,16 @@ void test_sstream_roundtrip_and_uninit_tellp() {
     uint8_t px2[8] = {0};
     CHECK(TIFFReadEncodedStrip(rt2, 0U, px2, 8) == 8);
     CHECK(px2[0] == 50U && px2[7] == 57U);
+
+    // istream short-read at EOF sets eofbit+failbit; is.clear() recovers SEEK_SET & size
+    CHECK(is_seek(ifd, static_cast<toff_t>(prefixed.size() - 6U), SEEK_SET) ==
+          static_cast<toff_t>(prefixed.size() - 6U));
+    uint8_t tail_buf[16] = {0};
+    CHECK(is_read(ifd, tail_buf, 16) == 2);
+    CHECK(iss_pref.eof());
+    iss_pref.clear();
+    CHECK(is_seek(ifd, 0ULL, SEEK_SET) == 0ULL);
+    CHECK(is_size(ifd) == prefixed.size() - 4U);
     TIFFClose(rt2);
 
     // 3. Uninitialized empty ostream where tellp() initially returns -1 before seeding '\0'
@@ -507,6 +606,249 @@ void test_throwing_streambuf_and_fault_branches() {
     ibuf.throw_on_seek_end = false;
 
     TIFFClose(rt);
+
+    // 3. Trigger throwing std::streambuf THROUGH Rust FFI frames (WriteEncodedStrip, WriteDirectory,
+    //    Flush, ReadEncodedStrip, ReadDirectory, TIFFClose) -> clean error returns & zero leak!
+    {
+        FaultyBuf wfb;
+        std::ostream wos(&wfb);
+        TIFF *wf = TIFFStreamOpen("rust_throw_w", &wos);
+        CHECK(wf != nullptr);
+        CHECK(TIFFSetField(wf, TIFFTAG_IMAGEWIDTH, 4U) == 1);
+        CHECK(TIFFSetField(wf, TIFFTAG_IMAGELENGTH, 2U) == 1);
+        CHECK(TIFFSetField(wf, TIFFTAG_BITSPERSAMPLE, 8) == 1);
+        CHECK(TIFFSetField(wf, TIFFTAG_SAMPLESPERPIXEL, 1) == 1);
+        CHECK(TIFFSetField(wf, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK) == 1);
+        CHECK(TIFFSetField(wf, TIFFTAG_ROWSPERSTRIP, 2U) == 1);
+        uint8_t px8[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+
+        wos.exceptions(std::ios::badbit);
+        wfb.throw_on_put = true;
+        CHECK(TIFFWriteEncodedStrip(wf, 0U, px8, 8) == -1);
+        wos.exceptions(std::ios::goodbit);
+        wos.clear();
+        wfb.throw_on_put = false;
+
+        CHECK(TIFFWriteEncodedStrip(wf, 0U, px8, 8) == 8);
+
+        wos.exceptions(std::ios::badbit);
+        wfb.throw_on_put = true;
+        CHECK(TIFFWriteDirectory(wf) == 0);
+        wos.exceptions(std::ios::goodbit);
+        wos.clear();
+        wfb.throw_on_put = false;
+        CHECK(TIFFWriteDirectory(wf) == 1);
+
+        CHECK(TIFFSetField(wf, TIFFTAG_IMAGEWIDTH, 4U) == 1);
+        CHECK(TIFFSetField(wf, TIFFTAG_IMAGELENGTH, 2U) == 1);
+        CHECK(TIFFSetField(wf, TIFFTAG_BITSPERSAMPLE, 8) == 1);
+        CHECK(TIFFSetField(wf, TIFFTAG_SAMPLESPERPIXEL, 1) == 1);
+        CHECK(TIFFSetField(wf, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK) == 1);
+        CHECK(TIFFSetField(wf, TIFFTAG_ROWSPERSTRIP, 2U) == 1);
+        CHECK(TIFFWriteEncodedStrip(wf, 0U, px8, 8) == 8);
+
+        wos.exceptions(std::ios::badbit);
+        wfb.throw_on_seek = true;
+        CHECK(TIFFFlush(wf) == 0);
+        wos.exceptions(std::ios::goodbit);
+        wos.clear();
+        wfb.throw_on_seek = false;
+
+        // TIFFClose while stream throws on put/seek must not throw across C ABI or leak
+        wos.exceptions(std::ios::badbit);
+        wfb.throw_on_put = true;
+        TIFFClose(wf);
+    }
+
+    {
+        // Multi-directory bytes generated via readable+writable TIFFOpen for read-path throws through Rust FFI
+        ScopedTempDir td;
+        std::string mpath = td.file("multi_seed.tif");
+        TIFF *mw = TIFFOpen(mpath.c_str(), "w");
+        CHECK(mw != nullptr);
+        write_4x2_gray_tiff(mw, 1U);
+        write_4x2_gray_tiff(mw, 2U);
+        TIFFClose(mw);
+
+        FaultyBuf rfb(slurp_file(mpath));
+        std::istream ris(&rfb);
+        TIFF *rf = TIFFStreamOpen("rust_throw_r", &ris);
+        CHECK(rf != nullptr);
+
+        uint8_t out8[8] = {0};
+        ris.exceptions(std::ios::badbit);
+        rfb.throw_on_get = true;
+        CHECK(TIFFReadEncodedStrip(rf, 0U, out8, 8) == -1);
+        ris.exceptions(std::ios::goodbit);
+        ris.clear();
+        rfb.throw_on_get = false;
+
+        ris.exceptions(std::ios::badbit);
+        rfb.throw_on_get = true;
+        rfb.throw_on_seek = true;
+        CHECK(TIFFReadDirectory(rf) == 0);
+        ris.exceptions(std::ios::goodbit);
+        ris.clear();
+        rfb.throw_on_get = false;
+        rfb.throw_on_seek = false;
+
+        ris.exceptions(std::ios::badbit);
+        rfb.throw_on_seek = true;
+        TIFFClose(rf);
+    }
+
+    // 4. Mid-fill 4096-byte chunked write failure in _tiffosSeekProc (!os->good() break)
+    {
+        FaultyBuf mfb;
+        std::ostream mos(&mfb);
+        TIFF *mf = TIFFStreamOpen("midfill", &mos);
+        CHECK(mf != nullptr);
+        thandle_t mfd = TIFFClientdata(mf);
+        TIFFSeekProc mseek = TIFFGetSeekProc(mf);
+        TIFFSizeProc msize = TIFFGetSizeProc(mf);
+        toff_t base = msize(mfd);
+        CHECK(base >= 8ULL);
+        int puts_before = mfb.puts_seen;
+        mfb.reject_seek_past_eof = true;
+        mfb.fail_write_after_puts = puts_before + 1;
+        CHECK(mseek(mfd, base + 10000ULL, SEEK_SET) == static_cast<toff_t>(-1));
+        CHECK(mfb.puts_seen == puts_before + 1);
+        mfb.fail_write_after_puts = -1;
+        mfb.reject_seek_past_eof = false;
+        mos.clear();
+        TIFFClose(mf);
+    }
+}
+
+void test_visionworkbench_unwind_and_streams() {
+    // 1. VisionWorkbench-style C++ exception unwind from TIFFErrorHandler across extern "C-unwind"
+    {
+        ScopedErrorHandler guard(throwing_error_handler);
+        bool caught = false;
+        try {
+            (void)TIFFOpen("/nonexistent_libtiff_rs_vw_probe.tif", "r");
+        } catch (const std::runtime_error &e) {
+            caught = (std::strcmp(e.what(), "vw_err") == 0);
+        }
+        CHECK(caught);
+
+        // Also unwind out of an open-handle error through Rust FFI frames cleanly
+        std::ostringstream os;
+        TIFF *tw = TIFFStreamOpen("vw_open", &os);
+        CHECK(tw != nullptr);
+        write_4x2_gray_tiff(tw, 7U);
+        TIFFClose(tw);
+
+        std::istringstream is(os.str());
+        TIFF *tr = TIFFStreamOpen("vw_open_r", &is);
+        CHECK(tr != nullptr);
+        uint8_t dummy[8] = {0};
+        bool caught_open = false;
+        try {
+            (void)TIFFReadEncodedStrip(tr, 999U, dummy, 8);
+        } catch (const std::runtime_error &e) {
+            caught_open = (std::strcmp(e.what(), "vw_err") == 0);
+        }
+        CHECK(caught_open);
+        TIFFClose(tr);
+    }
+
+    // 2. Compressed multi-IFD (LZW tiled + Deflate striped) + std::fstream + BigTIFF stream readback
+    {
+        ScopedTempDir td;
+        std::string comp_path = td.file("comp_multi.tif");
+        TIFF *w = TIFFOpen(comp_path.c_str(), "w");
+        CHECK(w != nullptr);
+
+        // IFD 0: LZW tiled
+        CHECK(TIFFSetField(w, TIFFTAG_IMAGEWIDTH, 16U) == 1);
+        CHECK(TIFFSetField(w, TIFFTAG_IMAGELENGTH, 16U) == 1);
+        CHECK(TIFFSetField(w, TIFFTAG_TILEWIDTH, 16U) == 1);
+        CHECK(TIFFSetField(w, TIFFTAG_TILELENGTH, 16U) == 1);
+        CHECK(TIFFSetField(w, TIFFTAG_BITSPERSAMPLE, 8) == 1);
+        CHECK(TIFFSetField(w, TIFFTAG_SAMPLESPERPIXEL, 1) == 1);
+        CHECK(TIFFSetField(w, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK) == 1);
+        CHECK(TIFFSetField(w, TIFFTAG_COMPRESSION, COMPRESSION_LZW) == 1);
+        uint8_t tile0[256];
+        for (int i = 0; i < 256; i++) {
+            tile0[i] = static_cast<uint8_t>((i * 5) & 0xFF);
+        }
+        CHECK(TIFFWriteEncodedTile(w, 0U, tile0, 256) == 256);
+        CHECK(TIFFWriteDirectory(w) == 1);
+
+        // IFD 1: Deflate striped
+        CHECK(TIFFSetField(w, TIFFTAG_IMAGEWIDTH, 8U) == 1);
+        CHECK(TIFFSetField(w, TIFFTAG_IMAGELENGTH, 4U) == 1);
+        CHECK(TIFFSetField(w, TIFFTAG_BITSPERSAMPLE, 8) == 1);
+        CHECK(TIFFSetField(w, TIFFTAG_SAMPLESPERPIXEL, 3) == 1);
+        CHECK(TIFFSetField(w, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB) == 1);
+        CHECK(TIFFSetField(w, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG) == 1);
+        CHECK(TIFFSetField(w, TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE) == 1);
+        CHECK(TIFFSetField(w, TIFFTAG_ROWSPERSTRIP, 4U) == 1);
+        uint8_t strip1[8 * 4 * 3];
+        for (std::size_t i = 0; i < sizeof(strip1); i++) {
+            strip1[i] = static_cast<uint8_t>((i * 3U + 11U) & 0xFFU);
+        }
+        CHECK(TIFFWriteEncodedStrip(w, 0U, strip1, static_cast<tmsize_t>(sizeof(strip1))) ==
+              static_cast<tmsize_t>(sizeof(strip1)));
+        CHECK(TIFFWriteDirectory(w) == 1);
+        TIFFClose(w);
+
+        std::istringstream iss(slurp_file(comp_path));
+        TIFF *r = TIFFStreamOpen("comp_multi_r", &iss);
+        CHECK(r != nullptr);
+        uint8_t tile_out[256] = {0};
+        CHECK(TIFFReadEncodedTile(r, 0U, tile_out, 256) == 256);
+        CHECK(std::memcmp(tile_out, tile0, sizeof(tile0)) == 0);
+        CHECK(TIFFReadDirectory(r) == 1);
+        uint8_t strip_out[8 * 4 * 3] = {0};
+        CHECK(TIFFReadEncodedStrip(r, 0U, strip_out, static_cast<tmsize_t>(sizeof(strip_out))) ==
+              static_cast<tmsize_t>(sizeof(strip_out)));
+        CHECK(std::memcmp(strip_out, strip1, sizeof(strip1)) == 0);
+        TIFFClose(r);
+
+        // std::fstream write + read round-trip
+        std::string fspath = td.file("stream_test.tif");
+        {
+            std::fstream fs(fspath,
+                            std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
+            CHECK(fs.is_open());
+            TIFF *fw = TIFFStreamOpen("fs_w", static_cast<std::ostream *>(&fs));
+            CHECK(fw != nullptr);
+            write_4x2_gray_tiff(fw, 42U);
+            TIFFClose(fw);
+
+            fs.seekg(0, std::ios::beg);
+            TIFF *fr = TIFFStreamOpen("fs_r", static_cast<std::istream *>(&fs));
+            CHECK(fr != nullptr);
+            uint8_t fpx[8] = {0};
+            CHECK(TIFFReadEncodedStrip(fr, 0U, fpx, 8) == 8);
+            for (int i = 0; i < 8; i++) {
+                CHECK(fpx[i] == static_cast<uint8_t>(42 + i));
+            }
+            TIFFClose(fr);
+        }
+
+        // BigTIFF stream read round-trip
+        std::string btpath = td.file("bigtiff_stream.tif");
+        TIFF *bt = TIFFOpen(btpath.c_str(), "w8");
+        CHECK(bt != nullptr);
+        write_4x2_gray_tiff(bt, 120U);
+        TIFFClose(bt);
+
+        {
+            std::ifstream bfs(btpath, std::ios::in | std::ios::binary);
+            CHECK(bfs.is_open());
+            TIFF *br = TIFFStreamOpen("big_is", &bfs);
+            CHECK(br != nullptr && TIFFIsBigTIFF(br) == 1);
+            uint8_t bpx[8] = {0};
+            CHECK(TIFFReadEncodedStrip(br, 0U, bpx, 8) == 8);
+            for (int i = 0; i < 8; i++) {
+                CHECK(bpx[i] == static_cast<uint8_t>(120 + i));
+            }
+            TIFFClose(br);
+        }
+    }
 }
 
 }  // namespace
@@ -517,6 +859,7 @@ int main() {
     test_null_and_invalid_open_guards();
     test_sstream_roundtrip_and_uninit_tellp();
     test_throwing_streambuf_and_fault_branches();
+    test_visionworkbench_unwind_and_streams();
 
     (void)TIFFSetErrorHandler(prev_err);
     std::printf("PASS: test_tiffxx (all C++ stream, fault, and exception-firewall tests passed)\n");

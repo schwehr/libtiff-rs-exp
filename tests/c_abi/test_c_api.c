@@ -66,6 +66,15 @@ extern int TIFFSetCompressionScheme(TIFF *tif, int scheme);
     } while (0)
 
 static const char *g_work_dir = NULL;
+static char g_owned_tmpdir[PATH_MAX] = "";
+
+static void cleanup_owned_work_dir(void) {
+    if (g_owned_tmpdir[0] != '\0') {
+        /* Best-effort cleanup of temp dir if empty after test unlinks */
+        rmdir(g_owned_tmpdir);
+        g_owned_tmpdir[0] = '\0';
+    }
+}
 
 static void make_work_path(char *out, size_t out_sz, const char *name) {
     int n = snprintf(out, out_sz, "%s/%s", g_work_dir, name);
@@ -244,6 +253,12 @@ static void global_err_fn(const char *module, const char *fmt, va_list ap) {
     record_diag(&g_err_cap, NULL, NULL, module, fmt, ap);
 }
 
+static void global_err_noop(const char *module, const char *fmt, va_list ap) {
+    (void)module;
+    (void)fmt;
+    (void)ap;
+}
+
 static void global_err_ext_fn(thandle_t fd, const char *module, const char *fmt, va_list ap) {
     record_diag(&g_err_ext_cap, NULL, fd, module, fmt, ap);
 }
@@ -329,6 +344,7 @@ static void test_open_close_accessors_flags_and_options(void) {
     /* File open/write/flush/close + reopen */
     TIFF *tf = TIFFOpen(path, "wl");
     CHECK(tf != NULL);
+    TIFFSetWriteOffset(tf, 64ULL);
     CHECK(TIFFIsBigEndian(tf) == 0);
     CHECK(TIFFIsByteSwapped(tf) == 0);
     CHECK(TIFFIsBigTIFF(tf) == 0);
@@ -378,6 +394,7 @@ static void test_open_close_accessors_flags_and_options(void) {
     CHECK(TIFFSetMode(tfd, O_RDONLY) == O_RDWR);
 
     uint8_t got_px[8] = {0};
+    CHECK(TIFFGetStrileOffset(tfd, 0U) >= 64ULL);
     CHECK(TIFFReadEncodedStrip(tfd, 0, got_px, 8) == 8);
     CHECK(memcmp(got_px, px, 8) == 0);
 
@@ -621,7 +638,7 @@ static int call_vget_def(TIFF *tif, uint32_t tag, ...) {
     return r;
 }
 
-#define CUSTOM_CHAIN_TAG 65201U
+#define CUSTOM_CHAIN_TAG 65601U
 
 typedef struct {
     TIFFTagMethods orig;
@@ -658,7 +675,9 @@ static int chain_vget(TIFF *tif, uint32_t tag, va_list ap) {
 
 static void chain_printdir(TIFF *tif, FILE *fd, long flags) {
     g_chain.print_hits++;
-    g_chain.orig.printdir(tif, fd, flags);
+    if (g_chain.orig.printdir != NULL) {
+        g_chain.orig.printdir(tif, fd, flags);
+    }
     if (g_chain.has_custom && fd) {
         fprintf(fd, "  CustomChainTag: %u\n", g_chain.custom_val);
     }
@@ -668,13 +687,14 @@ static int g_extender_calls = 0;
 
 static void custom_tag_extender(TIFF *tif) {
     static const TIFFFieldInfo extra_fields[] = {
+        {CUSTOM_CHAIN_TAG, 1, 1, TIFF_LONG, 0, 0, 0, "CustomChainTag"},
         {65210U, 1, 1, TIFF_LONG, FIELD_CUSTOM, 1, 0, "ExtLong"},
         {65211U, TIFF_VARIABLE, TIFF_VARIABLE, TIFF_BYTE, FIELD_CUSTOM, 1, 1, "ExtBytes"},
         {65212U, TIFF_VARIABLE2, TIFF_VARIABLE2, TIFF_DOUBLE, FIELD_CUSTOM, 1, 1, "ExtDoubles32"},
         {65213U, 1, 1, TIFF_ASCII, FIELD_CUSTOM, 1, 0, "ExtAscii"},
     };
     g_extender_calls++;
-    CHECK(TIFFMergeFieldInfo(tif, extra_fields, 4) == 0);
+    CHECK(TIFFMergeFieldInfo(tif, extra_fields, 5) == 0);
 }
 
 static void test_tags_extender_field_meta_and_chaining(void) {
@@ -682,9 +702,20 @@ static void test_tags_extender_field_meta_and_chaining(void) {
     CHECK(ver != NULL);
     CHECK(strstr(ver, "LIBTIFF, Version 4.7.2") != NULL);
     CHECK(strstr(ver, "Sam Leffler") != NULL);
+    CHECK(strstr(ver, "Silicon Graphics") != NULL);
+    int ver_nls = 0;
+    for (const char *vp = ver; *vp != '\0'; vp++) {
+        if (*vp == '\n') {
+            ver_nls++;
+        }
+    }
+    CHECK(ver_nls == 2);
 
-    /* TIFFDataWidth across all TIFFDataType enum entries */
-    CHECK(TIFFDataWidth(TIFF_NOTYPE) == 0);
+    /* TIFFDataWidth across all TIFFDataType enum entries (NOTYPE == 1, invalid 14/15/19 == 0) */
+    CHECK(TIFFDataWidth(TIFF_NOTYPE) == 1);
+    CHECK(TIFFDataWidth((TIFFDataType)14) == 0);
+    CHECK(TIFFDataWidth((TIFFDataType)15) == 0);
+    CHECK(TIFFDataWidth((TIFFDataType)19) == 0);
     CHECK(TIFFDataWidth(TIFF_BYTE) == 1);
     CHECK(TIFFDataWidth(TIFF_ASCII) == 1);
     CHECK(TIFFDataWidth(TIFF_SHORT) == 2);
@@ -736,10 +767,24 @@ static void test_tags_extender_field_meta_and_chaining(void) {
     CHECK(f_ext_b != NULL && TIFFFieldPassCount(f_ext_b) == 1 && TIFFFieldSetGetCountSize(f_ext_b) == 2);
     CHECK(f_ext_name != NULL && TIFFFieldTag(f_ext_name) == 65212U && TIFFFieldSetGetCountSize(f_ext_name) == 4);
 
-    /* TIFFTagMethods chaining */
+    /* TIFFFieldSetGetSize upstream parity for pairs, multi-tables, and IFD8 */
+    const TIFFField *f_pn = TIFFFindField(tif, TIFFTAG_PAGENUMBER, TIFF_ANY);
+    const TIFFField *f_cm = TIFFFindField(tif, TIFFTAG_COLORMAP, TIFF_ANY);
+    const TIFFField *f_tf = TIFFFindField(tif, TIFFTAG_TRANSFERFUNCTION, TIFF_ANY);
+    const TIFFField *f_so = TIFFFindField(tif, TIFFTAG_STRIPOFFSETS, TIFF_ANY);
+    const TIFFField *f_si = TIFFFindField(tif, TIFFTAG_SUBIFD, TIFF_ANY);
+    const TIFFField *f_gp = TIFFFindField(tif, TIFFTAG_GLOBALPARAMETERSIFD, TIFF_ANY);
+    CHECK(f_pn != NULL && TIFFFieldSetGetSize(f_pn) == 4);
+    CHECK(f_cm != NULL && TIFFFieldSetGetSize(f_cm) == 1);
+    CHECK(f_tf != NULL && TIFFFieldSetGetSize(f_tf) == 1);
+    CHECK(f_so != NULL && TIFFFieldSetGetSize(f_so) == 1);
+    CHECK(f_si != NULL && TIFFFieldSetGetSize(f_si) == 8);
+    CHECK(f_gp != NULL && TIFFFieldSetGetSize(f_gp) == 8);
+
+    /* TIFFTagMethods chaining (upstream default printdir == NULL) */
     memset(&g_chain, 0, sizeof(g_chain));
     TIFFTagMethods *tm = TIFFAccessTagMethods(tif);
-    CHECK(tm != NULL && tm->vsetfield != NULL && tm->vgetfield != NULL && tm->printdir != NULL);
+    CHECK(tm != NULL && tm->vsetfield != NULL && tm->vgetfield != NULL && tm->printdir == NULL);
     g_chain.orig = *tm;
     tm->vsetfield = chain_vset;
     tm->vgetfield = chain_vget;
@@ -749,6 +794,10 @@ static void test_tags_extender_field_meta_and_chaining(void) {
     uint32_t chain_got = 0;
     CHECK(TIFFGetField(tif, CUSTOM_CHAIN_TAG, &chain_got) == 1);
     CHECK(chain_got == 0xCAFEBABEU);
+    uint32_t chain_def = 0;
+    int vget_before_def = g_chain.vget_hits;
+    CHECK(TIFFGetFieldDefaulted(tif, CUSTOM_CHAIN_TAG, &chain_def) == 1);
+    CHECK(chain_def == 0xCAFEBABEU && g_chain.vget_hits > vget_before_def);
 
     /* Variadic Set/Get/GetDefaulted/VSet/VGet/VGetDefaulted/Unset across types */
     CHECK(call_vset(tif, TIFFTAG_IMAGEWIDTH, 8U) == 1);
@@ -763,6 +812,10 @@ static void test_tags_extender_field_meta_and_chaining(void) {
     CHECK(TIFFSetField(tif, TIFFTAG_DOTRANGE, 0, 255) == 1);
     uint16_t extra_samples[1] = {EXTRASAMPLE_UNASSALPHA};
     CHECK(TIFFSetField(tif, TIFFTAG_EXTRASAMPLES, 1, extra_samples) == 1);
+    uint16_t got_es_pre_cnt = 0;
+    uint16_t *got_es_pre = NULL;
+    CHECK(TIFFGetField(tif, TIFFTAG_EXTRASAMPLES, &got_es_pre_cnt, &got_es_pre) == 1 &&
+          got_es_pre_cnt == 1 && got_es_pre != NULL && got_es_pre[0] == EXTRASAMPLE_UNASSALPHA);
     CHECK(TIFFSetField(tif, TIFFTAG_MATTEING, 1) == 1);
     uint16_t matte = 0;
     CHECK(TIFFGetField(tif, TIFFTAG_MATTEING, &matte) == 1 && matte == 1);
@@ -817,17 +870,65 @@ static void test_tags_extender_field_meta_and_chaining(void) {
     CHECK(TIFFGetField(tif, TIFFTAG_SMINSAMPLEVALUE, &got_mins) == 1 && got_mins[1] == 2.0);
     CHECK(TIFFUnsetField(tif, TIFFTAG_PERSAMPLE) == 1);
 
-    uint16_t def_resunit = 0;
+    uint16_t def_resunit = 0, def_orient = 0, def_dt = 99, def_pred = 99;
     CHECK(call_vget_def(tif, TIFFTAG_RESOLUTIONUNIT, &def_resunit) == 1);
     CHECK(def_resunit == RESUNIT_INCH);
+    CHECK(TIFFGetFieldDefaulted(tif, TIFFTAG_ORIENTATION, &def_orient) == 1);
+    CHECK(def_orient == ORIENTATION_TOPLEFT);
+    /* PREDICTOR has no meaningful default under COMPRESSION_NONE -> returns 0 and writes 0 */
+    CHECK(TIFFGetFieldDefaulted(tif, TIFFTAG_PREDICTOR, &def_pred) == 0 && def_pred == 0);
+    /* Temporarily inspect unset DATATYPE default on separate read/minimal check */
+    {
+        MemBuf mb_dt;
+        mem_buf_init(&mb_dt);
+        TIFF *tdt = open_mem_client("def_dt.tif", "w", &mb_dt, NULL);
+        CHECK(tdt != NULL);
+        CHECK(TIFFGetFieldDefaulted(tdt, TIFFTAG_DATATYPE, &def_dt) == 1 && def_dt == 0U);
+        TIFFClose(tdt);
+        mem_buf_free(&mb_dt);
+    }
 
     uint32_t got_w = 0;
     const char *got_desc = NULL;
+    float got_xr = 0.0f, got_yr = 0.0f;
+    uint16_t got_pg = 0, got_pgtot = 0;
+    uint16_t got_dr0 = 0, got_dr1 = 0;
+    uint16_t got_es_cnt = 0;
+    uint16_t *got_es = NULL;
+    uint16_t *got_tf0 = NULL, *got_tf1 = NULL, *got_tf2 = NULL;
+    uint16_t *got_cm0 = NULL, *got_cm1 = NULL, *got_cm2 = NULL;
+    const char *got_inks = NULL;
+    uint16_t got_ninks = 0;
+    uint32_t got_ext_l = 0;
+    const char *got_ext_a = NULL;
     uint16_t got_eb_cnt = 0;
     uint8_t *got_eb = NULL;
     uint32_t got_ed_cnt = 0;
     double *got_ed = NULL;
     CHECK(call_vget(tif, TIFFTAG_IMAGEWIDTH, &got_w) == 1 && got_w == 8U);
+    CHECK(TIFFGetField(tif, TIFFTAG_XRESOLUTION, &got_xr) == 1 && fabs(got_xr - 150.0f) < 1e-4f);
+    CHECK(TIFFGetField(tif, TIFFTAG_YRESOLUTION, &got_yr) == 1 && fabs(got_yr - 300.0f) < 1e-4f);
+    CHECK(TIFFGetField(tif, TIFFTAG_PAGENUMBER, &got_pg, &got_pgtot) == 1 && got_pg == 1 &&
+          got_pgtot == 3);
+    CHECK(TIFFGetField(tif, TIFFTAG_DOTRANGE, &got_dr0, &got_dr1) == 1 && got_dr0 == 0 &&
+          got_dr1 == 255);
+    /* MATTEING == 1 overwrites EXTRASAMPLES to [EXTRASAMPLE_ASSOCALPHA] (upstream parity) */
+    CHECK(TIFFGetField(tif, TIFFTAG_EXTRASAMPLES, &got_es_cnt, &got_es) == 1 && got_es_cnt == 1 &&
+          got_es != NULL && got_es[0] == EXTRASAMPLE_ASSOCALPHA);
+    CHECK(TIFFGetField(tif, TIFFTAG_TRANSFERFUNCTION, &got_tf0, &got_tf1, &got_tf2) == 1 &&
+          got_tf0 != NULL && got_tf1 != NULL && got_tf2 != NULL);
+    CHECK(memcmp(got_tf0, tf_r, sizeof(tf_r)) == 0 && memcmp(got_tf1, tf_g, sizeof(tf_g)) == 0 &&
+          memcmp(got_tf2, tf_b, sizeof(tf_b)) == 0);
+    CHECK(TIFFGetField(tif, TIFFTAG_COLORMAP, &got_cm0, &got_cm1, &got_cm2) == 1 &&
+          got_cm0 != NULL && got_cm1 != NULL && got_cm2 != NULL);
+    CHECK(memcmp(got_cm0, tf_r, sizeof(tf_r)) == 0 && memcmp(got_cm1, tf_g, sizeof(tf_g)) == 0 &&
+          memcmp(got_cm2, tf_b, sizeof(tf_b)) == 0);
+    /* INKNAMES get takes single `const char **` (no count out-arg in upstream LibTIFF) */
+    CHECK(TIFFGetField(tif, TIFFTAG_INKNAMES, &got_inks) == 1 && got_inks != NULL &&
+          memcmp(got_inks, inks, sizeof(inks) - 1U) == 0);
+    CHECK(TIFFGetField(tif, TIFFTAG_NUMBEROFINKS, &got_ninks) == 1 && got_ninks == 3);
+    CHECK(TIFFGetField(tif, 65210U, &got_ext_l) == 1 && got_ext_l == 424242U);
+    CHECK(TIFFGetField(tif, 65213U, &got_ext_a) == 1 && strcmp(got_ext_a, "custom_str") == 0);
     CHECK(TIFFGetField(tif, TIFFTAG_IMAGEDESCRIPTION, &got_desc) == 1 &&
           strcmp(got_desc, "c_abi_test_img") == 0);
     CHECK(TIFFGetField(tif, 65211U, &got_eb_cnt, &got_eb) == 1 && got_eb_cnt == 4 &&
@@ -854,7 +955,9 @@ static void test_tags_extender_field_meta_and_chaining(void) {
     CHECK(pbuf != NULL);
     size_t pr = fread(pbuf, 1, (size_t)plen, pf);
     CHECK(pr == (size_t)plen);
-    CHECK(strstr(pbuf, "CustomChainTag: 3405691582") != NULL);
+    const char *std_hit = strstr(pbuf, "Image Width:");
+    const char *chain_hit = strstr(pbuf, "CustomChainTag: 3405691582");
+    CHECK(std_hit != NULL && chain_hit != NULL && std_hit < chain_hit);
     free(pbuf);
     fclose(pf);
     unlink(ppath);
@@ -1053,6 +1156,20 @@ static void test_io_codecs_swab_color_and_alloc(void) {
     CHECK(_TIFFmemcmp(m1, m2, 32) > 0);
     m2 = (uint8_t *)_TIFFrealloc(m2, 64);
     CHECK(m2 != NULL);
+    for (int i = 0; i < 32; i++) {
+        CHECK(m2[i] == 0x5A);
+    }
+    m2 = (uint8_t *)_TIFFrealloc(m2, 16);
+    CHECK(m2 != NULL);
+    for (int i = 0; i < 16; i++) {
+        CHECK(m2[i] == 0x5A);
+    }
+    uint8_t *m_null = (uint8_t *)_TIFFrealloc(NULL, 16);
+    CHECK(m_null != NULL);
+    m_null[0] = 0x11;
+    m_null[15] = 0x22;
+    _TIFFfree(m_null);
+    _TIFFfree(NULL);
     _TIFFfree(m1);
     _TIFFfree(m2);
 
@@ -1086,11 +1203,24 @@ static void test_io_codecs_swab_color_and_alloc(void) {
     TIFFSwabLong8(&s64);
     CHECK(s64 == 0x0807060504030201ULL);
     float f32 = 1.5f;
+    uint8_t f32_orig[4], f32_swab[4];
+    memcpy(f32_orig, &f32, 4);
     TIFFSwabFloat(&f32);
+    memcpy(f32_swab, &f32, 4);
+    for (int i = 0; i < 4; i++) {
+        CHECK(f32_swab[i] == f32_orig[3 - i]);
+    }
     TIFFSwabFloat(&f32);
     CHECK(f32 == 1.5f);
+
     double f64 = -42.25;
+    uint8_t f64_orig[8], f64_swab[8];
+    memcpy(f64_orig, &f64, 8);
     TIFFSwabDouble(&f64);
+    memcpy(f64_swab, &f64, 8);
+    for (int i = 0; i < 8; i++) {
+        CHECK(f64_swab[i] == f64_orig[7 - i]);
+    }
     TIFFSwabDouble(&f64);
     CHECK(f64 == -42.25);
 
@@ -1107,11 +1237,28 @@ static void test_io_codecs_swab_color_and_alloc(void) {
     TIFFSwabArrayOfLong8(a64, 1);
     CHECK(a64[0] == 0x0807060504030201ULL);
     float af32[2] = {1.0f, 2.0f};
+    uint8_t af32_orig[8], af32_swab[8];
+    memcpy(af32_orig, af32, 8);
     TIFFSwabArrayOfFloat(af32, 2);
+    memcpy(af32_swab, af32, 8);
+    for (int e = 0; e < 2; e++) {
+        for (int b = 0; b < 4; b++) {
+            CHECK(af32_swab[e * 4 + b] == af32_orig[e * 4 + (3 - b)]);
+        }
+    }
     TIFFSwabArrayOfFloat(af32, 2);
     CHECK(af32[0] == 1.0f && af32[1] == 2.0f);
+
     double af64[2] = {3.0, 4.0};
+    uint8_t af64_orig[16], af64_swab[16];
+    memcpy(af64_orig, af64, 16);
     TIFFSwabArrayOfDouble(af64, 2);
+    memcpy(af64_swab, af64, 16);
+    for (int e = 0; e < 2; e++) {
+        for (int b = 0; b < 8; b++) {
+            CHECK(af64_swab[e * 8 + b] == af64_orig[e * 8 + (7 - b)]);
+        }
+    }
     TIFFSwabArrayOfDouble(af64, 2);
     CHECK(af64[0] == 3.0 && af64[1] == 4.0);
 
@@ -1132,9 +1279,10 @@ static void test_io_codecs_swab_color_and_alloc(void) {
     CHECK(TIFFCIELabToRGBInit(cielab, &disp, ref_white) == 0);
     float lx = 0, ly = 0, lz = 0;
     TIFFCIELabToXYZ(cielab, 200U, 10, -5, &lx, &ly, &lz);
+    CHECK(lx > 50.0f && lx < 65.0f && ly > 48.0f && ly < 60.0f && lz > 42.0f && lz < 55.0f);
     uint32_t lr = 0, lg = 0, lb = 0;
     TIFFXYZToRGB(cielab, lx, ly, lz, &lr, &lg, &lb);
-    CHECK(lr <= 255U && lg <= 255U && lb <= 255U);
+    CHECK(lr >= 200U && lr <= 255U && lg >= 160U && lg <= 220U && lb >= 150U && lb <= 210U);
     _TIFFfree(cielab);
 
     size_t ycbcr_hdr_rounded =
@@ -1164,7 +1312,11 @@ static void test_io_codecs_swab_color_and_alloc(void) {
     while (codecs[codec_count].name != NULL) {
         codec_count++;
     }
-    CHECK(codec_count >= 5);
+    CHECK(codec_count >= 21);
+    CHECK(codecs[0].scheme == COMPRESSION_NONE && strcmp(codecs[0].name, "None") == 0);
+    CHECK(codecs[1].scheme == COMPRESSION_LZW && strcmp(codecs[1].name, "LZW") == 0);
+    CHECK(codecs[codec_count - 1].scheme == COMPRESSION_LERC &&
+          strcmp(codecs[codec_count - 1].name, "LERC") == 0);
     _TIFFfree(codecs);
 
     g_custom_codec_init_calls = 0;
@@ -1204,7 +1356,7 @@ static void test_io_codecs_swab_color_and_alloc(void) {
     CHECK(TIFFSetupStrips(ts) == 1);
     CHECK(TIFFWriteCheck(ts, 0, "striped") == 1);
     CHECK(TIFFWriteBufferSetup(ts, NULL, -1) == 1);
-    CHECK(TIFFGetMaxCompressionRatio(ts) >= 1ULL);
+    CHECK(TIFFGetMaxCompressionRatio(ts) == 1032ULL);
     CHECK(TIFFScanlineSize(ts) == 30);
     CHECK(TIFFScanlineSize64(ts) == 30ULL);
     CHECK(TIFFRasterScanlineSize(ts) == 30);
@@ -1295,6 +1447,7 @@ static void test_io_codecs_swab_color_and_alloc(void) {
     CHECK(TIFFSetField(tt, TIFFTAG_SAMPLESPERPIXEL, 1) == 1);
     CHECK(TIFFSetField(tt, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK) == 1);
     CHECK(TIFFSetField(tt, TIFFTAG_COMPRESSION, COMPRESSION_NONE) == 1);
+    CHECK(TIFFGetMaxCompressionRatio(tt) == 1ULL);
     CHECK(TIFFIsTiled(tt) == 1);
     CHECK(TIFFWriteCheck(tt, 1, "tiled") == 1);
     CHECK(TIFFNumberOfTiles(tt) == 2U);
@@ -1344,6 +1497,12 @@ static void test_io_codecs_swab_color_and_alloc(void) {
     CHECK(TIFFWriteRawStrip(traw, 0U, rdata, 8) == 8);
     CHECK(TIFFWriteDirectory(traw) == 1);
     TIFFClose(traw);
+    TIFF *traw_r = open_mem_client("raw_r.tif", "r", &mb_raw, NULL);
+    CHECK(traw_r != NULL);
+    uint8_t rdata_out[8] = {0};
+    CHECK(TIFFReadRawStrip(traw_r, 0U, rdata_out, 8) == 8);
+    CHECK(memcmp(rdata_out, rdata, 8) == 0);
+    TIFFClose(traw_r);
     mem_buf_free(&mb_raw);
 
     MemBuf mb_rtile;
@@ -1361,6 +1520,12 @@ static void test_io_codecs_swab_color_and_alloc(void) {
     CHECK(TIFFWriteRawTile(trtile, 0U, rt_data, 256) == 256);
     CHECK(TIFFWriteDirectory(trtile) == 1);
     TIFFClose(trtile);
+    TIFF *trtile_r = open_mem_client("raw_tile_r.tif", "r", &mb_rtile, NULL);
+    CHECK(trtile_r != NULL);
+    uint8_t rt_out[256] = {0};
+    CHECK(TIFFReadRawTile(trtile_r, 0U, rt_out, 256) == 256);
+    CHECK(memcmp(rt_out, rt_data, sizeof(rt_data)) == 0);
+    TIFFClose(trtile_r);
     mem_buf_free(&mb_rtile);
 }
 
@@ -1552,15 +1717,918 @@ static void test_rgba_apis_and_hook_chaining(void) {
     mem_buf_free(&mb_tr);
 }
 
+/* =========================================================================
+ * Stage 6 / Mini-Wave 6D-1 semantic, security, codec, and RGBA regressions
+ * ========================================================================= */
+
+typedef struct {
+    TIFFTagMethods parent;
+    int calls;
+    int vset_depth;
+    int vget_depth;
+    int max_vset_depth;
+    int max_vget_depth;
+} ReExtendState;
+
+static ReExtendState g_re_ext;
+
+static int re_ext_vset(TIFF *tif, uint32_t tag, va_list ap) {
+    g_re_ext.vset_depth++;
+    if (g_re_ext.vset_depth > g_re_ext.max_vset_depth) {
+        g_re_ext.max_vset_depth = g_re_ext.vset_depth;
+    }
+    CHECK(g_re_ext.vset_depth <= 4);
+    int r = g_re_ext.parent.vsetfield(tif, tag, ap);
+    g_re_ext.vset_depth--;
+    return r;
+}
+
+static int re_ext_vget(TIFF *tif, uint32_t tag, va_list ap) {
+    g_re_ext.vget_depth++;
+    if (g_re_ext.vget_depth > g_re_ext.max_vget_depth) {
+        g_re_ext.max_vget_depth = g_re_ext.vget_depth;
+    }
+    CHECK(g_re_ext.vget_depth <= 4);
+    int r = g_re_ext.parent.vgetfield(tif, tag, ap);
+    g_re_ext.vget_depth--;
+    return r;
+}
+
+static void re_ext_proc(TIFF *tif) {
+    g_re_ext.calls++;
+    TIFFTagMethods *tm = TIFFAccessTagMethods(tif);
+    CHECK(tm != NULL);
+    /* Re-extender must see default methods each directory, never itself */
+    CHECK(tm->vsetfield != re_ext_vset && tm->vgetfield != re_ext_vget);
+    g_re_ext.parent = *tm;
+    tm->vsetfield = re_ext_vset;
+    tm->vgetfield = re_ext_vget;
+}
+
+static void long8_extender(TIFF *tif) {
+    static const TIFFFieldInfo fi[] = {
+        {65214U, 1, 1, TIFF_LONG8, FIELD_CUSTOM, 1, 0, "ExtLong8"},
+    };
+    CHECK(TIFFMergeFieldInfo(tif, fi, 1) == 0);
+}
+
+static void init_contig_gray_or_rgb(TIFF *tif, uint32_t w, uint32_t h, uint16_t bps,
+                                    uint16_t spp, uint16_t photo, uint16_t comp, uint32_t rps) {
+    CHECK(TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, w) == 1);
+    CHECK(TIFFSetField(tif, TIFFTAG_IMAGELENGTH, h) == 1);
+    CHECK(TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, bps) == 1);
+    CHECK(TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, spp) == 1);
+    CHECK(TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, photo) == 1);
+    CHECK(TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG) == 1);
+    CHECK(TIFFSetField(tif, TIFFTAG_COMPRESSION, comp) == 1);
+    CHECK(TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, rps) == 1);
+}
+
+static void test_security_and_tag_semantics_regressions(void) {
+    /* 1. Grayscale 1-arg TIFFTAG_TRANSFERFUNCTION (must NOT touch caller stack past 1st pointer) */
+    {
+        MemBuf mb_tf;
+        mem_buf_init(&mb_tf);
+        TIFF *t = open_mem_client("gray_tf.tif", "w", &mb_tf, NULL);
+        CHECK(t != NULL);
+        CHECK(TIFFSetField(t, TIFFTAG_IMAGEWIDTH, 4U) == 1);
+        CHECK(TIFFSetField(t, TIFFTAG_IMAGELENGTH, 2U) == 1);
+        CHECK(TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, 8) == 1);
+        CHECK(TIFFSetField(t, TIFFTAG_SAMPLESPERPIXEL, 1) == 1);
+        CHECK(TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK) == 1);
+        uint16_t tf_in[256];
+        for (int i = 0; i < 256; i++) {
+            tf_in[i] = (uint16_t)(i * 257);
+        }
+        CHECK(TIFFSetField(t, TIFFTAG_TRANSFERFUNCTION, tf_in) == 1);
+        struct {
+            uint64_t pre_sentinel;
+            uint16_t *tf0;
+            uint64_t post_sentinel_a;
+            uint64_t post_sentinel_b;
+        } tf_guard = {0x1122334455667788ULL, NULL, 0x99AABBCCDDEEFF00ULL, 0x0F1E2D3C4B5A6978ULL};
+        CHECK(TIFFGetField(t, TIFFTAG_TRANSFERFUNCTION, &tf_guard.tf0) == 1);
+        CHECK(tf_guard.pre_sentinel == 0x1122334455667788ULL);
+        CHECK(tf_guard.post_sentinel_a == 0x99AABBCCDDEEFF00ULL);
+        CHECK(tf_guard.post_sentinel_b == 0x0F1E2D3C4B5A6978ULL);
+        CHECK(tf_guard.tf0 != NULL && memcmp(tf_guard.tf0, tf_in, sizeof(tf_in)) == 0);
+        TIFFClose(t);
+
+        /* Also verify gray+alpha (spp=2, extra=1) uses 1-arg TRANSFERFUNCTION */
+        TIFF *tga = open_mem_client("gray_alpha_tf.tif", "w", &mb_tf, NULL);
+        CHECK(tga != NULL);
+        CHECK(TIFFSetField(tga, TIFFTAG_BITSPERSAMPLE, 8) == 1);
+        CHECK(TIFFSetField(tga, TIFFTAG_SAMPLESPERPIXEL, 2) == 1);
+        uint16_t ex = EXTRASAMPLE_ASSOCALPHA;
+        CHECK(TIFFSetField(tga, TIFFTAG_EXTRASAMPLES, 1, &ex) == 1);
+        CHECK(TIFFSetField(tga, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK) == 1);
+        CHECK(TIFFSetField(tga, TIFFTAG_TRANSFERFUNCTION, tf_in) == 1);
+        tf_guard.tf0 = NULL;
+        CHECK(TIFFGetField(tga, TIFFTAG_TRANSFERFUNCTION, &tf_guard.tf0) == 1);
+        CHECK(tf_guard.post_sentinel_a == 0x99AABBCCDDEEFF00ULL);
+        CHECK(tf_guard.tf0 != NULL && memcmp(tf_guard.tf0, tf_in, sizeof(tf_in)) == 0);
+        TIFFClose(tga);
+        mem_buf_free(&mb_tf);
+    }
+
+    /* 2. PERSAMPLE close/handle-reuse isolation + TIFFGetField(TIFFTAG_PERSAMPLE) == 0 */
+    {
+        MemBuf mb_ps;
+        mem_buf_init(&mb_ps);
+        TIFF *t1 = open_mem_client("ps1.tif", "w", &mb_ps, NULL);
+        CHECK(t1 != NULL);
+        CHECK(TIFFSetField(t1, TIFFTAG_PERSAMPLE, PERSAMPLE_MULTI) == 1);
+        uint16_t ps_val = 77;
+        CHECK(TIFFGetField(t1, TIFFTAG_PERSAMPLE, &ps_val) == 0);
+        TIFFClose(t1);
+
+        TIFF *t2 = open_mem_client("ps2.tif", "w", &mb_ps, NULL);
+        CHECK(t2 != NULL);
+        CHECK(TIFFSetField(t2, TIFFTAG_SAMPLESPERPIXEL, 3) == 1);
+        /* Must start at PERSAMPLE_MERGED cleanly even if t2 reuses allocator address of t1 */
+        CHECK(TIFFSetField(t2, TIFFTAG_SMINSAMPLEVALUE, 1.25) == 1);
+        double got_min = 0.0;
+        CHECK(TIFFGetField(t2, TIFFTAG_SMINSAMPLEVALUE, &got_min) == 1 && fabs(got_min - 1.25) < 1e-9);
+        TIFFClose(t2);
+        mem_buf_free(&mb_ps);
+    }
+
+    /* 3. TIFFReadFromUserBuffer with overlapping inbuf == outbuf & partial overlap */
+    {
+        MemBuf mb_ub;
+        mem_buf_init(&mb_ub);
+        TIFF *tw = open_mem_client("ubuf.tif", "w", &mb_ub, NULL);
+        CHECK(tw != NULL);
+        init_contig_gray_or_rgb(tw, 8U, 4U, 8, 3, PHOTOMETRIC_RGB, COMPRESSION_ADOBE_DEFLATE, 4U);
+        uint8_t src_px[8 * 4 * 3];
+        for (size_t i = 0; i < sizeof(src_px); i++) {
+            src_px[i] = (uint8_t)((i * 11U + 5U) & 0xFFU);
+        }
+        CHECK(TIFFWriteEncodedStrip(tw, 0U, src_px, (tmsize_t)sizeof(src_px)) ==
+              (tmsize_t)sizeof(src_px));
+        CHECK(TIFFWriteDirectory(tw) == 1);
+        TIFFClose(tw);
+
+        TIFF *tr = open_mem_client("ubuf_r.tif", "r", &mb_ub, NULL);
+        CHECK(tr != NULL);
+        tmsize_t rsz = TIFFRawStripSize(tr, 0U);
+        CHECK(rsz > 0 && (size_t)rsz < 256);
+        uint8_t shared[256];
+        memset(shared, 0, sizeof(shared));
+        CHECK(TIFFReadRawStrip(tr, 0U, shared, rsz) == rsz);
+        CHECK(TIFFReadFromUserBuffer(tr, 0U, shared, rsz, shared, (tmsize_t)sizeof(src_px)) == 1);
+        CHECK(memcmp(shared, src_px, sizeof(src_px)) == 0);
+
+        /* Also test partial overlap: outbuf shifted inside shared buffer */
+        memset(shared, 0, sizeof(shared));
+        CHECK(TIFFReadRawStrip(tr, 0U, shared, rsz) == rsz);
+        CHECK(TIFFReadFromUserBuffer(tr, 0U, shared, rsz, shared + 8, (tmsize_t)sizeof(src_px)) == 1);
+        CHECK(memcmp(shared + 8, src_px, sizeof(src_px)) == 0);
+        TIFFClose(tr);
+        mem_buf_free(&mb_ub);
+    }
+
+    /* 4. TIFFWriteEncodedTile(cc==0 -> -1 no OOB; cc<tile_size -> zero-pad) & WriteEncodedStrip edge cases */
+    {
+        MemBuf mb_edge;
+        mem_buf_init(&mb_edge);
+        TIFF *tw_t = open_mem_client("tile_edge.tif", "w", &mb_edge, NULL);
+        CHECK(tw_t != NULL);
+        CHECK(TIFFSetField(tw_t, TIFFTAG_IMAGEWIDTH, 16U) == 1);
+        CHECK(TIFFSetField(tw_t, TIFFTAG_IMAGELENGTH, 16U) == 1);
+        CHECK(TIFFSetField(tw_t, TIFFTAG_TILEWIDTH, 16U) == 1);
+        CHECK(TIFFSetField(tw_t, TIFFTAG_TILELENGTH, 16U) == 1);
+        CHECK(TIFFSetField(tw_t, TIFFTAG_BITSPERSAMPLE, 8) == 1);
+        CHECK(TIFFSetField(tw_t, TIFFTAG_SAMPLESPERPIXEL, 1) == 1);
+        CHECK(TIFFSetField(tw_t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK) == 1);
+        CHECK(TIFFSetField(tw_t, TIFFTAG_COMPRESSION, COMPRESSION_NONE) == 1);
+        uint8_t one_byte = 0xAA;
+        CHECK(TIFFWriteEncodedTile(tw_t, 0U, &one_byte, 0) == -1);
+        uint8_t short_tile[100];
+        for (size_t i = 0; i < sizeof(short_tile); i++) {
+            short_tile[i] = (uint8_t)(i + 1U);
+        }
+        CHECK(TIFFWriteEncodedTile(tw_t, 0U, short_tile, (tmsize_t)sizeof(short_tile)) == 100);
+        CHECK(TIFFWriteDirectory(tw_t) == 1);
+        TIFFClose(tw_t);
+
+        TIFF *tr_t = open_mem_client("tile_edge_r.tif", "r", &mb_edge, NULL);
+        CHECK(tr_t != NULL);
+        uint8_t full_tile[256];
+        memset(full_tile, 0xFF, sizeof(full_tile));
+        CHECK(TIFFReadEncodedTile(tr_t, 0U, full_tile, 256) == 256);
+        CHECK(memcmp(full_tile, short_tile, 100) == 0);
+        for (size_t i = 100; i < 256; i++) {
+            CHECK(full_tile[i] == 0x00U);
+        }
+        TIFFClose(tr_t);
+        mem_buf_free(&mb_edge);
+
+        /* Short last strip accepting TIFFStripSize() + YCbCr subsampled last strip + arbitrary cc */
+        MemBuf mb_st;
+        mem_buf_init(&mb_st);
+        TIFF *tw_s = open_mem_client("strip_short.tif", "w", &mb_st, NULL);
+        CHECK(tw_s != NULL);
+        init_contig_gray_or_rgb(tw_s, 4U, 5U, 8, 3, PHOTOMETRIC_RGB, COMPRESSION_NONE, 3U);
+        tmsize_t ssz = TIFFStripSize(tw_s);
+        CHECK(ssz == 36);
+        uint8_t sbuf[36];
+        for (int i = 0; i < 36; i++) {
+            sbuf[i] = (uint8_t)(i + 10);
+        }
+        CHECK(TIFFWriteEncodedStrip(tw_s, 0U, sbuf, ssz) == ssz);
+        CHECK(TIFFWriteEncodedStrip(tw_s, 1U, sbuf, ssz) == ssz);
+        CHECK(TIFFWriteDirectory(tw_s) == 1);
+        TIFFClose(tw_s);
+        mem_buf_free(&mb_st);
+
+        MemBuf mb_ycb;
+        mem_buf_init(&mb_ycb);
+        TIFF *tw_y = open_mem_client("strip_ycbcr_short.tif", "w", &mb_ycb, NULL);
+        CHECK(tw_y != NULL);
+        init_contig_gray_or_rgb(tw_y, 16U, 5U, 8, 3, PHOTOMETRIC_YCBCR, COMPRESSION_NONE, 4U);
+        CHECK(TIFFSetField(tw_y, TIFFTAG_YCBCRSUBSAMPLING, 2, 2) == 1);
+        tmsize_t ysz = TIFFStripSize(tw_y);
+        CHECK(ysz == 96);
+        uint8_t ybuf[96];
+        memset(ybuf, 0x80, sizeof(ybuf));
+        CHECK(TIFFWriteEncodedStrip(tw_y, 0U, ybuf, ysz) == ysz);
+        CHECK(TIFFWriteEncodedStrip(tw_y, 1U, ybuf, ysz) == ysz);
+        CHECK(TIFFWriteDirectory(tw_y) == 1);
+        TIFFClose(tw_y);
+        mem_buf_free(&mb_ycb);
+
+        MemBuf mb_cc;
+        mem_buf_init(&mb_cc);
+        TIFF *tw_cc = open_mem_client("strip_arb_cc.tif", "w", &mb_cc, NULL);
+        CHECK(tw_cc != NULL);
+        init_contig_gray_or_rgb(tw_cc, 16U, 8U, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 4U);
+        uint8_t arb[50];
+        memset(arb, 0x55, sizeof(arb));
+        CHECK(TIFFWriteEncodedStrip(tw_cc, 0U, arb, 5) == 5);
+        CHECK(TIFFWriteEncodedStrip(tw_cc, 1U, arb, 50) == 50);
+        CHECK(TIFFWriteDirectory(tw_cc) == 1);
+        TIFFClose(tw_cc);
+        mem_buf_free(&mb_cc);
+    }
+
+    /* 5. Multi-directory TIFFAccessTagMethods re-extender chaining (zero infinite recursion) */
+    {
+        memset(&g_re_ext, 0, sizeof(g_re_ext));
+        TIFFExtendProc prev = TIFFSetTagExtender(re_ext_proc);
+        MemBuf mb_re;
+        mem_buf_init(&mb_re);
+        TIFF *tw = open_mem_client("re_ext.tif", "w", &mb_re, NULL);
+        CHECK(tw != NULL);
+        for (int dir = 0; dir < 2; dir++) {
+            init_contig_gray_or_rgb(tw, 2U, 2U, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 2U);
+            uint8_t px[4] = {(uint8_t)(dir + 1), 2, 3, 4};
+            CHECK(TIFFWriteEncodedStrip(tw, 0U, px, 4) == 4);
+            CHECK(TIFFWriteDirectory(tw) == 1);
+        }
+        TIFFClose(tw);
+
+        TIFF *tr = open_mem_client("re_ext_r.tif", "r", &mb_re, NULL);
+        CHECK(tr != NULL);
+        uint32_t w0 = 0, w1 = 0;
+        CHECK(TIFFGetField(tr, TIFFTAG_IMAGEWIDTH, &w0) == 1 && w0 == 2U);
+        CHECK(TIFFReadDirectory(tr) == 1);
+        CHECK(TIFFGetField(tr, TIFFTAG_IMAGEWIDTH, &w1) == 1 && w1 == 2U);
+        CHECK(g_re_ext.calls >= 4);
+        CHECK(g_re_ext.max_vset_depth == 1 && g_re_ext.max_vget_depth == 1);
+        TIFFClose(tr);
+        mem_buf_free(&mb_re);
+        (void)TIFFSetTagExtender(prev);
+    }
+
+    /* 6. Per-tag arena pointer stability + strile cached pointer stability + tag rejections & semantics */
+    {
+        MemBuf mb_sem;
+        mem_buf_init(&mb_sem);
+        TIFF *t = open_mem_client("sem.tif", "w", &mb_sem, NULL);
+        CHECK(t != NULL);
+        CHECK(TIFFSetField(t, TIFFTAG_IMAGEDESCRIPTION, "stable_desc") == 1);
+        CHECK(TIFFSetField(t, TIFFTAG_ARTIST, "stable_artist") == 1);
+        const char *live_desc = NULL, *live_artist = NULL;
+        CHECK(TIFFGetField(t, TIFFTAG_IMAGEDESCRIPTION, &live_desc) == 1);
+        CHECK(TIFFGetField(t, TIFFTAG_ARTIST, &live_artist) == 1);
+        CHECK(TIFFSetField(t, TIFFTAG_SOFTWARE, "unrelated_software") == 1);
+        CHECK(TIFFUnsetField(t, TIFFTAG_ARTIST) == 1);
+        CHECK(strcmp(live_desc, "stable_desc") == 0);
+        (void)live_artist;
+
+        /* Known-but-unset returns 1; unknown tag returns 0 */
+        CHECK(TIFFUnsetField(t, TIFFTAG_COPYRIGHT) == 1);
+        CHECK(TIFFUnsetField(t, 64999U) == 0);
+
+        /* Short DateTime preserved cleanly */
+        CHECK(TIFFSetField(t, TIFFTAG_DATETIME, "2026") == 1);
+
+        /* Bad tag scalar / enum / array rejections (F4 upstream badvalue parity) */
+        CHECK(TIFFSetField(t, TIFFTAG_ORIENTATION, 0) == 0);
+        CHECK(TIFFSetField(t, TIFFTAG_ORIENTATION, 99) == 0);
+        CHECK(TIFFSetField(t, TIFFTAG_FILLORDER, 3) == 0);
+        CHECK(TIFFSetField(t, TIFFTAG_SAMPLESPERPIXEL, 0) == 0);
+        CHECK(TIFFSetField(t, TIFFTAG_PLANARCONFIG, 99) == 0);
+        CHECK(TIFFSetField(t, TIFFTAG_RESOLUTIONUNIT, 9) == 0);
+        CHECK(TIFFSetField(t, TIFFTAG_SAMPLEFORMAT, 7) == 0);
+        CHECK(TIFFSetField(t, TIFFTAG_TILEWIDTH, 15U) == 0);
+        CHECK(TIFFSetField(t, TIFFTAG_TILEDEPTH, 0U) == 0);
+        CHECK(TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, 0U) == 0);
+        CHECK(TIFFSetField(t, TIFFTAG_XRESOLUTION, -1.0) == 0);
+        {
+            uint16_t too_many_es[4] = {EXTRASAMPLE_UNSPECIFIED, EXTRASAMPLE_UNSPECIFIED,
+                                       EXTRASAMPLE_UNSPECIFIED, EXTRASAMPLE_UNSPECIFIED};
+            CHECK(TIFFSetField(t, TIFFTAG_SAMPLESPERPIXEL, 3) == 1);
+            CHECK(TIFFSetField(t, TIFFTAG_EXTRASAMPLES, 4, too_many_es) == 0);
+        }
+
+        /* OkToChangeTag rejection after writing begins */
+        init_contig_gray_or_rgb(t, 4U, 2U, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 1U);
+        uint8_t s0[4] = {1, 2, 3, 4};
+        CHECK(TIFFWriteEncodedStrip(t, 0U, s0, 4) == 4);
+        CHECK(TIFFSetField(t, TIFFTAG_IMAGEWIDTH, 8U) == 0);
+        CHECK(TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, 16) == 0);
+        CHECK(TIFFSetField(t, TIFFTAG_SAMPLESPERPIXEL, 3) == 0);
+        CHECK(TIFFSetField(t, TIFFTAG_COMPRESSION, COMPRESSION_LZW) == 0);
+        CHECK(TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB) == 0);
+        CHECK(TIFFWriteEncodedStrip(t, 1U, s0, 4) == 4);
+        CHECK(TIFFWriteDirectory(t) == 1);
+        TIFFClose(t);
+
+        /* Stripped open in "r": cached STRIPOFFSETS/STRIPBYTECOUNTS stability, read-only dirs, DateTime */
+        TIFF *r = open_mem_client("sem_r.tif", "r", &mb_sem, NULL);
+        CHECK(r != NULL);
+        const char *got_dt = NULL;
+        CHECK(TIFFGetField(r, TIFFTAG_DATETIME, &got_dt) == 1 && strcmp(got_dt, "2026") == 0);
+        uint64_t *off_a = NULL, *off_b = NULL, *cnt_a = NULL, *cnt_b = NULL;
+        CHECK(TIFFGetField(r, TIFFTAG_STRIPOFFSETS, &off_a) == 1 && off_a != NULL);
+        CHECK(TIFFGetField(r, TIFFTAG_STRIPOFFSETS, &off_b) == 1 && off_a == off_b);
+        CHECK(TIFFGetField(r, TIFFTAG_STRIPBYTECOUNTS, &cnt_a) == 1 && cnt_a != NULL);
+        CHECK(TIFFGetField(r, TIFFTAG_STRIPBYTECOUNTS, &cnt_b) == 1 && cnt_a == cnt_b);
+        /* Reading mode WriteDirectory / CheckpointDirectory == 1 (upstream parity) */
+        CHECK(TIFFWriteDirectory(r) == 1);
+        CHECK(TIFFCheckpointDirectory(r) == 1);
+        TIFFClose(r);
+        mem_buf_free(&mb_sem);
+
+        /* Tiled "rO" cached TILEOFFSETS / TILEBYTECOUNTS pointer stability */
+        MemBuf mb_ro;
+        mem_buf_init(&mb_ro);
+        TIFF *tw_to = open_mem_client("tile_ro_w.tif", "w", &mb_ro, NULL);
+        CHECK(tw_to != NULL);
+        CHECK(TIFFSetField(tw_to, TIFFTAG_IMAGEWIDTH, 32U) == 1);
+        CHECK(TIFFSetField(tw_to, TIFFTAG_IMAGELENGTH, 16U) == 1);
+        CHECK(TIFFSetField(tw_to, TIFFTAG_TILEWIDTH, 16U) == 1);
+        CHECK(TIFFSetField(tw_to, TIFFTAG_TILELENGTH, 16U) == 1);
+        CHECK(TIFFSetField(tw_to, TIFFTAG_BITSPERSAMPLE, 8) == 1);
+        CHECK(TIFFSetField(tw_to, TIFFTAG_SAMPLESPERPIXEL, 1) == 1);
+        uint8_t tile_z[256];
+        memset(tile_z, 0x11, sizeof(tile_z));
+        CHECK(TIFFWriteEncodedTile(tw_to, 0U, tile_z, 256) == 256);
+        CHECK(TIFFWriteEncodedTile(tw_to, 1U, tile_z, 256) == 256);
+        CHECK(TIFFWriteDirectory(tw_to) == 1);
+        TIFFClose(tw_to);
+
+        TIFF *tr_ro = open_mem_client("tile_ro_r.tif", "rO", &mb_ro, NULL);
+        CHECK(tr_ro != NULL);
+        uint64_t *to_a = NULL, *to_b = NULL, *tc_a = NULL, *tc_b = NULL;
+        CHECK(TIFFGetField(tr_ro, TIFFTAG_TILEOFFSETS, &to_a) == 1 && to_a != NULL);
+        CHECK(TIFFGetField(tr_ro, TIFFTAG_TILEOFFSETS, &to_b) == 1 && to_a == to_b);
+        CHECK(TIFFGetField(tr_ro, TIFFTAG_TILEBYTECOUNTS, &tc_a) == 1 && tc_a != NULL);
+        CHECK(TIFFGetField(tr_ro, TIFFTAG_TILEBYTECOUNTS, &tc_b) == 1 && tc_a == tc_b);
+        TIFFClose(tr_ro);
+        mem_buf_free(&mb_ro);
+
+        /* Contiguous ImageLength growth on WriteScanline & WriteRawStrip; SEPARATE rejects */
+        MemBuf mb_grow;
+        mem_buf_init(&mb_grow);
+        TIFF *tg = open_mem_client("grow_sl.tif", "w", &mb_grow, NULL);
+        CHECK(tg != NULL);
+        CHECK(TIFFSetField(tg, TIFFTAG_IMAGEWIDTH, 4U) == 1);
+        CHECK(TIFFSetField(tg, TIFFTAG_BITSPERSAMPLE, 8) == 1);
+        CHECK(TIFFSetField(tg, TIFFTAG_SAMPLESPERPIXEL, 1) == 1);
+        CHECK(TIFFSetField(tg, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK) == 1);
+        CHECK(TIFFSetField(tg, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG) == 1);
+        CHECK(TIFFSetField(tg, TIFFTAG_ROWSPERSTRIP, 2U) == 1);
+        uint8_t row4[4] = {10, 20, 30, 40};
+        CHECK(TIFFWriteScanline(tg, row4, 0U, 0) == 1);
+        CHECK(TIFFWriteScanline(tg, row4, 3U, 0) == 1);
+        uint32_t grown_h = 0;
+        CHECK(TIFFGetField(tg, TIFFTAG_IMAGELENGTH, &grown_h) == 1 && grown_h == 4U);
+        uint8_t extra_strip[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        CHECK(TIFFWriteRawStrip(tg, 2U, extra_strip, 8) == 8);
+        CHECK(TIFFWriteDirectory(tg) == 1);
+        TIFFClose(tg);
+        mem_buf_free(&mb_grow);
+
+        MemBuf mb_sep_rej;
+        mem_buf_init(&mb_sep_rej);
+        TIFF *tsr = open_mem_client("sep_rej.tif", "w", &mb_sep_rej, NULL);
+        CHECK(tsr != NULL);
+        CHECK(TIFFSetField(tsr, TIFFTAG_IMAGEWIDTH, 4U) == 1);
+        CHECK(TIFFSetField(tsr, TIFFTAG_IMAGELENGTH, 2U) == 1);
+        CHECK(TIFFSetField(tsr, TIFFTAG_BITSPERSAMPLE, 8) == 1);
+        CHECK(TIFFSetField(tsr, TIFFTAG_SAMPLESPERPIXEL, 3) == 1);
+        CHECK(TIFFSetField(tsr, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB) == 1);
+        CHECK(TIFFSetField(tsr, TIFFTAG_PLANARCONFIG, PLANARCONFIG_SEPARATE) == 1);
+        CHECK(TIFFSetField(tsr, TIFFTAG_ROWSPERSTRIP, 2U) == 1);
+        CHECK(TIFFWriteScanline(tsr, row4, 5U, 0) == -1);
+        TIFFClose(tsr);
+        mem_buf_free(&mb_sep_rej);
+
+        /* ClassicTIFF LONG8 custom tag downgrade to TIFF_LONG */
+        MemBuf mb_l8;
+        mem_buf_init(&mb_l8);
+        TIFFExtendProc prev_l8 = TIFFSetTagExtender(long8_extender);
+        TIFF *tw8 = open_mem_client("classic_long8.tif", "w", &mb_l8, NULL);
+        CHECK(tw8 != NULL);
+        init_contig_gray_or_rgb(tw8, 2U, 2U, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 2U);
+        uint64_t l8_val = 1048576ULL;
+        CHECK(TIFFSetField(tw8, 65214U, l8_val) == 1);
+        uint8_t px4[4] = {1, 2, 3, 4};
+        CHECK(TIFFWriteEncodedStrip(tw8, 0U, px4, 4) == 4);
+        CHECK(TIFFWriteDirectory(tw8) == 1);
+        TIFFClose(tw8);
+        (void)TIFFSetTagExtender(prev_l8);
+
+        TIFF *tr8 = open_mem_client("classic_long8_r.tif", "r", &mb_l8, NULL);
+        CHECK(tr8 != NULL);
+        const TIFFField *f_down = TIFFFindField(tr8, 65214U, TIFF_ANY);
+        CHECK(f_down != NULL && TIFFFieldDataType(f_down) == TIFF_LONG &&
+              TIFFFieldIsAnonymous(f_down) == 1);
+        if (TIFFFieldPassCount(f_down)) {
+            uint32_t *ptr = NULL;
+            if (TIFFFieldSetGetCountSize(f_down) == 4) {
+                uint32_t cnt32 = 0;
+                CHECK(TIFFGetField(tr8, 65214U, &cnt32, &ptr) == 1 && cnt32 == 1U &&
+                      ptr != NULL && ptr[0] == 1048576U);
+            } else {
+                uint16_t cnt16 = 0;
+                CHECK(TIFFGetField(tr8, 65214U, &cnt16, &ptr) == 1 && cnt16 == 1U &&
+                      ptr != NULL && ptr[0] == 1048576U);
+            }
+        } else {
+            uint32_t got32 = 0;
+            CHECK(TIFFGetField(tr8, 65214U, &got32) == 1 && got32 == 1048576U);
+        }
+        TIFFClose(tr8);
+        mem_buf_free(&mb_l8);
+    }
+
+    /* 7. Geometry edge cases: Tile* on stripped image + YCbCr subsampled TileSize & StripSize */
+    {
+        MemBuf mb_g;
+        mem_buf_init(&mb_g);
+        TIFF *ts = open_mem_client("geom_stripped.tif", "w", &mb_g, NULL);
+        CHECK(ts != NULL);
+        init_contig_gray_or_rgb(ts, 16U, 10U, 8, 3, PHOTOMETRIC_RGB, COMPRESSION_NONE, 4U);
+        CHECK(TIFFTileSize(ts) == 192);
+        CHECK(TIFFNumberOfTiles(ts) == 3U);
+        CHECK(TIFFTileRowSize(ts) == 48);
+        TIFFClose(ts);
+
+        const uint16_t subs[4][2] = {{2, 1}, {2, 2}, {4, 1}, {4, 2}};
+        const tmsize_t exp_tile_sz[4] = {512, 384, 384, 320};
+        for (int i = 0; i < 4; i++) {
+            TIFF *tyt = open_mem_client("geom_yt.tif", "w", &mb_g, NULL);
+            CHECK(tyt != NULL);
+            CHECK(TIFFSetField(tyt, TIFFTAG_IMAGEWIDTH, 16U) == 1);
+            CHECK(TIFFSetField(tyt, TIFFTAG_IMAGELENGTH, 16U) == 1);
+            CHECK(TIFFSetField(tyt, TIFFTAG_TILEWIDTH, 16U) == 1);
+            CHECK(TIFFSetField(tyt, TIFFTAG_TILELENGTH, 16U) == 1);
+            CHECK(TIFFSetField(tyt, TIFFTAG_BITSPERSAMPLE, 8) == 1);
+            CHECK(TIFFSetField(tyt, TIFFTAG_SAMPLESPERPIXEL, 3) == 1);
+            CHECK(TIFFSetField(tyt, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_YCBCR) == 1);
+            CHECK(TIFFSetField(tyt, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG) == 1);
+            CHECK(TIFFSetField(tyt, TIFFTAG_YCBCRSUBSAMPLING, subs[i][0], subs[i][1]) == 1);
+            CHECK(TIFFTileSize(tyt) == exp_tile_sz[i]);
+            TIFFClose(tyt);
+        }
+
+        TIFF *tys4 = open_mem_client("geom_ys4.tif", "w", &mb_g, NULL);
+        CHECK(tys4 != NULL);
+        init_contig_gray_or_rgb(tys4, 16U, 16U, 8, 3, PHOTOMETRIC_YCBCR, COMPRESSION_NONE, 5U);
+        CHECK(TIFFSetField(tys4, TIFFTAG_YCBCRSUBSAMPLING, 4, 4) == 1);
+        CHECK(TIFFStripSize(tys4) == 144);
+        CHECK(TIFFSetField(tys4, TIFFTAG_YCBCRSUBSAMPLING, 1, 4) == 1);
+        CHECK(TIFFStripSize(tys4) == 192);
+        TIFFClose(tys4);
+        mem_buf_free(&mb_g);
+    }
+
+    /* 8. Format-string safety, ExtR errors, checked-math overflow, MaxCumulatedMemAlloc OOM, strile OOB */
+    {
+        DiagCapture err_cap = {0};
+        err_cap.stop_return = 1;
+        TIFFOpenOptions *opts = TIFFOpenOptionsAlloc();
+        CHECK(opts != NULL);
+        TIFFOpenOptionsSetErrorHandlerExtR(opts, extr_handler, &err_cap);
+
+        CHECK(TIFFOpenExt("/nonexistent_libtiff_rs_fmt_%s%n%x.tif", "r", opts) == NULL);
+        CHECK(err_cap.calls >= 1);
+        CHECK(strstr(err_cap.last_msg, "%s%n%x") != NULL);
+        CHECK(strstr(err_cap.last_msg, " (os error ") == NULL);
+
+        CHECK(TIFFOpen(NULL, "r") == NULL);
+        CHECK(TIFFOpen("", "r") == NULL);
+
+        memset(&err_cap, 0, sizeof(err_cap));
+        err_cap.stop_return = 1;
+        CHECK(TIFFOpenExt("bad_mode.tif", "z", opts) == NULL);
+        CHECK(err_cap.calls >= 1);
+
+        /* TIFFErrorExtR(NULL, ...) dispatches safely to global error handler */
+        memset(&g_err_cap, 0, sizeof(g_err_cap));
+        TIFFErrorHandler prev_e = TIFFSetErrorHandler(global_err_fn);
+        TIFFErrorExtR(NULL, "NullExtR", "msg=%d", 123);
+        CHECK(g_err_cap.calls == 1 && strcmp(g_err_cap.last_msg, "msg=123") == 0);
+        (void)TIFFSetErrorHandler(prev_e);
+
+        /* Checked-math overflow, MaxSingleMemAlloc, & MaxCumulatedMemAlloc OOM with ExtR */
+        MemBuf mb_ov;
+        mem_buf_init(&mb_ov);
+        memset(&err_cap, 0, sizeof(err_cap));
+        err_cap.stop_return = 1;
+        TIFFOpenOptionsSetMaxSingleMemAlloc(opts, 512U);
+        TIFF *tov = open_mem_client("ov.tif", "w", &mb_ov, opts);
+        CHECK(tov != NULL);
+        CHECK(_TIFFMultiply32(tov, UINT32_MAX, 2U, "ov32") == 0U);
+        CHECK(_TIFFMultiply64(tov, UINT64_MAX, 2ULL, "ov64") == 0ULL);
+        CHECK(_TIFFAdd64(tov, UINT64_MAX, 1ULL, "ova64") == 0ULL);
+        CHECK(_TIFFCastUInt64ToUInt32(tov, 0x100000000ULL, "ovc32") == 0U);
+        CHECK(_TIFFCheckMalloc(tov, (tmsize_t)(INT64_MAX / 2), 16, "ov_alloc") == NULL);
+        CHECK(err_cap.calls >= 5);
+
+        void *single_ok = _TIFFCheckMalloc(tov, 256, 1, "single_ok");
+        CHECK(single_ok != NULL);
+        _TIFFfree(single_ok);
+        void *single_oom = _TIFFCheckMalloc(tov, 600, 1, "single_oom");
+        CHECK(single_oom == NULL);
+        TIFFClose(tov);
+
+        /* MaxCumulatedMemAlloc triggers OOM when decoding/opening a large strip image */
+        MemBuf mb_cum;
+        mem_buf_init(&mb_cum);
+        TIFF *tw_c = open_mem_client("cum_w.tif", "w", &mb_cum, NULL);
+        CHECK(tw_c != NULL);
+        init_contig_gray_or_rgb(tw_c, 64U, 64U, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 64U);
+        uint8_t big_px[64 * 64];
+        memset(big_px, 0x33, sizeof(big_px));
+        CHECK(TIFFWriteEncodedStrip(tw_c, 0U, big_px, (tmsize_t)sizeof(big_px)) ==
+              (tmsize_t)sizeof(big_px));
+        CHECK(TIFFWriteDirectory(tw_c) == 1);
+        TIFFClose(tw_c);
+
+        memset(&err_cap, 0, sizeof(err_cap));
+        err_cap.stop_return = 1;
+        TIFFOpenOptionsSetMaxSingleMemAlloc(opts, 0U);
+        TIFFOpenOptionsSetMaxCumulatedMemAlloc(opts, 512U);
+        TIFF *tr_c = open_mem_client("cum_r.tif", "r", &mb_cum, opts);
+        if (tr_c != NULL) {
+            uint8_t dec_c[64 * 64];
+            CHECK(TIFFReadEncodedStrip(tr_c, 0U, dec_c, (tmsize_t)sizeof(dec_c)) == -1);
+            TIFFClose(tr_c);
+        }
+        CHECK(err_cap.calls >= 1);
+        mem_buf_free(&mb_cum);
+
+        /* OOB strile queries return err == 1 */
+        MemBuf mb_o;
+        mem_buf_init(&mb_o);
+        TIFF *to = open_mem_client("strile_oob.tif", "w", &mb_o, NULL);
+        CHECK(to != NULL);
+        init_contig_gray_or_rgb(to, 2U, 2U, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 2U);
+        uint8_t px4[4] = {1, 2, 3, 4};
+        CHECK(TIFFWriteEncodedStrip(to, 0U, px4, 4) == 4);
+        CHECK(TIFFWriteDirectory(to) == 1);
+        TIFFClose(to);
+
+        TIFF *tro = open_mem_client("strile_oob_r.tif", "r", &mb_o, NULL);
+        CHECK(tro != NULL);
+        int err_off = 0, err_cnt = 0;
+        CHECK(TIFFGetStrileOffsetWithErr(tro, 999U, &err_off) == 0ULL && err_off == 1);
+        CHECK(TIFFGetStrileByteCountWithErr(tro, 999U, &err_cnt) == 0ULL && err_cnt == 1);
+        TIFFClose(tro);
+        mem_buf_free(&mb_o);
+        mem_buf_free(&mb_ov);
+        TIFFOpenOptionsFree(opts);
+    }
+
+    /* 9. BigTIFF + big-endian ("w8b") complete pixel round-trip */
+    {
+        MemBuf mb_be8;
+        mem_buf_init(&mb_be8);
+        TIFF *tw = open_mem_client("be_big.tif", "w8b", &mb_be8, NULL);
+        CHECK(tw != NULL);
+        CHECK(TIFFIsBigEndian(tw) == 1 && TIFFIsBigTIFF(tw) == 1);
+        init_contig_gray_or_rgb(tw, 8U, 4U, 16, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 4U);
+        uint16_t px_in[8 * 4];
+        for (int i = 0; i < 32; i++) {
+            px_in[i] = (uint16_t)(0x1200U + (uint16_t)(i * 17U));
+        }
+        CHECK(TIFFWriteEncodedStrip(tw, 0U, px_in, (tmsize_t)sizeof(px_in)) ==
+              (tmsize_t)sizeof(px_in));
+        CHECK(TIFFWriteDirectory(tw) == 1);
+        TIFFClose(tw);
+
+        TIFF *tr = open_mem_client("be_big_r.tif", "r", &mb_be8, NULL);
+        CHECK(tr != NULL && TIFFIsBigEndian(tr) == 1 && TIFFIsBigTIFF(tr) == 1);
+        uint16_t px_out[8 * 4] = {0};
+        CHECK(TIFFReadEncodedStrip(tr, 0U, px_out, (tmsize_t)sizeof(px_out)) ==
+              (tmsize_t)sizeof(px_out));
+        CHECK(memcmp(px_in, px_out, sizeof(px_in)) == 0);
+        TIFFClose(tr);
+        mem_buf_free(&mb_be8);
+    }
+}
+
+static void roundtrip_lossless_codec(const char *tag, uint16_t comp, uint32_t w, uint32_t h,
+                                     uint16_t bps, uint16_t spp, uint16_t photo, uint16_t pred,
+                                     int use_webp_lossless) {
+    MemBuf mb;
+    mem_buf_init(&mb);
+    TIFF *tw = open_mem_client(tag, "w", &mb, NULL);
+    CHECK(tw != NULL);
+    init_contig_gray_or_rgb(tw, w, h, bps, spp, photo, comp, h);
+    if (pred != 0) {
+        CHECK(TIFFSetField(tw, TIFFTAG_PREDICTOR, pred) == 1);
+    }
+    if (use_webp_lossless) {
+        CHECK(TIFFSetField(tw, TIFFTAG_WEBP_LOSSLESS, 1) == 1);
+    }
+    if (bps == 32) {
+        CHECK(TIFFSetField(tw, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_IEEEFP) == 1);
+    }
+    tmsize_t ssz = TIFFStripSize(tw);
+    CHECK(ssz > 0);
+    uint8_t *in_buf = (uint8_t *)malloc((size_t)ssz);
+    uint8_t *out_buf = (uint8_t *)calloc(1U, (size_t)ssz);
+    CHECK(in_buf != NULL && out_buf != NULL);
+    if (bps == 32) {
+        float *fp = (float *)in_buf;
+        size_t n = (size_t)ssz / sizeof(float);
+        for (size_t i = 0; i < n; i++) {
+            fp[i] = 1.25f * (float)(i + 1U) - 0.5f;
+        }
+    } else {
+        for (tmsize_t i = 0; i < ssz; i++) {
+            in_buf[i] = (uint8_t)((i * 19U + 7U) & 0xFFU);
+        }
+    }
+    CHECK(TIFFWriteEncodedStrip(tw, 0U, in_buf, ssz) == ssz);
+    CHECK(TIFFWriteDirectory(tw) == 1);
+    TIFFClose(tw);
+
+    TIFF *tr = open_mem_client(tag, "r", &mb, NULL);
+    CHECK(tr != NULL);
+    CHECK(TIFFReadEncodedStrip(tr, 0U, out_buf, ssz) == ssz);
+    CHECK(memcmp(in_buf, out_buf, (size_t)ssz) == 0);
+    TIFFClose(tr);
+    free(in_buf);
+    free(out_buf);
+    mem_buf_free(&mb);
+}
+
+static void test_codec_and_rgba_roundtrips(void) {
+    /* 1. Lossless & Predictor C ABI pixel round-trips */
+    roundtrip_lossless_codec("zstd.tif", COMPRESSION_ZSTD, 16U, 16U, 8, 3, PHOTOMETRIC_RGB, 0, 0);
+    roundtrip_lossless_codec("lzma.tif", COMPRESSION_LZMA, 16U, 16U, 8, 3, PHOTOMETRIC_RGB, 0, 0);
+    roundtrip_lossless_codec("webp.tif", COMPRESSION_WEBP, 16U, 16U, 8, 3, PHOTOMETRIC_RGB, 0, 1);
+    roundtrip_lossless_codec("lerc.tif", COMPRESSION_LERC, 16U, 16U, 8, 3, PHOTOMETRIC_RGB, 0, 0);
+    roundtrip_lossless_codec("packbits.tif", COMPRESSION_PACKBITS, 16U, 16U, 8, 1, PHOTOMETRIC_MINISBLACK, 0, 0);
+    roundtrip_lossless_codec("ccitt_g4.tif", COMPRESSION_CCITTFAX4, 16U, 16U, 1, 1, PHOTOMETRIC_MINISWHITE, 0, 0);
+    roundtrip_lossless_codec("pred2_8.tif", COMPRESSION_LZW, 16U, 16U, 8, 3, PHOTOMETRIC_RGB, PREDICTOR_HORIZONTAL, 0);
+    roundtrip_lossless_codec("pred2_16.tif", COMPRESSION_ADOBE_DEFLATE, 16U, 8U, 16, 3, PHOTOMETRIC_RGB, PREDICTOR_HORIZONTAL, 0);
+    roundtrip_lossless_codec("pred3_f32.tif", COMPRESSION_ADOBE_DEFLATE, 8U, 8U, 32, 3, PHOTOMETRIC_RGB, PREDICTOR_FLOATINGPOINT, 0);
+    if (TIFFIsCODECConfigured(COMPRESSION_JBIG)) {
+        roundtrip_lossless_codec("jbig.tif", COMPRESSION_JBIG, 16U, 16U, 1, 1, PHOTOMETRIC_MINISWHITE, 0, 0);
+    }
+
+    /* 2. JPEG YCbCr round-trip + TIFFIsUpSampled state transitions */
+    {
+        MemBuf mb_jpg;
+        mem_buf_init(&mb_jpg);
+        TIFF *jw = open_mem_client("jpeg_ycbcr.tif", "w", &mb_jpg, NULL);
+        CHECK(jw != NULL);
+        init_contig_gray_or_rgb(jw, 16U, 16U, 8, 3, PHOTOMETRIC_YCBCR, COMPRESSION_JPEG, 16U);
+        CHECK(TIFFSetField(jw, TIFFTAG_JPEGQUALITY, 95) == 1);
+        CHECK(TIFFSetField(jw, TIFFTAG_JPEGCOLORMODE, JPEGCOLORMODE_RGB) == 1);
+        CHECK(TIFFIsUpSampled(jw) == 1);
+        uint8_t j_in[16 * 16 * 3];
+        for (size_t i = 0; i < 256; i++) {
+            j_in[i * 3 + 0] = 200U;
+            j_in[i * 3 + 1] = 80U;
+            j_in[i * 3 + 2] = 40U;
+        }
+        CHECK(TIFFWriteEncodedStrip(jw, 0U, j_in, (tmsize_t)sizeof(j_in)) == (tmsize_t)sizeof(j_in));
+        CHECK(TIFFWriteDirectory(jw) == 1);
+        TIFFClose(jw);
+
+        TIFF *jr = open_mem_client("jpeg_ycbcr_r.tif", "r", &mb_jpg, NULL);
+        CHECK(jr != NULL);
+        uint16_t j_photo = 0;
+        CHECK(TIFFGetField(jr, TIFFTAG_PHOTOMETRIC, &j_photo) == 1 && j_photo == PHOTOMETRIC_YCBCR);
+        CHECK(TIFFIsUpSampled(jr) == 0);
+        CHECK(TIFFSetField(jr, TIFFTAG_JPEGCOLORMODE, JPEGCOLORMODE_RGB) == 1);
+        CHECK(TIFFIsUpSampled(jr) == 1);
+        uint8_t j_out[16 * 16 * 3] = {0};
+        CHECK(TIFFReadEncodedStrip(jr, 0U, j_out, (tmsize_t)sizeof(j_out)) ==
+              (tmsize_t)sizeof(j_out));
+        CHECK(abs((int)j_out[0] - 200) <= 15 && abs((int)j_out[1] - 80) <= 15 &&
+              abs((int)j_out[2] - 40) <= 15);
+        TIFFClose(jr);
+        mem_buf_free(&mb_jpg);
+    }
+
+    /* 3. RGBA edge cases: TIFFRGBAImageOK == 0, Palette, YCbCr, 16-bit, stoponerr=0, subwindow */
+    {
+        char emsg[1024];
+
+        /* TIFFRGBAImageOK == 0 on unsupported photometric/spp and 64-bit */
+        MemBuf mb_bad;
+        mem_buf_init(&mb_bad);
+        TIFF *tb = open_mem_client("rgba_bad.tif", "w", &mb_bad, NULL);
+        CHECK(tb != NULL);
+        init_contig_gray_or_rgb(tb, 4U, 4U, 8, 2, PHOTOMETRIC_RGB, COMPRESSION_NONE, 4U);
+        emsg[0] = '\0';
+        CHECK(TIFFRGBAImageOK(tb, emsg) == 0 && emsg[0] != '\0');
+        TIFFClose(tb);
+        mem_buf_free(&mb_bad);
+
+        /* Palette RGBA */
+        MemBuf mb_pal;
+        mem_buf_init(&mb_pal);
+        TIFF *tpw = open_mem_client("rgba_pal.tif", "w", &mb_pal, NULL);
+        CHECK(tpw != NULL);
+        init_contig_gray_or_rgb(tpw, 4U, 4U, 8, 1, PHOTOMETRIC_PALETTE, COMPRESSION_NONE, 4U);
+        CHECK(TIFFSetField(tpw, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT) == 1);
+        uint16_t cmap_r[256] = {0}, cmap_g[256] = {0}, cmap_b[256] = {0};
+        cmap_r[5] = 0x1000U;
+        cmap_g[5] = 0x2000U;
+        cmap_b[5] = 0x3000U;
+        cmap_r[9] = 0xA000U;
+        cmap_g[9] = 0xB000U;
+        cmap_b[9] = 0xC000U;
+        CHECK(TIFFSetField(tpw, TIFFTAG_COLORMAP, cmap_r, cmap_g, cmap_b) == 1);
+        uint8_t idx_px[16];
+        memset(idx_px, 5, sizeof(idx_px));
+        idx_px[15] = 9;
+        CHECK(TIFFWriteEncodedStrip(tpw, 0U, idx_px, sizeof(idx_px)) == 16);
+        CHECK(TIFFWriteDirectory(tpw) == 1);
+        TIFFClose(tpw);
+
+        TIFF *tpr = open_mem_client("rgba_pal_r.tif", "r", &mb_pal, NULL);
+        CHECK(tpr != NULL);
+        uint32_t pal_raster[16] = {0};
+        CHECK(TIFFReadRGBAImageOriented(tpr, 4U, 4U, pal_raster, ORIENTATION_TOPLEFT, 1) == 1);
+        CHECK(TIFFGetR(pal_raster[0]) == 0x10U && TIFFGetG(pal_raster[0]) == 0x20U &&
+              TIFFGetB(pal_raster[0]) == 0x30U);
+        CHECK(TIFFGetR(pal_raster[15]) == 0xA0U && TIFFGetG(pal_raster[15]) == 0xB0U &&
+              TIFFGetB(pal_raster[15]) == 0xC0U);
+        TIFFClose(tpr);
+        mem_buf_free(&mb_pal);
+
+        /* YCbCr RGBA */
+        MemBuf mb_yr;
+        mem_buf_init(&mb_yr);
+        TIFF *tyw = open_mem_client("rgba_ycbcr.tif", "w", &mb_yr, NULL);
+        CHECK(tyw != NULL);
+        init_contig_gray_or_rgb(tyw, 4U, 4U, 8, 3, PHOTOMETRIC_YCBCR, COMPRESSION_NONE, 4U);
+        CHECK(TIFFSetField(tyw, TIFFTAG_YCBCRSUBSAMPLING, 2, 2) == 1);
+        CHECK(TIFFSetField(tyw, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT) == 1);
+        /* 2x2 blocks -> 2*2 MCUs, each 4*Y + Cb + Cr = 6 bytes => 24 bytes total; neutral bright Y=200, Cb=128, Cr=128 */
+        uint8_t ycb_raw[24];
+        for (int b = 0; b < 4; b++) {
+            ycb_raw[b * 6 + 0] = 200U;
+            ycb_raw[b * 6 + 1] = 200U;
+            ycb_raw[b * 6 + 2] = 200U;
+            ycb_raw[b * 6 + 3] = 200U;
+            ycb_raw[b * 6 + 4] = 128U;
+            ycb_raw[b * 6 + 5] = 128U;
+        }
+        CHECK(TIFFWriteEncodedStrip(tyw, 0U, ycb_raw, sizeof(ycb_raw)) == 24);
+        CHECK(TIFFWriteDirectory(tyw) == 1);
+        TIFFClose(tyw);
+
+        TIFF *tyr = open_mem_client("rgba_ycbcr_r.tif", "r", &mb_yr, NULL);
+        CHECK(tyr != NULL);
+        uint32_t y_raster[16] = {0};
+        CHECK(TIFFReadRGBAImageOriented(tyr, 4U, 4U, y_raster, ORIENTATION_TOPLEFT, 1) == 1);
+        CHECK(TIFFGetR(y_raster[0]) >= 180U && TIFFGetG(y_raster[0]) >= 180U &&
+              TIFFGetB(y_raster[0]) >= 180U && TIFFGetA(y_raster[0]) == 255U);
+        TIFFClose(tyr);
+        mem_buf_free(&mb_yr);
+
+        /* 16-bit RGBA + row_offset / col_offset subwindow */
+        MemBuf mb_16;
+        mem_buf_init(&mb_16);
+        TIFF *t16w = open_mem_client("rgba_16.tif", "w", &mb_16, NULL);
+        CHECK(t16w != NULL);
+        init_contig_gray_or_rgb(t16w, 4U, 4U, 16, 3, PHOTOMETRIC_RGB, COMPRESSION_NONE, 4U);
+        CHECK(TIFFSetField(t16w, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT) == 1);
+        uint16_t px16[4 * 4 * 3];
+        for (size_t i = 0; i < 16; i++) {
+            uint16_t marker = (i == 5U) ? 0xE0E0U : 0x1212U;
+            px16[i * 3 + 0] = marker;
+            px16[i * 3 + 1] = 0x3434U;
+            px16[i * 3 + 2] = 0xABABU;
+        }
+        CHECK(TIFFWriteEncodedStrip(t16w, 0U, px16, (tmsize_t)sizeof(px16)) ==
+              (tmsize_t)sizeof(px16));
+        CHECK(TIFFWriteDirectory(t16w) == 1);
+        TIFFClose(t16w);
+
+        TIFF *t16r = open_mem_client("rgba_16_r.tif", "r", &mb_16, NULL);
+        CHECK(t16r != NULL);
+        uint32_t r16[16] = {0};
+        CHECK(TIFFReadRGBAImageOriented(t16r, 4U, 4U, r16, ORIENTATION_TOPLEFT, 1) == 1);
+        CHECK(TIFFGetR(r16[0]) == 0x12U && TIFFGetG(r16[0]) == 0x34U && TIFFGetB(r16[0]) == 0xABU);
+        CHECK(TIFFGetR(r16[5]) == 0xE0U);
+
+        /* Subwindow with row_offset=1, col_offset=1 reads pixel (1,1) == index 5 */
+        TIFFRGBAImage sub_img;
+        memset(&sub_img, 0, sizeof(sub_img));
+        CHECK(TIFFRGBAImageBegin(&sub_img, t16r, 1, emsg) == 1);
+        sub_img.req_orientation = ORIENTATION_TOPLEFT;
+        sub_img.row_offset = 1U;
+        sub_img.col_offset = 1U;
+        uint32_t sub_out[4] = {0};
+        CHECK(TIFFRGBAImageGet(&sub_img, sub_out, 2U, 2U) == 1);
+        CHECK(TIFFGetR(sub_out[0]) == 0xE0U && TIFFGetG(sub_out[0]) == 0x34U &&
+              TIFFGetB(sub_out[0]) == 0xABU);
+        TIFFRGBAImageEnd(&sub_img);
+        TIFFClose(t16r);
+        mem_buf_free(&mb_16);
+
+        /* stoponerr=0 vs stoponerr=1 on corrupted strip 0 with intact strip 1 */
+        MemBuf mb_cor;
+        mem_buf_init(&mb_cor);
+        TIFF *tcw = open_mem_client("rgba_corrupt.tif", "w", &mb_cor, NULL);
+        CHECK(tcw != NULL);
+        init_contig_gray_or_rgb(tcw, 4U, 4U, 8, 3, PHOTOMETRIC_RGB, COMPRESSION_ADOBE_DEFLATE, 2U);
+        CHECK(TIFFSetField(tcw, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT) == 1);
+        uint8_t s_a[4 * 2 * 3], s_b[4 * 2 * 3];
+        for (size_t i = 0; i < 8; i++) {
+            s_a[i * 3 + 0] = 10U;
+            s_a[i * 3 + 1] = 20U;
+            s_a[i * 3 + 2] = 30U;
+            s_b[i * 3 + 0] = 77U;
+            s_b[i * 3 + 1] = 88U;
+            s_b[i * 3 + 2] = 99U;
+        }
+        CHECK(TIFFWriteEncodedStrip(tcw, 0U, s_a, (tmsize_t)sizeof(s_a)) == (tmsize_t)sizeof(s_a));
+        CHECK(TIFFWriteEncodedStrip(tcw, 1U, s_b, (tmsize_t)sizeof(s_b)) == (tmsize_t)sizeof(s_b));
+        CHECK(TIFFWriteDirectory(tcw) == 1);
+        TIFFClose(tcw);
+
+        TIFF *tci = open_mem_client("rgba_corrupt_inspect.tif", "r", &mb_cor, NULL);
+        CHECK(tci != NULL);
+        uint64_t off0 = TIFFGetStrileOffset(tci, 0U);
+        uint64_t cnt0 = TIFFGetStrileByteCount(tci, 0U);
+        CHECK(off0 > 0 && cnt0 > 0 && off0 + cnt0 <= mb_cor.len);
+        TIFFClose(tci);
+
+        /* Corrupt strip 0 deflate payload while leaving strip 1 intact */
+        memset(mb_cor.data + (size_t)off0, 0xFF, (size_t)cnt0);
+
+        TIFFErrorHandler prev_cor_err = TIFFSetErrorHandler(global_err_noop);
+        TIFF *tcr = open_mem_client("rgba_corrupt_r.tif", "r", &mb_cor, NULL);
+        CHECK(tcr != NULL);
+        uint32_t cor_raster[16];
+        for (int i = 0; i < 16; i++) {
+            cor_raster[i] = 0xDEAD1234U;
+        }
+        CHECK(TIFFReadRGBAImageOriented(tcr, 4U, 4U, cor_raster, ORIENTATION_TOPLEFT, 1) == 0);
+        for (int i = 0; i < 16; i++) {
+            cor_raster[i] = 0xDEAD1234U;
+        }
+        CHECK(TIFFReadRGBAImageOriented(tcr, 4U, 4U, cor_raster, ORIENTATION_TOPLEFT, 0) == 1);
+        /* Strip 1 (rows 2..3 -> indices 8..15) must still be decoded */
+        CHECK(TIFFGetR(cor_raster[8]) == 77U && TIFFGetG(cor_raster[8]) == 88U &&
+              TIFFGetB(cor_raster[8]) == 99U);
+        TIFFClose(tcr);
+        (void)TIFFSetErrorHandler(prev_cor_err);
+        mem_buf_free(&mb_cor);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && argv[1][0] != '\0') {
         g_work_dir = argv[1];
-    } else if (getenv("TEST_WORK_DIR") != NULL) {
+    } else if (getenv("TEST_WORK_DIR") != NULL && getenv("TEST_WORK_DIR")[0] != '\0') {
         g_work_dir = getenv("TEST_WORK_DIR");
-    } else if (getenv("TMPDIR") != NULL) {
-        g_work_dir = getenv("TMPDIR");
     } else {
-        g_work_dir = "/tmp";
+        const char *tmp_base = getenv("TMPDIR");
+        if (!tmp_base || tmp_base[0] == '\0') {
+            tmp_base = "/tmp";
+        }
+        int tn = snprintf(g_owned_tmpdir, sizeof(g_owned_tmpdir), "%s/libtiff_c_api_test.XXXXXX",
+                          tmp_base);
+        CHECK(tn > 0 && (size_t)tn < sizeof(g_owned_tmpdir));
+        CHECK(mkdtemp(g_owned_tmpdir) != NULL);
+        atexit(cleanup_owned_work_dir);
+        g_work_dir = g_owned_tmpdir;
     }
 
     test_open_close_accessors_flags_and_options();
@@ -1569,6 +2637,8 @@ int main(int argc, char **argv) {
     test_dirs_subifd_exif_gps_and_cog();
     test_io_codecs_swab_color_and_alloc();
     test_rgba_apis_and_hook_chaining();
+    test_security_and_tag_semantics_regressions();
+    test_codec_and_rgba_roundtrips();
 
     printf("PASS: test_c_api (all dynamic C ABI integration suites passed)\n");
     return 0;

@@ -67,13 +67,33 @@ static void static_warn_noop(const char *module, const char *fmt, va_list ap) {
     (void)ap;
 }
 
+static char g_owned_tmpdir[PATH_MAX] = "";
+static char g_owned_file[PATH_MAX] = "";
+
+static void cleanup_static_tmpdir(void) {
+    if (g_owned_file[0] != '\0') {
+        unlink(g_owned_file);
+        g_owned_file[0] = '\0';
+    }
+    if (g_owned_tmpdir[0] != '\0') {
+        rmdir(g_owned_tmpdir);
+        g_owned_tmpdir[0] = '\0';
+    }
+}
+
 int main(int argc, char **argv) {
     const char *work_dir = (argc > 1 && argv[1][0] != '\0') ? argv[1] : getenv("TEST_WORK_DIR");
     if (!work_dir || work_dir[0] == '\0') {
-        work_dir = getenv("TMPDIR");
-    }
-    if (!work_dir || work_dir[0] == '\0') {
-        work_dir = "/tmp";
+        const char *tmp_base = getenv("TMPDIR");
+        if (!tmp_base || tmp_base[0] == '\0') {
+            tmp_base = "/tmp";
+        }
+        int tn = snprintf(g_owned_tmpdir, sizeof(g_owned_tmpdir), "%s/libtiff_static_api_test.XXXXXX",
+                          tmp_base);
+        CHECK(tn > 0 && (size_t)tn < sizeof(g_owned_tmpdir));
+        CHECK(mkdtemp(g_owned_tmpdir) != NULL);
+        atexit(cleanup_static_tmpdir);
+        work_dir = g_owned_tmpdir;
     }
 
     /* 1. _TIFFcalloc zero-initialization check */
@@ -136,6 +156,9 @@ int main(int argc, char **argv) {
     char path[PATH_MAX];
     int pn = snprintf(path, sizeof(path), "%s/static_roundtrip_%ld.tif", work_dir, (long)getpid());
     CHECK(pn > 0 && (size_t)pn < sizeof(path));
+    if (g_owned_tmpdir[0] != '\0') {
+        snprintf(g_owned_file, sizeof(g_owned_file), "%s", path);
+    }
     unlink(path);
 
     TIFF *wt = TIFFOpen(path, "w");
@@ -161,8 +184,13 @@ int main(int argc, char **argv) {
     TIFF *rt = TIFFOpen(path, "r");
     CHECK(rt != NULL);
     uint32_t w = 0, h = 0;
+    uint16_t def_orient = 0, def_resunit = 0;
     CHECK(TIFFGetField(rt, TIFFTAG_IMAGEWIDTH, &w) == 1 && w == 8U);
     CHECK(TIFFGetField(rt, TIFFTAG_IMAGELENGTH, &h) == 1 && h == 4U);
+    CHECK(TIFFGetFieldDefaulted(rt, TIFFTAG_ORIENTATION, &def_orient) == 1 &&
+          def_orient == ORIENTATION_TOPLEFT);
+    CHECK(TIFFGetFieldDefaulted(rt, TIFFTAG_RESOLUTIONUNIT, &def_resunit) == 1 &&
+          def_resunit == RESUNIT_INCH);
     uint64_t off0 = TIFFGetStrileOffset(rt, 0U);
     CHECK(off0 >= 128ULL);
     uint8_t img_out[8 * 4 * 3] = {0};
