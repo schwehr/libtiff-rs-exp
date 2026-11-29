@@ -4,27 +4,57 @@ All bugs, specification discrepancies, ABI/FFI mismatches, security issues, cove
 
 | ID | Stage | Source / Reviewer | Severity | Summary | Status | Resolution / Commit |
 |---|---|---|---|---|---|---|
-| BUG-001 | Stage 0 | Build / Toolchain Verification | P1 | `rustc` `cdylib` passes an anonymous `--version-script` that GNU `ld.bfd` rejects when combined with `c_shim/libtiff.map` | Resolved | Build `tiff-capi` as `staticlib`+`rlib` and link `libtiff.so.6` via `clang -shared` with `c_shim/libtiff.map` |
-| BUG-002 | Stage 0 | ABI Verification (`nm -D`) | P1 | `c_shim/libtiffxx.map` `extern "C++"` signature did not match Itanium ABI mangled `TIFFStreamOpen` symbols (`_Z14TIFFStreamOpenPKcPSi`, `_Z14TIFFStreamOpenPKcPSo`) | Resolved | Updated `c_shim/libtiffxx.map` to export exact mangled symbols `_Z14TIFFStreamOpenPKcPSi` and `_Z14TIFFStreamOpenPKcPSo` |
+| BUG-001 | Stage 0 | Build Verification | P1 | `rustc` `cdylib` passes an anonymous `--version-script` conflicting with `c_shim/libtiff.map` | Resolved | Built `tiff-capi` as `staticlib`+`rlib` and linked `libtiff.so.6` via `clang -shared` |
+| BUG-002 | Stage 0 | ABI Verification | P1 | `c_shim/libtiffxx.map` `extern "C++"` signature missed Itanium mangled `TIFFStreamOpen` symbols | Resolved | Updated `c_shim/libtiffxx.map` to `_Z14TIFFStreamOpenPKcPSi` and `_Z14TIFFStreamOpenPKcPSo` |
+| BUG-003 | Stage 0 | `rev-sec-s0`, `rev-arch-s0`, `rev-cov-s0`, `rev-abi-s0` | P0 | `[profile.release]` had `panic = "abort"`, making `catch_unwind` a no-op in release builds | Resolved | Changed `[profile.release]` to `panic = "unwind"`, `codegen-units = 1`, bumped `rust-version = "1.81"` |
+| BUG-004 | Stage 0 | `rev-cov-s0`, `rev-arch-s0` | P0 | `c_shim/tiffxx.cpp` was uninstrumented and unmeasured (0%) while `coverage.sh` reported 100% | Resolved | `coverage.sh` builds instrumented `libtiffxx.so.6`, tests it, passes `--object` to `llvm-cov`, and fails on missing/0-count files |
+| BUG-005 | Stage 0 | `rev-cov-s0` | P0 | Inline `#[cfg(test)]` code in `src/*.rs` inflated production coverage denominator | Resolved | Moved tests to `*_tests.rs` excluded by `coverage.sh` (`--ignore-filename-regex`) |
+| BUG-006 | Stage 0 | `rev-cov-s0`, `rev-sec-s0`, `rev-arch-s0` | P0 | `coverage.sh` used `\|\| true` for C ABI tests, omitted `+whole-archive`, mixed LLVM 21/22, and broke `-p` runs | Resolved | Removed `\|\| true`, added `+whole-archive`, pinned LLVM-22 `clang`/`clang++`, isolated `CARGO_TARGET_DIR`, fixed `-p` scoping |
+| BUG-007 | Stage 0 | `rev-arch-s0` | P1 | Hidden `tiff-io` <-> `tiff-codecs` cyclic call graph in PLAN (codec init, tag fixup, upsampled size) | Resolved | Designed `CodecHooks`/`CodecFactory` trait in `tiff-io` (`PLAN.md`, `TASKS.md` Stage 2–3) |
+| BUG-008 | Stage 0 | `rev-arch-s0` | P1 | `c_shim/jpeg_bridge.c` was compiled only in `tiff-capi`, unavailable to `tiff-codecs`/`tiff-rgba`/`tiff-rust` | Resolved | Moved `jpeg_bridge.c` compilation into `crates/tiff-codecs/build.rs` with `+whole-archive` |
+| BUG-009 | Stage 0 | `rev-abi-s0` | P1 | GDAL inspects raw error/warning `fmt` strings; calling handlers with `"%s"` breaks GDAL warning suppression | Resolved (Design) | Updated `PRD.md`/`PLAN.md`/`TASKS.md` (Stages 1 & 6) to preserve upstream `fmt` templates via `c_shim/variadic_shim.c` |
+| BUG-010 | Stage 0 | `rev-abi-s0` | P1 | 17 private `_TIFF*` ABI symbols lacked prototypes and 4 `tiffiop_abi.h` prototypes had wrong arity | Resolved | Verified x86_64 disassembly of `/usr/lib/x86_64-linux-gnu/libtiff.so.6` and wrote exact prototypes in `c_shim/tiffiop_abi.h` |
+| BUG-011 | Stage 0 | `rev-sec-s0`, `rev-arch-s0`, `rev-cov-s0` | P1 | Missing ELF hardening (`BIND_NOW`, NX stack, `-z defs`), C hardening flags, and `libtiff.a` symbol leakage | Resolved | Added hardening flags in `build.rs` & `build_release_libs.sh`, added `LOCALIZE_STATIC=1` + `c_shim/libtiff_static.syms`, stripped release debug info |
+| BUG-012 | Stage 0 | `rev-cov-s0` | P1 | Truncated 3-paragraph LibTIFF license headers in `c_shim/*` and missing headers in `*.rs`; unconditional `libjbig` (GPL-2+) | Resolved | Restored full 3-paragraph headers everywhere, added `scripts/check_hygiene.sh`, gated `libjbig` behind `jbig` feature |
+| BUG-013 | Stage 0 | `rev-abi-s0`, `rev-sec-s0`, `rev-arch-s0`, `rev-cov-s0` | P2 | `verify_abi.sh` tolerated extra/unversioned symbols, missing `libtiffxx.so.6`, and `\|\| true` on version defs | Resolved | Tightened `verify_abi.sh` to enforce exact 204-symbol parity, all 9 version nodes, Full RELRO/NX, headers, `libtiffxx`, and consumer imports |
+| BUG-014 | Stage 0 | `rev-abi-s0` | P2 | `TIFFGetVersion()` line 1 included `(libtiff-rs)`, breaking Pillow's `version.split("\n")[0].split("Version ")[1]` | Resolved | Restored exact line 1 `"LIBTIFF, Version 4.7.2"` in `crates/tiff-capi/src/lib.rs` with `Implementation: libtiff-rs` on line 4 |
+| BUG-015 | Stage 0 | `rev-sec-s0`, `rev-arch-s0` | P2 | Re-entrancy `&mut` aliasing across C callbacks, `va_list` `va_copy`, `mmap` UB, `libc` allocator, public struct `_Static_assert`, C codec mem limits | Resolved (Design) | Documented mandatory invariants in `PRD.md`, `PLAN.md`, and `TASKS.md` across Stages 1–6 (using safe `pread` instead of `mmap` slices) |
+| BUG-016 | Stage 0 | `rev-cov-s0`, `rev-arch-s0` | P2 | Missing `[workspace.lints]` / `#![forbid(unsafe_code)]`, `rerun-if-changed` per header, ASan/UBSan & benchmark gates | Resolved | Added `[workspace.lints]`, `#![forbid(unsafe_code)]` on pure-Rust crates, per-header tracking, and Stage 3/6/7 tasks in `TASKS.md` |
 
 ---
 
 ## Detailed Entries
 
 ### BUG-001: `rustc` `cdylib` anonymous version script conflict with GNU `ld.bfd`
-- **Stage**: Stage 0
-- **Source**: Local build test (`cargo build -p tiff-capi`)
-- **Severity**: P1 (Blocks building `libtiff.so.6` with GNU symbol versioning)
-- **Root Cause**: `rustc 1.96.1` unconditionally passes an internal anonymous `--version-script=.../list` when linking `cdylib` targets. Passing `-Wl,--version-script=c_shim/libtiff.map` via `cargo:rustc-cdylib-link-arg` causes GNU `ld.bfd 2.47` to fail with `anonymous version tag cannot be combined with other version tags`.
-- **Affected Files**: `crates/tiff-capi/Cargo.toml`, `crates/tiff-capi/build.rs`, `scripts/build_release_libs.sh`
-- **Fix**: Configured `tiff-capi` as `crate-type = ["staticlib", "rlib"]` and linked `dist/lib/libtiff.so.6.3.0` cleanly using `clang -shared -Wl,-soname,libtiff.so.6 -Wl,--version-script=c_shim/libtiff.map -Wl,--whole-archive target/.../libtiff.a -Wl,--no-whole-archive`.
-- **Verification**: `./scripts/build_release_libs.sh debug` produced `dist/lib/libtiff.so.6` with `SONAME=libtiff.so.6` and version nodes `LIBTIFF_4.0`..`LIBTIFF_4.7.2`.
+- **Stage**: Stage 0 | **Severity**: P1 | **Status**: Resolved
+- **Root Cause**: `rustc 1.96.1` unconditionally passes an internal anonymous `--version-script` for `cdylib` targets, which GNU `ld.bfd 2.47` refuses to combine with `c_shim/libtiff.map`.
+- **Resolution**: Built `tiff-capi` as `["staticlib", "rlib"]` and linked `dist/lib/libtiff.so.6.3.0` via `clang -shared` with `c_shim/libtiff.map`.
 
 ### BUG-002: `c_shim/libtiffxx.map` did not export `TIFFStreamOpen` symbols
-- **Stage**: Stage 0
-- **Source**: ABI inspection (`nm -D --defined-only dist/lib/libtiffxx.so.6`)
-- **Severity**: P1 (C++ stream API `TIFFStreamOpen` missing from dynamic symbol table)
-- **Root Cause**: GNU `ld` version script `extern "C++"` pattern `"TIFFStreamOpen(char const*, std::basic_ostream<char, std::char_traits<char> >*)"` did not match the demangled shorthand `std::ostream*` / `std::istream*`, causing `local: *;` to hide both symbols.
-- **Affected Files**: `c_shim/libtiffxx.map`
-- **Fix**: Switched `c_shim/libtiffxx.map` to the exact mangled symbol names `_Z14TIFFStreamOpenPKcPSi` and `_Z14TIFFStreamOpenPKcPSo` observed in `/usr/lib/x86_64-linux-gnu/libtiffxx.so.6`.
-- **Verification**: Re-ran `build_release_libs.sh` and verified via `nm -D` that both `TIFFStreamOpen` overloads are exported under `LIBTIFFXX_4.0`.
+- **Stage**: Stage 0 | **Severity**: P1 | **Status**: Resolved
+- **Root Cause**: GNU `ld` `extern "C++"` pattern did not match Itanium ABI shorthand `PSi`/`PSo`.
+- **Resolution**: Exported exact mangled symbols `_Z14TIFFStreamOpenPKcPSi` and `_Z14TIFFStreamOpenPKcPSo` under `LIBTIFFXX_4.0`.
+
+### BUG-003: `[profile.release]` `panic = "abort"` disabled `catch_unwind` FFI protection
+- **Stage**: Stage 0 | **Reviewers**: `rev-sec-s0`, `rev-arch-s0`, `rev-cov-s0`, `rev-abi-s0` | **Severity**: P0 | **Status**: Resolved
+- **Root Cause**: Setting `panic = "abort"` in `Cargo.toml` turned `std::panic::catch_unwind` into a no-op in shipped release shared libraries while debug tests ran with `panic = "unwind"`.
+- **Resolution**: Switched `[profile.release]` in `Cargo.toml` to `panic = "unwind"` with `rust-version = "1.81"` (so uncaught panics across `extern "C"` still safely abort rather than invoking UB).
+
+### BUG-004 / BUG-005 / BUG-006: `scripts/coverage.sh` measurement blind spots and test inflation
+- **Stage**: Stage 0 | **Reviewers**: `rev-cov-s0`, `rev-sec-s0`, `rev-arch-s0` | **Severity**: P0 | **Status**: Resolved
+- **Root Cause**: `c_shim/tiffxx.cpp` was unbuilt/untested in coverage runs; inline `#[cfg(test)]` lines inflated Rust crate coverage; `coverage.sh` used `|| true` on C ABI tests, omitted `+whole-archive`, mixed LLVM 21 clang with LLVM 22 `llvm-cov`, clobbered `target/debug`, and failed partial `-p` runs.
+- **Resolution**: Separated tests into `*_tests.rs` excluded via `--ignore-filename-regex`; updated `coverage.sh` to isolate `CARGO_TARGET_DIR`, pin `/usr/lib/llvm-22/bin/clang{,++}`, build & test instrumented `libtiff.so.6` + `libtiffxx.so.6`, remove `|| true`, scope `-p` runs cleanly, and fail on missing/0-count production files.
+
+### BUG-007 / BUG-008: Crate boundary & `jpeg_bridge.c` build placement
+- **Stage**: Stage 0 | **Reviewer**: `rev-arch-s0` | **Severity**: P1 | **Status**: Resolved
+- **Root Cause**: Upstream `tiff-io` tag/directory operations call codec hooks (`CodecState`), creating a hidden `io` <-> `codecs` cycle; `jpeg_bridge.c` was compiled only by `tiff-capi`.
+- **Resolution**: Added `CodecHooks`/`CodecFactory` trait design to `tiff-io` (`PLAN.md`, `TASKS.md`) and moved `jpeg_bridge.c` compilation into `crates/tiff-codecs/build.rs`.
+
+### BUG-009 / BUG-010: Error `fmt` preservation for GDAL and private `_TIFF*` ABI prototypes
+- **Stage**: Stage 0 | **Reviewer**: `rev-abi-s0` | **Severity**: P1 | **Status**: Resolved
+- **Root Cause**: GDAL inspects raw error/warning `fmt` strings (`"Unknown field..."`, etc.), and 17 exported `_TIFF*` functions lacked headers in `include/`. Disassembly of `/usr/lib/x86_64-linux-gnu/libtiff.so.6` showed `_TIFFAdd64`, `_TIFFComputeRowOffset`, `_TIFFComputeBitOffset`, and `_TIFFComputeRowSize64` each take `TIFF*` and `const char* module`.
+- **Resolution**: Added verified prototypes to `c_shim/tiffiop_abi.h` and designed structured `Diagnostic` (`fmt` template + typed args) flowing through `c_shim/variadic_shim.c`.
+
+### BUG-011 / BUG-012 / BUG-013 / BUG-014 / BUG-015 / BUG-016: Hardening, licensing, ABI gate, version string, and architectural invariants
+- **Stage**: Stage 0 | **Reviewers**: All 4 reviewers | **Severity**: P1–P2 | **Status**: Resolved
+- **Resolution**: Added Full RELRO/NX/`-z defs` and compiler hardening flags; added `libtiff.a` symbol localization (`c_shim/libtiff_static.syms`); restricted `c_shim/libtiff.map` to exact 204 system symbols; restored 3-paragraph headers + `scripts/check_hygiene.sh`; gated `libjbig` behind `jbig` feature; fixed `TIFFGetVersion()` line 1; hardened `scripts/verify_abi.sh`; documented callback borrowing, `va_copy`, `libc` allocator, `pread` I/O, C codec memory caps, `_Static_assert` layout verification, ASan/UBSan, and benchmark gates in `PRD.md`, `PLAN.md`, and `TASKS.md`.

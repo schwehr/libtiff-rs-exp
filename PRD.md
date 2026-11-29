@@ -5,10 +5,11 @@
 
 ## 2. Licensing Requirements
 - **License**: Exact LibTIFF permissive license (Sam Leffler / Silicon Graphics, Inc.), stored verbatim in [`LICENSE`](LICENSE).
-- **Header & Source Hygiene**: All C/C++ headers, Rust source files, and documentation carry compatible copyright/license notices.
+- **Header & Source Hygiene**: All C/C++ headers, C/C++ shims, and Rust source files carry the full 3-paragraph Sam Leffler / SGI copyright and license notice.
 - **Dependencies**:
-  - Core Rust library uses Rust `std` only (zero external crates.io dependencies) to preserve license clarity and deterministic offline builds.
-  - External C/C++ libraries are used **only** for compression codecs and parsers not maintained inside upstream `libtiff`'s core repository (as permitted): `zlib`, `libdeflate`, `libjpeg`, `liblzma`, `libzstd`, `libwebp`, `libLerc`, and `libjbig`.
+  - Core Rust library uses Rust `std` only (zero external `crates.io` dependencies across all crates, dev-dependencies, and tests).
+  - External C/C++ libraries are used **only** for compression codecs and parsers not maintained inside upstream `libtiff`'s core repository (as permitted): `zlib`, `libdeflate`, `libjpeg`, `liblzma`, `libzstd`, `libwebp`, `libLerc`, and (feature-gated `jbig`) `libjbig`.
+  - **GPL-2+ Notice (`libjbig`)**: System `libjbig` (`jbigkit`) is licensed under GPL-2+. `libjbig` support is gated behind the `jbig` Cargo feature (enabled by default for full parity with Debian's `/usr/lib/x86_64-linux-gnu/libtiff.so.6`, and cleanly disabled via `--no-default-features` for pure permissive-only builds).
 
 ## 3. Target Standards and Format Compliance
 1. **TIFF Revision 6.0**: Classic 32-bit offsets (`magic = 42`), little-endian (`II`) and big-endian (`MM`), strips and tiles, chunky (`PLANARCONFIG_CONTIG`) and planar (`PLANARCONFIG_SEPARATE`), all bit depths (1, 2, 4, 8, 12, 16, 24, 32, 64), `FILLORDER_MSB2LSB` / `LSB2MSB`, all `SampleFormat` values (uint, int, IEEE float including 16/24/32/64-bit, void, complex).
@@ -38,46 +39,50 @@
 - **System C Library Backed Codecs**:
   - `COMPRESSION_DEFLATE` (32946) & `COMPRESSION_ADOBE_DEFLATE` (8) via `libdeflate` and `zlib` (`TIFFTAG_DEFLATE_SUBCODEC`, `TIFFTAG_ZIPQUALITY`)
   - `COMPRESSION_PIXARLOG` (32909) via `zlib`
-  - `COMPRESSION_JPEG` (7) & decode-compat `COMPRESSION_OJPEG` (6) via `libjpeg` (with `setjmp`/`longjmp` strictly isolated inside C)
+  - `COMPRESSION_JPEG` (7) (8-bit, matching system libtiff) & decode-compat `COMPRESSION_OJPEG` (6) via `libjpeg` (with `setjmp`/`longjmp` and `src`/`dest`/`error` managers strictly isolated inside C)
   - `COMPRESSION_LZMA` (34925) via `liblzma`
   - `COMPRESSION_ZSTD` (50000) via `libzstd`
   - `COMPRESSION_WEBP` (50001) via `libwebp`
   - `COMPRESSION_LERC` (34887) via `libLerc` (including additional Deflate/Zstd compression)
-  - `COMPRESSION_JBIG` (34661) via `libjbig`
+  - `COMPRESSION_JBIG` (34661) via `libjbig` (feature-gated `jbig`, enabled by default)
 - **Predictors**: `PREDICTOR_NONE` (1), `PREDICTOR_HORIZONTAL` (2), `PREDICTOR_FLOATINGPOINT` (3).
-- **Dynamic Custom Codecs**: `TIFFRegisterCODEC`, `TIFFUnRegisterCODEC`, `TIFFFindCODEC`, `TIFFIsCODECConfigured`, `TIFFGetConfiguredCODECs`, `TIFFSetCompressionScheme`.
+- **Dynamic Custom Codecs**: `TIFFRegisterCODEC`, `TIFFUnRegisterCODEC`, `TIFFFindCODEC`, `TIFFIsCODECConfigured`, `TIFFGetConfiguredCODECs`, `TIFFSetCompressionScheme` (registry bookkeeping; external C `TIFFInitMethod` callbacks cannot access internal Rust private structs).
 
 ## 5. C / C++ ABI Drop-In Requirements
 1. **Shared & Static Artifacts**:
-   - `libtiff.so.6` (`SONAME=libtiff.so.6`) exporting **all 204 symbols** present in `/usr/lib/x86_64-linux-gnu/libtiff.so.6` under the exact GNU symbol version tags (`LIBTIFF_4.0`, `LIBTIFF_4.1`, `LIBTIFF_4.2`, `LIBTIFF_4.3`, `LIBTIFF_4.4`, `LIBTIFF_4.5`, `LIBTIFF_4.6.1`, `LIBTIFF_4.7.1`, `LIBTIFF_4.7.2`), plus `_TIFFcalloc` and the public `LogLuv*`/`LogL*`/`uv_*`/`XYZtoRGB24` helpers declared in `tiffio.h` (`LIBTIFF_4.0`).
-   - `libtiff.a` static archive.
-   - `libtiffxx.so.6` (`LIBTIFFXX_4.0`) exporting `TIFFStreamOpen(const char*, std::istream*)` and `TIFFStreamOpen(const char*, std::ostream*)`.
-   - `libtiff-4.pc` pkg-config metadata and `include/*.h` / `include/tiffio.hxx`.
-2. **FFI Safety**:
-   - No Rust panics may unwind across `extern "C"` boundaries (`std::panic::catch_unwind` at every entry point).
-   - No C `longjmp` may unwind across Rust stack frames (`jpeg_bridge.c` contains all `setjmp`/`longjmp`).
-   - C variadics (`TIFFGetField`, `TIFFSetField`, `TIFFError*`, `TIFFWarning*`, `TIFFPrintDirectory`) handled safely in `c_shim/variadic_shim.c` and forwarded to Rust `va_list` / typed bridges.
+   - `libtiff.so.6` (`SONAME=libtiff.so.6`) exporting the **exact 204 symbols** present in `/usr/lib/x86_64-linux-gnu/libtiff.so.6` under the exact GNU symbol version tags (`LIBTIFF_4.0`..`LIBTIFF_4.7.2`, including weak `LIBTIFF_4.3`), hardened with Full RELRO (`BIND_NOW`), non-executable stack, and `--no-undefined` (`-Wl,-z,defs`).
+   - `libtiff.a` static archive with non-API Rust symbols localized (`objcopy --keep-global-symbols=c_shim/libtiff_static.syms`), exporting the 204 ABI symbols plus the 12 header-declared static helpers (`_TIFFcalloc` and `LogL*`/`LogLuv*`/`uv_*`/`XYZtoRGB24`).
+   - `libtiffxx.so.6` (`LIBTIFFXX_4.0`) exporting `TIFFStreamOpen(const char*, std::istream*)` and `TIFFStreamOpen(const char*, std::ostream*)` (using `libstdc++` ABI).
+   - `libtiff-4.pc` pkg-config metadata and `include/*.h` / `include/tiffio.hxx` byte-identical to LibTIFF 4.7.2.
+2. **FFI Safety & Callback Semantics**:
+   - `[profile.release]` uses `panic = "unwind"` (with `rust-version = "1.81"`), and every `extern "C"` Rust entry point uses `std::panic::catch_unwind` plus pointer null-checks so no panic ever unwinds across C frames or aborts host processes.
+   - No C `longjmp` may unwind across Rust stack frames (`c_shim/jpeg_bridge.c` contains all `setjmp`/`longjmp`).
+   - No C++ exception may unwind across Rust frames (`c_shim/tiffxx.cpp` wraps all `std::istream`/`std::ostream` calls in `try { ... } catch (...)`).
+   - Rust never receives a C `va_list` by value: all C variadics (`TIFFGetField`, `TIFFGetFieldDefaulted`, `TIFFSetField`, `TIFFError*`, `TIFFWarning*`, `TIFFPrintDirectory`) and `va_list` dispatchers (`TIFFVGetField*`, `TIFFVSetField`) use `c_shim/variadic_shim.c` with fresh `va_start`/`va_copy`/`va_end` per handler.
+   - **GDAL Format-String Compatibility**: Rust errors/warnings emit structured `(module, upstream_fmt_template, args)` through `c_shim/variadic_shim.c` so C handlers receive upstream-compatible `fmt` strings (e.g. `"Unknown field..."`, `"Maximum TIFF file size exceeded"`) rather than `fmt = "%s"`.
+   - **Allocator Contract**: `_TIFFmalloc`, `_TIFFcalloc`, `_TIFFrealloc`, `_TIFFfree` delegate to `libc` `malloc`/`calloc`/`realloc`/`free` (`_TIFFmalloc(0)` returns `NULL`); library buffers handed to callers (`TIFFGetConfiguredCODECs`) are `libc`-allocated.
 3. **Version Identification**:
-   - `TIFFGetVersion()` preserves upstream compatibility prefix `"LIBTIFF, Version 4.7.2 (libtiff-rs)\nCopyright (c) 1988-1996 Sam Leffler\nCopyright (c) 1991-1996 Silicon Graphics, Inc."`.
+   - `TIFFGetVersion()` keeps line 1 identical to `TIFFLIB_VERSION_STR` (`"LIBTIFF, Version 4.7.2\nCopyright (c) 1988-1996 Sam Leffler\nCopyright (c) 1991-1996 Silicon Graphics, Inc.\nImplementation: libtiff-rs"`) so strict version parsers (including Pillow's `version.split("\n")[0]`) see `"4.7.2"` while identifying `libtiff-rs`.
 
 ## 6. Downstream Consumer Compatibility Requirements
 Must work cleanly as a drop-in replacement for all 7 target consumers:
-1. **ImageMagick 7.1.2** (`magick`/`convert`/`identify`/`compare`, `coders/tiff.so`): Tested directly against system binaries via `LD_LIBRARY_PATH` / `LD_PRELOAD` (verified via `LD_DEBUG=libs`). Uses `TIFFOpen`, `TIFFClientOpen`, `TIFFGetField*`, `TIFFSetField`, `TIFFReadEncodedStrip`, `TIFFReadScanline`, `TIFFReadTile`, `TIFFReadRGBAImage`, `TIFFWriteScanline`, `TIFFWriteTile`, `TIFFWriteRawStrip`, `TIFFReadEXIFDirectory`, `TIFFReadGPSDirectory`, `TIFFPrintDirectory`, `TIFFSetTagExtender`, `TIFFSetErrorHandler`, `TIFFSetWarningHandler`, `TIFFSwabArrayOfLong`.
-2. **libgeotiff 1.7.4** (`libgeotiff.so.5`): Tested by compiling & running a real C test suite linked with `-lgeotiff` and our `libtiff.so.6`. Uses `TIFFSetTagExtender`, `TIFFMergeFieldInfo`, `TIFFOpen*`, `TIFFFdOpen*`, `TIFFClientOpen*`, `TIFFGetField`, `TIFFSetField`, `_TIFFmalloc`/`calloc`/`realloc`/`free`/`memset`/`memcpy`.
-3. **GDAL 3.13.2** (`gdalinfo`, `gdal_translate`, `python3 -m osgeo.gdal`): Tested directly against system binaries/Python bindings via `LD_LIBRARY_PATH` / `LD_PRELOAD`. Uses `TIFFOpenOptions*`, `TIFFClientOpenExt`, `TIFFIsBigTIFF`, `TIFFDeferStrileArrayWriting`, `TIFFForceStrileArrayWriting`, `TIFFSetWriteOffset`, `TIFFRewriteDirectory`, `TIFFReadFromUserBuffer`, `TIFFGetStrileOffset*`, `TIFFGetStrileByteCount*`, `TIFFReadRGBAStripExt`, `TIFFReadRGBATileExt`, `TIFFUnsetField`, `TIFFUnlinkDirectory`, `TIFFCreateDirectory`, `TIFFReadEncodedStrip/Tile`, `TIFFWriteEncodedStrip/Tile`, `TIFFWriteRawStrip/Tile`, plus all predictors & codecs (LZW, Deflate, ZSTD, LZMA, JPEG, WebP, LERC, PackBits).
-4. **Pillow 13.0.0** (`PIL._imaging`): Tested directly via Python 3 with `LD_PRELOAD`. Verifies `PIL.features.version_codec("libtiff")` reports `(libtiff-rs)`. Uses `TIFFCleanup`, `TIFFClientOpen`, `TIFFFdOpen`, `TIFFFieldDataType/PassCount/WriteCount`, `TIFFFindField`, `TIFFMergeFieldInfo`, `TIFFVSetField`, `TIFFReadEncodedStrip`, `TIFFReadTile`, `TIFFRGBAImageBegin/Get/End/OK`, `TIFFWriteScanline`, `TIFFSetSubDirectory`.
-5. **OpenCV (`grfmt_tiff.cpp`)**: Tested via a faithful C++ consumer harness mirroring OpenCV's `TiffDecoder`/`TiffEncoder` symbol usage and workflows (`TIFFOpen`, `TIFFClientOpen`, `TIFFReadEncodedStrip`, `TIFFReadRGBAStrip`, `TIFFReadTile`, `TIFFWriteScanline`, 8U/16U/32F/64F, multi-page, BigTIFF/compression tags).
-6. **VisionWorkbench (`DiskImageResourceTIFF.cc`)**: Tested via a faithful C++ consumer harness mirroring tile/strip random-access block I/O, chunky/separate planar configs, predictors 1/2/3, uint8/int16/uint16/int32/float32/float64, BigTIFF, and scoped error handlers.
-7. **Leptonica (`src/tiffio.c`)**: Tested via a faithful C consumer harness mirroring `FILE*` and memory-stream `TIFFClientOpen`, 1bpp CCITT Group 3/4/RLE, 2/4/8bpp gray & palette, 24/32bpp RGB/RGBA, multi-page append `"a"`, `TIFFReadScanline`, `TIFFReadRGBAImageOriented`, `TIFFWriteScanline`, resolution tags.
-8. **Bonus (`libtiff-tools`)**: `tiffinfo` & `tiffcp` verified with `LD_LIBRARY_PATH`.
+1. **ImageMagick 7.1.2** (`magick`/`convert`/`identify`/`compare`, `coders/tiff.so`, 45 versioned imports): Verified directly via `LD_LIBRARY_PATH` / `LD_PRELOAD` and `LD_DEBUG=libs`.
+2. **libgeotiff 1.7.4** (`libgeotiff.so.5`, 16 versioned imports): Verified by compiling & running a C suite linked against `-lgeotiff` and our `libtiff.so.6`.
+3. **GDAL 3.13.2** (`gdalinfo`, `gdal_translate`, `python3 -m osgeo.gdal`, `libgdal.so.39`, 65 versioned imports): Verified directly via `LD_LIBRARY_PATH` / `LD_PRELOAD` (including GTiff, BigTIFF, COG, GeoKeys, `GDAL_METADATA`, `GDAL_NODATA`, warning suppression, and all codecs/predictors).
+4. **Pillow 13.0.0** (`PIL._imaging`, 34 versioned imports): Verified directly via Python 3 with `LD_PRELOAD`, asserting `Image.core.libtiff_version == "4.7.2"` and `TIFFGetVersion()` identifies `libtiff-rs`.
+5. **OpenCV (`grfmt_tiff.cpp`)**: Verified via a faithful C++ consumer harness exercising `TiffDecoder`/`TiffEncoder` symbols and workflows against our `libtiff.so.6`.
+6. **VisionWorkbench (`DiskImageResourceTIFF.cc`)**: Verified via a faithful C++ consumer harness exercising tile/strip block random-access I/O, chunky/separate, predictors 1–3, float32/64, BigTIFF, and scoped error handlers.
+7. **Leptonica (`src/tiffio.c`)**: Verified via a faithful C consumer harness exercising `FILE*` and memory-stream `TIFFClientOpen`, CCITT G3/G4/RLE, 1/2/4/8/24/32 bpp, multi-page append, `TIFFReadRGBAImageOriented`, and resolution tags.
+8. **Bonus (`libtiff-tools`)**: `tiffinfo` (39 imports) and `tiffcp` (43 imports) verified directly via `LD_LIBRARY_PATH`.
 
-## 7. Security, Reliability & Quality Requirements
-1. **Memory & Resource Safety**: Enforce `TIFFOpenOptionsSetMaxSingleMemAlloc`, `TIFFOpenOptionsSetMaxCumulatedMemAlloc`, `TIFFGetMaxCompressionRatio` bomb checks, IFD cycle detection, and checked integer arithmetic everywhere. No buffer overflows, OOB reads, or unguarded panics.
-2. **Test Coverage Target**: **>= 98.0% line and region coverage** across all library crates (`crates/*/src/**/*.rs`) and C shims (`c_shim/*.c`), gated automatically by [`scripts/coverage.sh`](scripts/coverage.sh).
-3. **Bug Tracking**: Every bug, spec gap, ABI mismatch, coverage gap, and review finding is recorded in [`BUGS.md`](BUGS.md) with root cause, fix commit, and regression test verification.
-4. **Multi-Model Review Gate**: Every stage (0 through 7) undergoes 4 independent code reviews using:
-   - `fable-5.2-high` (Spec Conformance, C ABI/FFI Contract & Downstream Compatibility)
-   - `gemini-4-neon-high` (Memory Safety, Security, Integer Overflow, UB & Hardening)
-   - `opus-5.5-high` (Architecture, Rust Idioms, Logic Correctness & Edge Cases)
-   - `auto` / Gemini Pro Next (Test Coverage >= 98%, Regression Completeness, Performance & License Hygiene)
-   *(Note: User approved `opus-5.5-high` as the 4th reviewer because `Gemini Carbon` is unavailable in the environment model list.)*
+## 7. Security, Reliability, Performance & Quality Requirements
+1. **Memory & Resource Safety**: Enforce `TIFFOpenOptionsSetMaxSingleMemAlloc`, `TIFFOpenOptionsSetMaxCumulatedMemAlloc`, C codec memory caps (`lzma_stream_decoder`, `ZSTD_d_windowLogMax`, `jpeg_mem_mgr.max_memory_to_use`, `jbg_dec_maxsize`, LERC bounds), streaming decompression-bomb caps (`TIFFGetMaxCompressionRatio`), IFD cycle & depth caps, `Vec::try_reserve_exact` on data-driven allocations, and checked integer arithmetic everywhere.
+2. **Test Coverage Target**: **>= 98.0% line and region coverage** across all production source files (`crates/*/src/**/*.rs` excluding `*_tests.rs`/`tests/`, plus `c_shim/*.c` and `c_shim/*.cpp`), gated automatically by [`scripts/coverage.sh`](scripts/coverage.sh).
+3. **Sanitizers & Performance Benchmarks**: Verify `c_shim/*` and `tests/c_abi/` cleanly under ASan/UBSan and track head-to-head performance benchmarks (`scripts/bench.sh`) vs system `/usr/lib/x86_64-linux-gnu/libtiff.so.6`.
+4. **Bug Tracking**: Every bug, spec gap, ABI mismatch, coverage gap, and review finding is recorded in [`BUGS.md`](BUGS.md) with root cause, fix commit, and regression verification.
+5. **Multi-Model Review Gate**: Every stage (0 through 7) undergoes 4 independent code reviews using:
+   - `fable-5.2-high` (Claude Fable 5.2 — Spec Conformance, C ABI/FFI Contract & Downstream Compatibility)
+   - `gemini-4-neon-high` (Gemini 4 Neon — Memory Safety, Security, Integer Overflow, UB & Hardening)
+   - `opus-5.5-high` (Claude Opus 5.5 — Architecture, Rust Idioms, Logic Correctness & Edge Cases)
+   - `auto` (Gemini Pro Next — Test Coverage >= 98%, Regression Completeness, Performance & License Hygiene)
+   *(User approved `opus-5.5-high` as the 4th model replacing unavailable `Gemini Carbon`.)*

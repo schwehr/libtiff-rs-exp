@@ -7,6 +7,6 @@ Name: libtiff
 Description:  Tag Image File Format (TIFF) library (libtiff-rs drop-in replacement).
 Version: 4.7.2
 Libs: -L${libdir} -ltiff
-Libs.private: -lwebp -lzstd -llzma -lLerc -ljbig -ljpeg -ldeflate -lz -lm -lpthread -ldl
+Libs.private: -lwebp -lzstd -llzma -lLerc -ljbig -ljpeg -ldeflate -lz -lstdc++ -lm -lpthread -ldl
 Cflags: -I${includedir}
 Requires.private: libwebp libzstd liblzma Lerc libjpeg libdeflate zlib

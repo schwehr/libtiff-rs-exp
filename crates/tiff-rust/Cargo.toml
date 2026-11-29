@@ -5,6 +5,9 @@ edition.workspace = true
 license-file.workspace = true
 description = "Safe idiomatic Rust API for reading and writing TIFF, BigTIFF, and GeoTIFF files"
 
+[lints]
+workspace = true
+
 [dependencies]
 tiff-core = { path = "../tiff-core" }
 tiff-io = { path = "../tiff-io" }

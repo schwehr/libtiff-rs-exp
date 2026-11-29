@@ -5,5 +5,8 @@ edition.workspace = true
 license-file.workspace = true
 description = "TIFF stream backends, Classic/BigTIFF/MDI headers, IFD/SubIFD, and extensible tag engine"
 
+[lints]
+workspace = true
+
 [dependencies]
 tiff-core = { path = "../tiff-core" }

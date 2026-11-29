@@ -4,6 +4,16 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 description = "TIFF compression codecs, predictors, and strip/tile/scanline pipeline"
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[features]
+# Default matches system Debian libtiff.so.6 codec coverage.
+# Disable `jbig` with `--no-default-features` for pure permissive-only builds (libjbig is GPL-2+).
+default = ["jbig"]
+jbig = []
 
 [dependencies]
 tiff-core = { path = "../tiff-core" }

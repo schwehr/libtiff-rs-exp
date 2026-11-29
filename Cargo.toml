@@ -13,9 +13,16 @@ members = [
 version = "4.7.2"
 edition = "2021"
 license-file = "LICENSE"
-rust-version = "1.80"
+rust-version = "1.81"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
 
 [profile.release]
 opt-level = 3
 lto = "thin"
-panic = "abort"
+codegen-units = 1
+panic = "unwind"

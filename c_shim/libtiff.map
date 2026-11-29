@@ -1,22 +1,13 @@
-/* GNU linker version script matching libtiff.so.6 (4.7.2) + header-declared helpers. */
+/* GNU linker version script matching /usr/lib/x86_64-linux-gnu/libtiff.so.6 (4.7.2, exact 204 symbols). */
 
 LIBTIFF_4.0 {
     global:
-        _TIFFcalloc;
         _TIFFfree;
         _TIFFmalloc;
         _TIFFmemcmp;
         _TIFFmemcpy;
         _TIFFmemset;
         _TIFFrealloc;
-        LogL10fromY;
-        LogL10toY;
-        LogL16fromY;
-        LogL16toY;
-        LogLuv24fromXYZ;
-        LogLuv24toXYZ;
-        LogLuv32fromXYZ;
-        LogLuv32toXYZ;
         TIFFAccessTagMethods;
         TIFFCheckpointDirectory;
         TIFFCheckTile;
@@ -161,9 +152,6 @@ LIBTIFF_4.0 {
         TIFFXYZToRGB;
         TIFFYCbCrtoRGB;
         TIFFYCbCrToRGBInit;
-        uv_decode;
-        uv_encode;
-        XYZtoRGB24;
     local:
         *;
 };
