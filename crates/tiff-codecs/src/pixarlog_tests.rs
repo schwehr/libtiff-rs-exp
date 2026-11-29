@@ -371,4 +371,40 @@ fn test_pixarlog_vset_vget_and_errors() {
     let mut tight_tracker = AllocTracker::new(&tight);
     assert!(decode_pixarlog(&short_z, &mut out, 4, 1, 1, &cfg8, &mut tight_tracker).is_err());
     assert!(encode_pixarlog(&[0_u8; 8], &mut enc, 4, 1, 2, &cfg8, &mut tight_tracker).is_err());
+
+    // PixarLogCodec::linked_dir_fields parity (plus direct TiffDocument::set_field update).
+    let mut codec = PixarLogCodec::new();
+    let dir8 = CodecDirSnapshot {
+        compression: COMPRESSION_PIXARLOG,
+        bits_per_sample: 8,
+        sample_format: SAMPLEFORMAT_UINT,
+        ..Default::default()
+    };
+    assert!(codec.linked_dir_fields(TIFFTAG_ZIPQUALITY, &dir8).is_empty());
+    codec
+        .vset_field(
+            TIFFTAG_PIXARLOGDATAFMT,
+            CodecFieldVal::I32(PIXARLOGDATAFMT_8BIT),
+        )
+        .unwrap();
+    assert!(codec
+        .linked_dir_fields(TIFFTAG_PIXARLOGDATAFMT, &dir8)
+        .is_empty());
+    for (fmt, exp_bps, exp_sf) in [
+        (PIXARLOGDATAFMT_11BITLOG, 11_u16, SAMPLEFORMAT_UINT),
+        (PIXARLOGDATAFMT_12BITPICIO, 12, SAMPLEFORMAT_UINT),
+        (PIXARLOGDATAFMT_16BIT, 16, SAMPLEFORMAT_UINT),
+        (PIXARLOGDATAFMT_FLOAT, 32, SAMPLEFORMAT_IEEEFP),
+    ] {
+        codec
+            .vset_field(TIFFTAG_PIXARLOGDATAFMT, CodecFieldVal::I32(fmt))
+            .unwrap();
+        let linked = codec.linked_dir_fields(TIFFTAG_PIXARLOGDATAFMT, &dir8);
+        assert!(linked.contains(&(TIFFTAG_BITSPERSAMPLE, tiff_io::tag_value::TagValue::Short(vec![exp_bps]))));
+        if exp_sf != SAMPLEFORMAT_UINT {
+            assert!(linked.contains(&(TIFFTAG_SAMPLEFORMAT, tiff_io::tag_value::TagValue::Short(vec![exp_sf]))));
+        } else {
+            assert_eq!(linked.len(), 1);
+        }
+    }
 }

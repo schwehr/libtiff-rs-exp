@@ -25,7 +25,7 @@
 use std::sync::Arc;
 use std::thread;
 
-use tiff_core::alloc::AllocTracker;
+use tiff_core::alloc::{AllocTracker, OpenOptions};
 use tiff_core::error::TiffResult;
 use tiff_core::tags::{
     CLEANFAXDATA_CLEAN, CLEANFAXDATA_REGENERATED, CLEANFAXDATA_UNCLEAN, COMPRESSION_ADOBE_DEFLATE,
@@ -46,15 +46,22 @@ use tiff_core::tags::{
 };
 use tiff_io::codec_hooks::{CodecDirSnapshot, CodecFactory, CodecFieldVal, NoopCodecIoContext};
 
-use crate::codec::{ChunkInfo, CompressionCodec};
+use crate::ccitt::CcittCodec;
+use crate::codec::{ChunkInfo, CodecHooksAdapter, CompressionCodec};
+use crate::deflate::DeflateCodec;
 use crate::dump::DumpCodec;
-use crate::logluv::{SgiLogDataFmt, SgiLogEncodeMode};
-use crate::pixarlog::PixarLogDataFmt;
-use crate::registry::{
-    CcittCodec, CodecRegistry, DeflateCodec, JbigCodec, JpegCodec, LercCodec, LzmaCodec,
-    NextCodec, OjpegCodec, PixarLogCodec, RegistryRef, SgiLogCodec, ThunderScanCodec, WebpCodec,
-    ZstdCodec,
-};
+use crate::jbig_codec::JbigCodec;
+use crate::jpeg_codec::JpegCodec;
+use crate::lerc_codec::LercCodec;
+use crate::logluv::{SgiLogCodec, SgiLogDataFmt, SgiLogEncodeMode};
+use crate::lzma_codec::LzmaCodec;
+use crate::next::NextCodec;
+use crate::ojpeg_codec::OjpegCodec;
+use crate::pixarlog::{PixarLogCodec, PixarLogDataFmt};
+use crate::registry::{CodecRegistry, RegistryRef};
+use crate::thunderscan::ThunderScanCodec;
+use crate::webp_codec::WebpCodec;
+use crate::zstd_codec::ZstdCodec;
 
 #[derive(Clone, Debug)]
 struct CustomXorCodec {
@@ -136,6 +143,9 @@ fn test_registry_builtins_and_exact_libtiff_names() {
 
     let list = reg.configured_codecs();
     assert_eq!(list.len(), expected.len());
+    let bounded_opts = OpenOptions::new()
+        .with_max_single_mem_alloc(4096)
+        .with_max_cumulated_mem_alloc(8192);
     for (info, (exp_scheme, exp_name)) in list.iter().zip(expected.iter()) {
         assert_eq!(info.scheme, *exp_scheme);
         assert_eq!(info.name.as_ref(), *exp_name);
@@ -145,6 +155,15 @@ fn test_registry_builtins_and_exact_libtiff_names() {
         let hooks = reg.create_hooks(*exp_scheme).expect("hooks");
         assert_eq!(hooks.scheme(), *exp_scheme);
         assert_eq!(hooks.name(), *exp_name);
+        let bounded = reg
+            .create_hooks_with_options(*exp_scheme, &bounded_opts)
+            .expect("hooks with options");
+        let adapter = bounded
+            .as_any()
+            .and_then(|a| a.downcast_ref::<CodecHooksAdapter>())
+            .expect("CodecHooksAdapter");
+        assert_eq!(adapter.tracker().max_single(), 4096);
+        assert_eq!(adapter.tracker().max_cumulated(), 8192);
     }
 
     let iso = CodecRegistry::default();
@@ -163,6 +182,17 @@ fn test_registry_builtins_and_exact_libtiff_names() {
     assert_eq!(ZstdCodec::new().scheme(), COMPRESSION_ZSTD);
     assert_eq!(LzmaCodec::new().scheme(), COMPRESSION_LZMA);
 
+    #[cfg(feature = "jbig")]
+    {
+        let jhooks = reg
+            .create_hooks_with_options(COMPRESSION_JBIG, &bounded_opts)
+            .expect("configured JBIG hooks with options");
+        let jadapter = jhooks
+            .as_any()
+            .and_then(|a| a.downcast_ref::<CodecHooksAdapter>())
+            .expect("CodecHooksAdapter");
+        assert_eq!(jadapter.tracker().max_single(), 4096);
+    }
     #[cfg(not(feature = "jbig"))]
     {
         let info = reg.find_codec(COMPRESSION_JBIG).expect("unconfigured JBIG entry");
@@ -172,6 +202,9 @@ fn test_registry_builtins_and_exact_libtiff_names() {
         assert!(!reg.is_configured(COMPRESSION_JBIG));
         assert!(reg.create_codec(COMPRESSION_JBIG).is_none());
         assert!(reg.create_hooks(COMPRESSION_JBIG).is_none());
+        assert!(reg
+            .create_hooks_with_options(COMPRESSION_JBIG, &bounded_opts)
+            .is_none());
     }
 }
 

@@ -56,13 +56,18 @@ fn test_default_registry_reexports() {
         cfg!(feature = "jbig")
     );
 
-    // Stage 4 re-exports from `crate::registry` match crate root exports.
-    let _: fn() -> DeflateCodec = crate::registry::DeflateCodec::adobe_deflate;
-    let _: fn() -> JpegCodec = crate::registry::JpegCodec::new;
-    let _: fn() -> OjpegCodec = crate::registry::OjpegCodec::new;
-    let _: fn() -> WebpCodec = crate::registry::WebpCodec::new;
-    let _: fn() -> LercCodec = crate::registry::LercCodec::new;
-    let _: fn() -> JbigCodec = crate::registry::JbigCodec::new;
-    let _: fn() -> ZstdCodec = crate::registry::ZstdCodec::new;
-    let _: fn() -> LzmaCodec = crate::registry::LzmaCodec::new;
+    // Crate-root exports match canonical home-module definitions.
+    let _: fn() -> CcittCodec = crate::ccitt::CcittCodec::fax4;
+    let _: fn() -> DeflateCodec = crate::deflate::DeflateCodec::adobe_deflate;
+    let _: fn() -> JpegCodec = crate::jpeg_codec::JpegCodec::new;
+    let _: fn() -> OjpegCodec = crate::ojpeg_codec::OjpegCodec::new;
+    let _: fn() -> WebpCodec = crate::webp_codec::WebpCodec::new;
+    let _: fn() -> LercCodec = crate::lerc_codec::LercCodec::new;
+    let _: fn() -> JbigCodec = crate::jbig_codec::JbigCodec::new;
+    let _: fn() -> ZstdCodec = crate::zstd_codec::ZstdCodec::new;
+    let _: fn() -> LzmaCodec = crate::lzma_codec::LzmaCodec::new;
+    let _: fn() -> PixarLogCodec = crate::pixarlog::PixarLogCodec::new;
+    let _: fn() -> SgiLogCodec = crate::logluv::SgiLogCodec::log32;
+    let _: NextCodec = crate::next::NextCodec;
+    let _: ThunderScanCodec = crate::thunderscan::ThunderScanCodec;
 }

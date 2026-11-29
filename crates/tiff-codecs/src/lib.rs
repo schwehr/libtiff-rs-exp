@@ -24,14 +24,21 @@
 
 //! TIFF compression codecs, predictors, and strip/tile/scanline I/O pipeline.
 
+#![deny(unsafe_code)]
+
 pub mod ccitt;
 pub mod codec;
+#[allow(unsafe_code)]
 pub mod deflate;
 pub mod dump;
+#[allow(unsafe_code)]
 pub mod jbig_codec;
+#[allow(unsafe_code)]
 pub mod jpeg_codec;
+#[allow(unsafe_code)]
 pub mod lerc_codec;
 pub mod logluv;
+#[allow(unsafe_code)]
 pub mod lzma_codec;
 pub mod lzw;
 pub mod next;
@@ -42,10 +49,14 @@ pub mod pixarlog;
 pub mod predictor;
 pub mod registry;
 pub mod thunderscan;
+#[allow(unsafe_code)]
 pub mod webp_codec;
+#[allow(unsafe_code)]
 pub mod zlib_raw;
+#[allow(unsafe_code)]
 pub mod zstd_codec;
 
+pub use ccitt::CcittCodec;
 pub use codec::{
     ChunkInfo, CodecHooksAdapter, CompressionBombGuard, CompressionCodec, UserChunkLayout,
 };
@@ -54,15 +65,17 @@ pub use dump::DumpCodec;
 pub use jbig_codec::JbigCodec;
 pub use jpeg_codec::JpegCodec;
 pub use lerc_codec::LercCodec;
+pub use logluv::SgiLogCodec;
 pub use lzma_codec::LzmaCodec;
 pub use lzw::LzwCodec;
+pub use next::NextCodec;
 pub use ojpeg_codec::OjpegCodec;
 pub use packbits::PackBitsCodec;
 pub use pipeline::TiffPipeline;
+pub use pixarlog::PixarLogCodec;
 pub use predictor::{PredictorContext, PredictorKind};
-pub use registry::{
-    CcittCodec, CodecRegistry, NextCodec, PixarLogCodec, RegistryRef, SgiLogCodec, ThunderScanCodec,
-};
+pub use registry::{CodecRegistry, RegistryRef};
+pub use thunderscan::ThunderScanCodec;
 pub use webp_codec::WebpCodec;
 pub use zstd_codec::ZstdCodec;
 
@@ -71,10 +84,6 @@ mod lib_tests;
 #[cfg(test)]
 mod stage4_tests;
 
-extern "C" {
-    fn libtiff_rs_jpeg_bridge_abi_marker() -> std::ffi::c_int;
-}
-
 /// Smoke check confirming linkage with `tiff-io`.
 pub fn codecs_version() -> &'static str {
     tiff_io::io_version()
@@ -82,6 +91,5 @@ pub fn codecs_version() -> &'static str {
 
 /// Smoke check confirming `jpeg_bridge.c` linkage in `tiff-codecs`.
 pub fn jpeg_bridge_ready() -> bool {
-    // SAFETY: Pure C marker function taking no pointers and returning an int.
-    unsafe { libtiff_rs_jpeg_bridge_abi_marker() == 1 }
+    jpeg_codec::bridge_abi_marker() == 1
 }

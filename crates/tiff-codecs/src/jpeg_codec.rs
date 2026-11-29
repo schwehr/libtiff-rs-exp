@@ -93,6 +93,8 @@ pub(crate) struct LibtiffRsJpegHeader {
 }
 
 extern "C" {
+    fn libtiff_rs_jpeg_bridge_abi_marker() -> c_int;
+
     #[cfg(test)]
     fn libtiff_rs_jpeg_free_buf(buf: *mut u8);
 
@@ -496,6 +498,11 @@ pub(crate) fn c_err_string(err_buf: &[c_char; ERR_BUF_LEN], fallback: &str) -> S
     } else {
         s.into_owned()
     }
+}
+
+pub(crate) fn bridge_abi_marker() -> i32 {
+    // SAFETY: Pure C marker function taking no pointers and returning an int.
+    unsafe { libtiff_rs_jpeg_bridge_abi_marker() }
 }
 
 pub(crate) fn effective_jpeg_max_mem(tracker: &AllocTracker) -> i64 {
@@ -1152,7 +1159,6 @@ impl JpegCodec {
 
     /// Returns directory fields (`TIFFTAG_REFERENCEBLACKWHITE` for `YCbCr`, plus updated
     /// `TIFFTAG_JPEGTABLES` when needed) to persist before pre-write codec fixup runs.
-    #[allow(dead_code)]
     pub(crate) fn pre_write_dir_fields(&self, dir: &CodecDirSnapshot) -> Vec<(u32, TagValue)> {
         let mut fields = Vec::new();
         if dir.photometric == PHOTOMETRIC_YCBCR {
@@ -1182,7 +1188,6 @@ impl JpegCodec {
     }
 
     /// Returns the upper compression-ratio bound matching LibTIFF `TIFFGetMaxCompressionRatio`.
-    #[allow(dead_code)]
     pub(crate) fn max_compression_ratio(&self, dir: &CodecDirSnapshot) -> u64 {
         if dir.photometric == PHOTOMETRIC_YCBCR
             && dir.planar_config == PLANARCONFIG_CONTIG
@@ -1255,6 +1260,14 @@ impl CompressionCodec for JpegCodec {
 
     fn codec_fields(&self) -> &'static [FieldDescriptor] {
         codec_fields_for_scheme(COMPRESSION_JPEG)
+    }
+
+    fn pre_write_dir_fields(&self, dir: &CodecDirSnapshot) -> Vec<(u32, TagValue)> {
+        JpegCodec::pre_write_dir_fields(self, dir)
+    }
+
+    fn max_compression_ratio(&self, dir: &CodecDirSnapshot) -> u64 {
+        JpegCodec::max_compression_ratio(self, dir)
     }
 
     fn default_strip_size(&self, s: u32) -> u32 {

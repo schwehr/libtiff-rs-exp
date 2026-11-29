@@ -702,7 +702,6 @@ impl WebpCodec {
 
     /// Returns the maximum expected expansion ratio matching upstream `tif_webp.c`
     /// (`104_194` for 4-spp RGBA, `78_146` for 3-spp RGB).
-    #[allow(dead_code)] // Wave 4E wires trait hook into `tiff-io`/`pipeline`.
     pub(crate) fn max_compression_ratio(&self, dir: &CodecDirSnapshot) -> u64 {
         if dir.samples_per_pixel == 4 {
             104_194
@@ -727,6 +726,10 @@ impl CompressionCodec for WebpCodec {
 
     fn codec_fields(&self) -> &'static [FieldDescriptor] {
         codec_fields_for_scheme(COMPRESSION_WEBP)
+    }
+
+    fn max_compression_ratio(&self, dir: &CodecDirSnapshot) -> u64 {
+        WebpCodec::max_compression_ratio(self, dir)
     }
 
     fn setup_decode(

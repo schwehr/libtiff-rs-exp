@@ -46,7 +46,10 @@ use tiff_io::tag_value::TagValue;
 use super::*;
 use crate::pipeline::TiffPipeline;
 use crate::registry::CodecRegistry;
-use crate::zstd_codec::ffi::{ZSTD_compressStream, ZSTD_endStream};
+use crate::zstd_codec::ffi::{
+    ZSTD_CCtx_setParameter, ZSTD_compress2, ZSTD_compressStream, ZSTD_endStream, ZSTD_isError,
+};
+use crate::zstd_codec::{check_zstd_code, ZstdCCtxGuard, ZstdCodec, ZstdDCtxGuard};
 
 const ZSTD_C_WINDOW_LOG: c_int = 101;
 
@@ -70,7 +73,7 @@ extern "C" {
 }
 
 fn zstd_stream_unknown_size(input: &[u8]) -> Vec<u8> {
-    let cctx = LercZstdCCtx::new().expect("create LercZstdCCtx");
+    let cctx = ZstdCCtxGuard::new().expect("create ZstdCCtxGuard");
 
     // `ZSTD_compressStream` without pledged size omits Frame_Content_Size in the header.
     // SAFETY: `ZSTD_compressBound` is a pure size calculation.
@@ -276,11 +279,11 @@ fn test_lerc_data_type_and_helpers() {
         LERC_ADD_COMPRESSION_NONE as u32
     );
 
-    let mut cctx = LercZstdCCtx::new().unwrap();
+    let mut cctx = ZstdCCtxGuard::new().unwrap();
     let mut zstd_tmp = Vec::new();
-    cctx.compress_into(b"hello", 1, &mut zstd_tmp, &mut tracker).unwrap();
+    compress_zstd_with_guard(&mut cctx, b"hello", 1, &mut zstd_tmp, &mut tracker).unwrap();
     assert!(!zstd_tmp.is_empty());
-    let mut dctx = LercZstdDCtx::new().unwrap();
+    let mut dctx = ZstdDCtxGuard::new().unwrap();
     dctx.prepare(20).unwrap();
     dctx.prepare(20).unwrap();
 
@@ -769,9 +772,8 @@ fn test_lerc_validation_security_and_error_paths() {
     // Known-size Zstd frame exceeding cap -> CompressionBomb before decompressing.
     let huge_payload = vec![0x5a_u8; 32 * 1024];
     let mut big_zstd = Vec::new();
-    let mut cctx_helper = LercZstdCCtx::new().unwrap();
-    cctx_helper
-        .compress_into(&huge_payload, 1, &mut big_zstd, &mut tracker)
+    let mut cctx_helper = ZstdCCtxGuard::new().unwrap();
+    compress_zstd_with_guard(&mut cctx_helper, &huge_payload, 1, &mut big_zstd, &mut tracker)
         .unwrap();
     let bomb_none = CompressionBombGuard::unlimited();
     let err = zstd_decompress_test_helper(&big_zstd, 4096, &bomb_none, &mut tracker).unwrap_err();
@@ -794,10 +796,10 @@ fn test_lerc_validation_security_and_error_paths() {
     )
     .is_err());
 
-    // Tight AllocTracker inside `LercZstdCCtx::compress_into` fails cleanly before compressing.
+    // Tight AllocTracker inside `compress_zstd_with_guard` fails cleanly before compressing.
     let mut zstd_oom_tracker = tracker_with_limits(4, 4);
     assert!(matches!(
-        cctx_helper.compress_into(&raw, 1, &mut Vec::new(), &mut zstd_oom_tracker),
+        compress_zstd_with_guard(&mut cctx_helper, &raw, 1, &mut Vec::new(), &mut zstd_oom_tracker),
         Err(TiffError::AllocationLimitExceeded { .. })
     ));
 
@@ -2001,7 +2003,7 @@ fn test_lerc_single_pass_fallback_zstd_window_max_and_guards() {
     let mut raw_lerc = Vec::new();
     encode_lerc(&big_pixels, &mut raw_lerc, &big_chunk, &cfg, &mut tracker).unwrap();
 
-    let cctx = LercZstdCCtx::new().unwrap();
+    let cctx = ZstdCCtxGuard::new().unwrap();
     // SAFETY: `cctx.ptr` is valid; setting windowLog=18 for test frame.
     let rc_set = unsafe { ZSTD_CCtx_setParameter(cctx.ptr.as_ptr(), ZSTD_C_WINDOW_LOG, 18) };
     // SAFETY: `ZSTD_isError` inspects return code by value.
@@ -2045,7 +2047,7 @@ fn test_lerc_single_pass_fallback_zstd_window_max_and_guards() {
     // 3. ZSTD empty frame (fcs == 0), truncated known-size frame, truncated unknown-size stream.
     let empty_zstd = {
         let mut empty_dst = vec![0_u8; 64];
-        let empty_cctx = LercZstdCCtx::new().unwrap();
+        let empty_cctx = ZstdCCtxGuard::new().unwrap();
         let src: [u8; 0] = [];
         // SAFETY: Compresses empty 0-byte ZSTD frame with known Content_Size=0.
         let n = unsafe {
@@ -2074,9 +2076,8 @@ fn test_lerc_single_pass_fallback_zstd_window_max_and_guards() {
     // Truncated known-size frame triggers stagnation check inside known-size loop.
     let known_frame = {
         let mut d = Vec::new();
-        let mut fresh_cctx = LercZstdCCtx::new().unwrap();
-        fresh_cctx
-            .compress_into(&raw_lerc[..1024], 3, &mut d, &mut tracker)
+        let mut fresh_cctx = ZstdCCtxGuard::new().unwrap();
+        compress_zstd_with_guard(&mut fresh_cctx, &raw_lerc[..1024], 3, &mut d, &mut tracker)
             .unwrap();
         d
     };
@@ -2204,11 +2205,11 @@ fn test_lerc_branch_and_oom_coverage() {
     assert!(def_codec.pre_decode(0, &bad_dir).is_err());
     bad_dir.bits_per_sample = 8;
 
-    // ZSTD low-level helper errors: check_zstd_res error, window_log_max below min_bytes,
+    // ZSTD low-level helper errors: check_zstd_code error, window_log_max below min_bytes,
     // BlobBufGuard freeing oversized pre-allocated buffer on drop, and known-size stream error.
-    assert!(check_zstd_res("test_op", usize::MAX).is_err());
+    assert!(check_zstd_code(usize::MAX, "test_op").is_err());
     assert!(matches!(
-        compute_zstd_window_log_max(&tracker_with_limits(1, 0)),
+        ZstdCodec::compute_window_log_max(&tracker_with_limits(1, 0)),
         Err(TiffError::AllocationLimitExceeded { .. })
     ));
     {
@@ -2225,9 +2226,9 @@ fn test_lerc_branch_and_oom_coverage() {
     // ZSTD bomb guard hit via CompressionBombGuard::new(1, 0) on both known-size & unknown-size.
     {
         let payload = vec![0x42_u8; 4096];
-        let mut kcctx = LercZstdCCtx::new().unwrap();
+        let mut kcctx = ZstdCCtxGuard::new().unwrap();
         let mut kf = Vec::new();
-        kcctx.compress_into(&payload, 3, &mut kf, &mut tracker).unwrap();
+        compress_zstd_with_guard(&mut kcctx, &payload, 3, &mut kf, &mut tracker).unwrap();
         let kf_cap = kf.capacity();
         assert!(matches!(
             zstd_decompress_test_helper(&kf, usize::MAX, &CompressionBombGuard::new(1, 0), &mut tracker),
@@ -2252,8 +2253,8 @@ fn test_lerc_branch_and_oom_coverage() {
     encode_lerc(&sample_data, &mut raw_sample_lerc, &sample_chunk, &cfg, &mut tracker).unwrap();
     let raw_sample_cap = raw_sample_lerc.capacity();
     let mut known_bad = Vec::new();
-    let mut cctx = LercZstdCCtx::new().unwrap();
-    cctx.compress_into(&raw_sample_lerc, 3, &mut known_bad, &mut tracker)
+    let mut cctx = ZstdCCtxGuard::new().unwrap();
+    compress_zstd_with_guard(&mut cctx, &raw_sample_lerc, 3, &mut known_bad, &mut tracker)
         .unwrap();
     let known_bad_cap = known_bad.capacity();
     assert!(known_bad.len() > 10);

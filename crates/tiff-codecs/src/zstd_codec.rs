@@ -109,13 +109,6 @@ pub(crate) mod ffi {
         pub(crate) fn ZSTD_getErrorName(code: usize) -> *const c_char;
         pub(crate) fn ZSTD_getErrorCode(function_result: usize) -> c_int;
         pub(crate) fn ZSTD_compressBound(src_size: usize) -> usize;
-        pub(crate) fn ZSTD_compress(
-            dst: *mut c_void,
-            dst_capacity: usize,
-            src: *const c_void,
-            src_size: usize,
-            compression_level: c_int,
-        ) -> usize;
         pub(crate) fn ZSTD_minCLevel() -> c_int;
         pub(crate) fn ZSTD_maxCLevel() -> c_int;
 
@@ -406,7 +399,6 @@ impl ZstdCodec {
     }
 
     /// Returns the upstream `TIFFGetMaxCompressionRatio` bound for ZSTD (`0`, unbounded).
-    #[allow(dead_code)]
     pub(crate) fn max_compression_ratio(&self, _dir: &CodecDirSnapshot) -> u64 {
         TIFF_ZSTD_MAX_COMPRESSION_RATIO
     }
@@ -486,7 +478,7 @@ impl ZstdCodec {
         Ok(())
     }
 
-    fn map_decompress_err(
+    pub(crate) fn map_decompress_err(
         code: usize,
         limited_by_tracker: bool,
         window_log_max: i32,
@@ -542,6 +534,10 @@ impl CompressionCodec for ZstdCodec {
 
     fn codec_fields(&self) -> &'static [FieldDescriptor] {
         codec_fields_for_scheme(COMPRESSION_ZSTD)
+    }
+
+    fn max_compression_ratio(&self, dir: &CodecDirSnapshot) -> u64 {
+        ZstdCodec::max_compression_ratio(self, dir)
     }
 
     fn vset_field(&mut self, tag: u32, val: CodecFieldVal) -> TiffResult<bool> {

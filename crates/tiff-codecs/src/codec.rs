@@ -40,6 +40,7 @@ use tiff_io::codec_hooks::{
     CodecDirSnapshot, CodecFieldVal, CodecHooks, CodecIoContext, NoopCodecIoContext,
 };
 use tiff_io::field::FieldDescriptor;
+use tiff_io::tag_value::TagValue;
 
 #[cfg(test)]
 #[path = "codec_tests.rs"]
@@ -376,6 +377,24 @@ pub trait CompressionCodec: Send {
         &[]
     }
 
+    /// Returns linked directory `(tag, value)` updates to persist after a codec/pseudo-tag
+    /// `vset_field` succeeds.
+    fn linked_dir_fields(&self, _tag: u32, _dir: &CodecDirSnapshot) -> Vec<(u32, TagValue)> {
+        Vec::new()
+    }
+
+    /// Returns directory `(tag, value)` updates to persist before pre-write codec
+    /// `fixup_tags` runs when encoding/writing a directory.
+    fn pre_write_dir_fields(&self, _dir: &CodecDirSnapshot) -> Vec<(u32, TagValue)> {
+        Vec::new()
+    }
+
+    /// Returns an upper bound on compression expansion ratio (`TIFFGetMaxCompressionRatio`),
+    /// or `0` when codec-unspecified.
+    fn max_compression_ratio(&self, _dir: &CodecDirSnapshot) -> u64 {
+        0
+    }
+
     /// Prepares codec state for decoding with directory and positional I/O context.
     fn setup_decode(&mut self, dir: &CodecDirSnapshot, io: &mut dyn CodecIoContext) -> TiffResult<()> {
         let _ = (dir, io);
@@ -633,6 +652,18 @@ impl CodecHooks for CodecHooksAdapter {
 
     fn codec_fields(&self) -> &'static [FieldDescriptor] {
         self.inner.codec_fields()
+    }
+
+    fn linked_dir_fields(&self, tag: u32, dir: &CodecDirSnapshot) -> Vec<(u32, TagValue)> {
+        self.inner.linked_dir_fields(tag, dir)
+    }
+
+    fn pre_write_dir_fields(&self, dir: &CodecDirSnapshot) -> Vec<(u32, TagValue)> {
+        self.inner.pre_write_dir_fields(dir)
+    }
+
+    fn max_compression_ratio(&self, dir: &CodecDirSnapshot) -> u64 {
+        self.inner.max_compression_ratio(dir)
     }
 
     fn is_upsampled(&self) -> bool {

@@ -36,11 +36,12 @@ use tiff_core::tags::{
     COMPRESSION_PIXARLOG, PIXARLOGDATAFMT_11BITLOG, PIXARLOGDATAFMT_12BITPICIO,
     PIXARLOGDATAFMT_16BIT, PIXARLOGDATAFMT_8BIT, PIXARLOGDATAFMT_8BITABGR, PIXARLOGDATAFMT_FLOAT,
     PLANARCONFIG_SEPARATE, PREDICTOR_HORIZONTAL, PREDICTOR_NONE, SAMPLEFORMAT_IEEEFP,
-    SAMPLEFORMAT_INT, SAMPLEFORMAT_UINT, TIFFTAG_PIXARLOGDATAFMT, TIFFTAG_PIXARLOGQUALITY,
-    TIFFTAG_PREDICTOR, TIFFTAG_ZIPQUALITY,
+    SAMPLEFORMAT_INT, SAMPLEFORMAT_UINT, TIFFTAG_BITSPERSAMPLE, TIFFTAG_PIXARLOGDATAFMT,
+    TIFFTAG_PIXARLOGQUALITY, TIFFTAG_PREDICTOR, TIFFTAG_SAMPLEFORMAT, TIFFTAG_ZIPQUALITY,
 };
 use tiff_io::codec_hooks::{CodecDirSnapshot, CodecFieldVal, CodecIoContext};
 use tiff_io::field::{codec_fields_for_scheme, FieldDescriptor};
+use tiff_io::tag_value::TagValue;
 
 use crate::codec::{
     apply_tracked_field, check_out_capacity, host_is_big_endian, ChunkInfo, CompressionBombGuard,
@@ -798,6 +799,16 @@ impl PixarLogCodec {
         }
     }
 
+    const fn data_fmt_tags(fmt: PixarLogDataFmt) -> (u16, u16) {
+        match fmt {
+            PixarLogDataFmt::Bit8 | PixarLogDataFmt::Bit8Abgr => (8, SAMPLEFORMAT_UINT),
+            PixarLogDataFmt::Bit11Log => (11, SAMPLEFORMAT_UINT),
+            PixarLogDataFmt::Bit12Picio => (12, SAMPLEFORMAT_UINT),
+            PixarLogDataFmt::Bit16 => (16, SAMPLEFORMAT_UINT),
+            PixarLogDataFmt::Float => (32, SAMPLEFORMAT_IEEEFP),
+        }
+    }
+
     fn effective_data_fmt(&self, dir: &CodecDirSnapshot) -> TiffResult<PixarLogDataFmt> {
         if self.data_fmt_explicit {
             Ok(self.config.data_fmt)
@@ -864,13 +875,7 @@ impl CompressionCodec for PixarLogCodec {
         let row_samples = checked_mul_err(width as usize, stride)?;
         let row_bytes = checked_mul_err(row_samples, fmt.bytes_per_sample())?;
         let expected_decoded_bytes = checked_mul_err(row_bytes, rows as usize)?;
-        let (bits_per_sample, sample_format) = match fmt {
-            PixarLogDataFmt::Bit8 | PixarLogDataFmt::Bit8Abgr => (8, SAMPLEFORMAT_UINT),
-            PixarLogDataFmt::Bit11Log => (11, SAMPLEFORMAT_UINT),
-            PixarLogDataFmt::Bit12Picio => (12, SAMPLEFORMAT_UINT),
-            PixarLogDataFmt::Bit16 => (16, SAMPLEFORMAT_UINT),
-            PixarLogDataFmt::Float => (32, SAMPLEFORMAT_IEEEFP),
-        };
+        let (bits_per_sample, sample_format) = Self::data_fmt_tags(fmt);
         Ok(Some(UserChunkLayout {
             row_bytes: row_bytes as u64,
             expected_decoded_bytes,
@@ -881,6 +886,21 @@ impl CompressionCodec for PixarLogCodec {
 
     fn codec_fields(&self) -> &'static [FieldDescriptor] {
         codec_fields_for_scheme(COMPRESSION_PIXARLOG)
+    }
+
+    fn linked_dir_fields(&self, tag: u32, dir: &CodecDirSnapshot) -> Vec<(u32, TagValue)> {
+        if tag != TIFFTAG_PIXARLOGDATAFMT {
+            return Vec::new();
+        }
+        let (bps, sf) = Self::data_fmt_tags(self.config.data_fmt);
+        let mut fields = Vec::new();
+        if bps != dir.bits_per_sample {
+            fields.push((TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![bps])));
+        }
+        if sf != dir.sample_format {
+            fields.push((TIFFTAG_SAMPLEFORMAT, TagValue::Short(vec![sf])));
+        }
+        fields
     }
 
     fn setup_decode(

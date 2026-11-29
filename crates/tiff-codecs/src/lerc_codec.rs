@@ -25,10 +25,9 @@
 //! ESRI LERC compression codec (`COMPRESSION_LERC = 34887`), backed by system `libLerc` 4.1.0,
 //! `zlib`, and `libzstd`.
 
-use std::borrow::Cow;
-use std::ffi::{c_int, c_uint, c_void, CStr};
+use std::ffi::{c_int, c_uint, c_void};
 use std::fmt;
-use std::ptr::{self, NonNull};
+use std::ptr;
 
 use tiff_core::alloc::AllocTracker;
 use tiff_core::error::{TiffError, TiffResult};
@@ -44,18 +43,15 @@ use tiff_io::field::{codec_fields_for_scheme, FieldDescriptor};
 use tiff_io::tag_value::TagValue;
 
 use crate::codec::{check_out_capacity, ChunkInfo, CompressionBombGuard, CompressionCodec};
+use crate::deflate::encode_to_spare;
 use crate::zlib_raw::{
     DeflateEncoder, InflateDecoder, ZLIB_BEST_COMPRESSION, ZLIB_DEFAULT_COMPRESSION,
 };
 use crate::zstd_codec::ffi::{
-    ZstdCCtx, ZstdDCtx, ZstdInBuffer, ZstdOutBuffer, ZSTD_CCtx_setParameter, ZSTD_compress2,
-    ZSTD_compressBound, ZSTD_createCCtx, ZSTD_createDCtx, ZSTD_DCtx_reset,
-    ZSTD_DCtx_setParameter, ZSTD_dParam_getBounds, ZSTD_decompressStream, ZSTD_freeCCtx,
-    ZSTD_freeDCtx, ZSTD_getErrorCode, ZSTD_getErrorName, ZSTD_getFrameContentSize,
-    ZSTD_isError, ZSTD_maxCLevel, ZSTD_CONTENTSIZE_ERROR, ZSTD_CONTENTSIZE_UNKNOWN,
-    ZSTD_C_COMPRESSION_LEVEL, ZSTD_D_WINDOW_LOG_MAX,
-    ZSTD_ERROR_FRAME_PARAMETER_WINDOW_TOO_LARGE, ZSTD_RESET_SESSION_ONLY,
+    ZstdInBuffer, ZstdOutBuffer, ZSTD_compressBound, ZSTD_getFrameContentSize, ZSTD_maxCLevel,
+    ZSTD_CONTENTSIZE_ERROR, ZSTD_CONTENTSIZE_UNKNOWN,
 };
+use crate::zstd_codec::{check_zstd_code, ZstdCCtxGuard, ZstdCodec, ZstdDCtxGuard};
 
 #[cfg(test)]
 #[path = "lerc_codec_tests.rs"]
@@ -63,7 +59,6 @@ mod lerc_codec_tests;
 
 const LERC_MODULE: &str = "LERC";
 const LERC_DEFAULT_ZSTD_LEVEL: i32 = 9;
-const DEFAULT_WINDOW_LOG_MAX: u32 = 27;
 const LERC_STATUS_BUFFER_TOO_SMALL: c_uint = 3;
 const LERC_BLOB_HEADER_ALLOWANCE: usize = 512;
 const LERC_INFO_LEN: usize = 11;
@@ -193,133 +188,31 @@ extern "C" {
     ) -> c_uint;
 }
 
-/// RAII owner for a reusable `ZSTD_CCtx` inside [`LercCodec`].
-struct LercZstdCCtx {
-    ptr: NonNull<ZstdCCtx>,
-    configured_level: Option<i32>,
-}
-
-// SAFETY: `ZSTD_CCtx` holds per-stream state with no thread affinity and `LercZstdCCtx` owns it.
-unsafe impl Send for LercZstdCCtx {}
-
-impl LercZstdCCtx {
-    fn new() -> TiffResult<Self> {
-        // SAFETY: `ZSTD_createCCtx` allocates a new context or returns null on OOM.
-        let ptr = NonNull::new(unsafe { ZSTD_createCCtx() })
-            .ok_or_else(|| lerc_err("ZSTD_createCCtx() returned NULL"))?;
-        Ok(Self {
-            ptr,
-            configured_level: None,
-        })
-    }
-
-    fn compress_into(
-        &mut self,
-        input: &[u8],
-        level: i32,
-        out: &mut Vec<u8>,
-        tracker: &mut AllocTracker,
-    ) -> TiffResult<()> {
-        if self.configured_level != Some(level) {
-            // SAFETY: `self.ptr` is uniquely owned and `ZSTD_C_COMPRESSION_LEVEL` takes `c_int`.
-            let prc = unsafe {
-                ZSTD_CCtx_setParameter(self.ptr.as_ptr(), ZSTD_C_COMPRESSION_LEVEL, level as c_int)
-            };
-            check_zstd_res("ZSTD_CCtx_setParameter", prc)?;
-            self.configured_level = Some(level);
-        }
-
-        // SAFETY: `ZSTD_compressBound` is a pure size calculation.
-        let bound = unsafe { ZSTD_compressBound(input.len()) };
-        check_zstd_res("ZSTD_compressBound", bound)?;
-
-        let start = out.len();
-        tracker.try_reserve_vec(out, bound, LERC_MODULE)?;
-        let spare = out.spare_capacity_mut();
-        // SAFETY: `self.ptr` is uniquely owned; `input` and `spare` are disjoint valid buffers.
-        let written = unsafe {
-            ZSTD_compress2(
-                self.ptr.as_ptr(),
-                spare.as_mut_ptr().cast::<c_void>(),
-                spare.len(),
-                input.as_ptr().cast::<c_void>(),
-                input.len(),
-            )
-        };
-        check_zstd_res("ZSTD_compress2", written)?;
-        // SAFETY: `ZSTD_compress2` initialized `written` bytes in `spare`.
-        unsafe {
-            out.set_len(start + written);
-        }
-        Ok(())
-    }
-}
-
-impl Drop for LercZstdCCtx {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` was created by `ZSTD_createCCtx` and is freed once.
-        unsafe {
-            let _ = ZSTD_freeCCtx(self.ptr.as_ptr());
-        }
-    }
-}
-
-/// RAII owner for a reusable `ZSTD_DCtx` inside [`LercCodec`].
-struct LercZstdDCtx {
-    ptr: NonNull<ZstdDCtx>,
-    window_log_max: Option<i32>,
-}
-
-// SAFETY: `ZSTD_DCtx` holds per-stream state with no thread affinity and `LercZstdDCtx` owns it.
-unsafe impl Send for LercZstdDCtx {}
-
-impl LercZstdDCtx {
-    fn new() -> TiffResult<Self> {
-        // SAFETY: `ZSTD_createDCtx` allocates a new context or returns null on OOM.
-        let ptr = NonNull::new(unsafe { ZSTD_createDCtx() })
-            .ok_or_else(|| lerc_err("ZSTD_createDCtx() returned NULL"))?;
-        Ok(Self {
-            ptr,
-            window_log_max: None,
-        })
-    }
-
-    fn prepare(&mut self, window_log_max: i32) -> TiffResult<()> {
-        // SAFETY: `self.ptr` is uniquely owned; resetting session preserves sticky parameters.
-        unsafe {
-            let _ = ZSTD_DCtx_reset(self.ptr.as_ptr(), ZSTD_RESET_SESSION_ONLY);
-        }
-        if self.window_log_max != Some(window_log_max) {
-            // SAFETY: `self.ptr` is uniquely owned and `window_log_max` is clamped to valid bounds.
-            let prc = unsafe {
-                ZSTD_DCtx_setParameter(
-                    self.ptr.as_ptr(),
-                    ZSTD_D_WINDOW_LOG_MAX,
-                    window_log_max as c_int,
-                )
-            };
-            check_zstd_res("ZSTD_DCtx_setParameter(windowLogMax)", prc)?;
-            self.window_log_max = Some(window_log_max);
-        }
-        Ok(())
-    }
-}
-
-impl Drop for LercZstdDCtx {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` was created by `ZSTD_createDCtx` and is freed once.
-        unsafe {
-            let _ = ZSTD_freeDCtx(self.ptr.as_ptr());
-        }
-    }
+fn compress_zstd_with_guard(
+    cctx: &mut ZstdCCtxGuard,
+    input: &[u8],
+    level: i32,
+    out: &mut Vec<u8>,
+    tracker: &mut AllocTracker,
+) -> TiffResult<()> {
+    cctx.set_level(level).map_err(map_zstd_err)?;
+    // SAFETY: `ZSTD_compressBound` is a pure size calculation.
+    let bound = check_zstd_code(
+        unsafe { ZSTD_compressBound(input.len()) },
+        "ZSTD_compressBound",
+    )
+    .map_err(map_zstd_err)?;
+    encode_to_spare(out, bound, tracker, LERC_MODULE, &mut |spare| {
+        cctx.compress_into_uninit(input, spare).map_err(map_zstd_err)
+    })
 }
 
 #[derive(Default)]
 struct LercRuntime {
     deflate_enc: Option<(i32, DeflateEncoder)>,
     deflate_dec: Option<InflateDecoder>,
-    zstd_cctx: Option<LercZstdCCtx>,
-    zstd_dctx: Option<LercZstdDCtx>,
+    zstd_cctx: Option<ZstdCCtxGuard>,
+    zstd_dctx: Option<ZstdDCtxGuard>,
     blob_buf: Vec<u8>,
 }
 
@@ -391,22 +284,14 @@ fn map_lerc_status(op: &str, status: c_uint) -> TiffResult<()> {
     Err(lerc_err(format!("{op} failed: LERC error {status} ({reason})")))
 }
 
-fn zstd_err_str(code: usize) -> String {
-    // SAFETY: `ZSTD_getErrorName` returns a static NUL-terminated C string for any `size_t`.
-    let cstr = unsafe { CStr::from_ptr(ZSTD_getErrorName(code)) };
-    cstr.to_string_lossy().into_owned()
-}
-
-fn check_zstd_res(op: &str, res: usize) -> TiffResult<()> {
-    // SAFETY: `ZSTD_isError` inspects the `size_t` return code purely by value.
-    if unsafe { ZSTD_isError(res) } != 0 {
-        Err(lerc_err(format!("{op} failed: {}", zstd_err_str(res))))
-    } else {
-        Ok(())
+fn map_zlib_err(err: TiffError) -> TiffError {
+    match err {
+        TiffError::Codec { message, .. } => lerc_err(message),
+        other => other,
     }
 }
 
-fn map_zlib_err(err: TiffError) -> TiffError {
+fn map_zstd_err(err: TiffError) -> TiffError {
     match err {
         TiffError::Codec { message, .. } => lerc_err(message),
         other => other,
@@ -416,55 +301,6 @@ fn map_zlib_err(err: TiffError) -> TiffError {
 fn zstd_max_clevel() -> i32 {
     // SAFETY: `ZSTD_maxCLevel` takes no arguments and returns a constant integer.
     unsafe { ZSTD_maxCLevel() }
-}
-
-fn zstd_alloc_limit_error(tracker: &AllocTracker, requested: usize) -> TiffError {
-    let max_single = tracker.max_single();
-    let max_cum = tracker.max_cumulated();
-    if max_single > 0 && requested > max_single {
-        TiffError::single_alloc_limit(LERC_MODULE, requested, max_single)
-    } else {
-        TiffError::AllocationLimitExceeded {
-            module: Cow::Borrowed(LERC_MODULE),
-            requested,
-            current: tracker.current_cumulated(),
-            limit: max_cum,
-            cumulated: true,
-        }
-    }
-}
-
-fn compute_zstd_window_log_max(tracker: &AllocTracker) -> TiffResult<(i32, bool)> {
-    // SAFETY: `ZSTD_dParam_getBounds` inspects a constant enum value only.
-    let bounds = unsafe { ZSTD_dParam_getBounds(ZSTD_D_WINDOW_LOG_MAX) };
-    let (min_log, max_log) = (bounds.lower_bound, bounds.upper_bound);
-    let max_single = tracker.max_single();
-    let max_cum = tracker.max_cumulated();
-    if max_single == 0 && max_cum == 0 {
-        return Ok((
-            DEFAULT_WINDOW_LOG_MAX.clamp(min_log as u32, max_log as u32) as i32,
-            false,
-        ));
-    }
-
-    let rem_cum = if max_cum > 0 {
-        max_cum.saturating_sub(tracker.current_cumulated())
-    } else {
-        usize::MAX
-    };
-    let budget = if max_single > 0 {
-        max_single.min(rem_cum)
-    } else {
-        rem_cum
-    };
-
-    let min_bytes = 1usize.checked_shl(min_log as u32).unwrap_or(usize::MAX);
-    if budget < min_bytes {
-        return Err(zstd_alloc_limit_error(tracker, min_bytes));
-    }
-
-    let log2 = budget.ilog2() as i32;
-    Ok((log2.clamp(min_log, max_log), true))
 }
 
 fn parse_u32_val(tag: u32, val: &CodecFieldVal, name: &str) -> TiffResult<u32> {
@@ -568,25 +404,8 @@ fn compute_lerc_blob_cap(
     cap.max(expected_decoded_bytes)
 }
 
-fn map_zstd_stream_err(
-    code: usize,
-    window_log_max: i32,
-    limited_by_tracker: bool,
-    tracker: &AllocTracker,
-) -> TiffError {
-    // SAFETY: `ZSTD_getErrorCode` inspects an integer code only.
-    let err_code = unsafe { ZSTD_getErrorCode(code) };
-    if err_code == ZSTD_ERROR_FRAME_PARAMETER_WINDOW_TOO_LARGE && limited_by_tracker {
-        let min_excess = 1usize
-            .checked_shl((window_log_max as u32).saturating_add(1))
-            .unwrap_or(usize::MAX);
-        return zstd_alloc_limit_error(tracker, min_excess);
-    }
-    lerc_err(format!("ZSTD_decompressStream failed: {}", zstd_err_str(code)))
-}
-
 fn decompress_zstd_into_guard(
-    dctx_slot: &mut Option<LercZstdDCtx>,
+    dctx_slot: &mut Option<ZstdDCtxGuard>,
     input: &[u8],
     cap: usize,
     guard: &CompressionBombGuard,
@@ -613,12 +432,12 @@ fn decompress_zstd_into_guard(
         }
     }
 
-    let (window_log_max, limited_by_tracker) = compute_zstd_window_log_max(blob.tracker)?;
+    let (window_log_max, limited_by_tracker) = ZstdCodec::compute_window_log_max(blob.tracker)?;
     let dctx = match dctx_slot {
         Some(d) => d,
-        None => dctx_slot.insert(LercZstdDCtx::new()?),
+        None => dctx_slot.insert(ZstdDCtxGuard::new().map_err(map_zstd_err)?),
     };
-    dctx.prepare(window_log_max)?;
+    dctx.prepare(window_log_max).map_err(map_zstd_err)?;
 
     let mut in_buf = ZstdInBuffer {
         src: input.as_ptr().cast::<c_void>(),
@@ -638,17 +457,14 @@ fn decompress_zstd_into_guard(
         loop {
             let prev_in = in_buf.pos;
             let prev_out = out_buf.pos;
-            // SAFETY: `dctx.ptr` is initialized; `in_buf` and `out_buf` describe disjoint buffers.
-            let rc = unsafe { ZSTD_decompressStream(dctx.ptr.as_ptr(), &mut out_buf, &mut in_buf) };
-            // SAFETY: `ZSTD_isError` inspects `rc` by value only.
-            if unsafe { ZSTD_isError(rc) } != 0 {
-                return Err(map_zstd_stream_err(
-                    rc,
-                    window_log_max,
+            let rc = dctx.decompress_step(&mut in_buf, &mut out_buf).map_err(|code| {
+                map_zstd_err(ZstdCodec::map_decompress_err(
+                    code,
                     limited_by_tracker,
+                    window_log_max,
                     blob.tracker,
-                ));
-            }
+                ))
+            })?;
             let produced = out_buf.pos - prev_out;
             guard.check_output(input.len(), out_buf.pos as u64)?;
             if rc == 0 {
@@ -673,37 +489,37 @@ fn decompress_zstd_into_guard(
             size: stage.len(),
             pos: 0,
         };
-        // SAFETY: `dctx.ptr` is initialized; `in_buf` bounds `input` and `out_buf` bounds `stage`.
-        let rc = unsafe { ZSTD_decompressStream(dctx.ptr.as_ptr(), &mut out_buf, &mut in_buf) };
-        // SAFETY: `ZSTD_isError` inspects `rc` by value only.
-        if unsafe { ZSTD_isError(rc) } != 0 {
-            return Err(map_zstd_stream_err(
-                rc,
-                window_log_max,
-                limited_by_tracker,
-                blob.tracker,
-            ));
-        }
+        match dctx.decompress_step(&mut in_buf, &mut out_buf) {
+            Ok(rc) => {
+                let produced = out_buf.pos;
+                if produced > 0 {
+                    let new_total = blob.buf.len().saturating_add(produced);
+                    if new_total > cap {
+                        return Err(TiffError::CompressionBomb {
+                            decoded: new_total as u64,
+                            limit: cap as u64,
+                        });
+                    }
+                    guard.check_output(input.len(), new_total as u64)?;
+                    blob.reserve_for_use(new_total)?;
+                    blob.buf.extend_from_slice(&stage[..produced]);
+                }
 
-        let produced = out_buf.pos;
-        if produced > 0 {
-            let new_total = blob.buf.len().saturating_add(produced);
-            if new_total > cap {
-                return Err(TiffError::CompressionBomb {
-                    decoded: new_total as u64,
-                    limit: cap as u64,
-                });
+                if rc == 0 {
+                    return Ok(blob.buf.len());
+                }
+                if in_buf.pos == prev_in && produced == 0 {
+                    return Err(lerc_err("Truncated or stalled ZSTD frame inside LERC chunk"));
+                }
             }
-            guard.check_output(input.len(), new_total as u64)?;
-            blob.reserve_for_use(new_total)?;
-            blob.buf.extend_from_slice(&stage[..produced]);
-        }
-
-        if rc == 0 {
-            return Ok(blob.buf.len());
-        }
-        if in_buf.pos == prev_in && produced == 0 {
-            return Err(lerc_err("Truncated or stalled ZSTD frame inside LERC chunk"));
+            Err(rc) => {
+                return Err(map_zstd_err(ZstdCodec::map_decompress_err(
+                    rc,
+                    limited_by_tracker,
+                    window_log_max,
+                    blob.tracker,
+                )));
+            }
         }
     }
 }
@@ -1427,9 +1243,9 @@ fn encode_lerc_inner(
             _ => {
                 let cctx = match &mut runtime.zstd_cctx {
                     Some(c) => c,
-                    None => runtime.zstd_cctx.insert(LercZstdCCtx::new()?),
+                    None => runtime.zstd_cctx.insert(ZstdCCtxGuard::new().map_err(map_zstd_err)?),
                 };
-                cctx.compress_into(blob_slice, cfg.zstd_level, out, blob_guard.tracker)
+                compress_zstd_with_guard(cctx, blob_slice, cfg.zstd_level, out, blob_guard.tracker)
             }
         }
     };
@@ -1940,7 +1756,6 @@ impl LercCodec {
     }
 
     /// Returns linked directory tag updates triggered after setting `tag`.
-    #[allow(dead_code)] // Wave 4E wires trait hook into `tiff-io`/`pipeline`.
     pub(crate) fn linked_dir_fields(&self, tag: u32, _dir: &CodecDirSnapshot) -> Vec<(u32, TagValue)> {
         if matches!(tag, TIFFTAG_LERC_VERSION | TIFFTAG_LERC_ADD_COMPRESSION) {
             vec![(
@@ -1953,7 +1768,6 @@ impl LercCodec {
     }
 
     /// Returns directory fields persisted prior to pre-write tag fixups.
-    #[allow(dead_code)] // Wave 4E wires trait hook into `tiff-io`/`pipeline`.
     pub(crate) fn pre_write_dir_fields(&self, _dir: &CodecDirSnapshot) -> Vec<(u32, TagValue)> {
         vec![(
             TIFFTAG_LERC_PARAMETERS,
@@ -1962,7 +1776,6 @@ impl LercCodec {
     }
 
     /// Returns the codec maximum expected compression ratio (`0` = unspecified, matching `tif_lerc.c`).
-    #[allow(dead_code)] // Wave 4E wires trait hook into `tiff-io`/`pipeline`.
     pub(crate) fn max_compression_ratio(&self, _dir: &CodecDirSnapshot) -> u64 {
         0
     }
@@ -1983,6 +1796,18 @@ impl CompressionCodec for LercCodec {
 
     fn codec_fields(&self) -> &'static [FieldDescriptor] {
         codec_fields_for_scheme(COMPRESSION_LERC)
+    }
+
+    fn linked_dir_fields(&self, tag: u32, dir: &CodecDirSnapshot) -> Vec<(u32, TagValue)> {
+        LercCodec::linked_dir_fields(self, tag, dir)
+    }
+
+    fn pre_write_dir_fields(&self, dir: &CodecDirSnapshot) -> Vec<(u32, TagValue)> {
+        LercCodec::pre_write_dir_fields(self, dir)
+    }
+
+    fn max_compression_ratio(&self, dir: &CodecDirSnapshot) -> u64 {
+        LercCodec::max_compression_ratio(self, dir)
     }
 
     fn setup_decode(

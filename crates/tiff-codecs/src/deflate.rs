@@ -398,7 +398,6 @@ impl DeflateCodec {
     }
 
     /// Returns the upstream `TIFFGetMaxCompressionRatio` bound for Deflate (`1032`).
-    #[allow(dead_code)]
     pub(crate) fn max_compression_ratio(&self, _dir: &CodecDirSnapshot) -> u64 {
         TIFF_ZIP_MAX_COMPRESSION_RATIO
     }
@@ -524,6 +523,10 @@ impl CompressionCodec for DeflateCodec {
 
     fn codec_fields(&self) -> &'static [FieldDescriptor] {
         codec_fields_for_scheme(COMPRESSION_ADOBE_DEFLATE)
+    }
+
+    fn max_compression_ratio(&self, dir: &CodecDirSnapshot) -> u64 {
+        DeflateCodec::max_compression_ratio(self, dir)
     }
 
     fn vset_field(&mut self, tag: u32, val: CodecFieldVal) -> TiffResult<bool> {

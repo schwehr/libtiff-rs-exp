@@ -542,7 +542,6 @@ impl LzmaCodec {
     }
 
     /// Returns the upstream `TIFFGetMaxCompressionRatio` bound for LZMA (`1`).
-    #[allow(dead_code)]
     pub(crate) fn max_compression_ratio(&self, _dir: &CodecDirSnapshot) -> u64 {
         TIFF_LZMA_MAX_COMPRESSION_RATIO
     }
@@ -706,6 +705,10 @@ impl CompressionCodec for LzmaCodec {
 
     fn codec_fields(&self) -> &'static [FieldDescriptor] {
         codec_fields_for_scheme(COMPRESSION_LZMA)
+    }
+
+    fn max_compression_ratio(&self, dir: &CodecDirSnapshot) -> u64 {
+        LzmaCodec::max_compression_ratio(self, dir)
     }
 
     fn vset_field(&mut self, tag: u32, val: CodecFieldVal) -> TiffResult<bool> {

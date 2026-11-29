@@ -26,8 +26,8 @@ use super::*;
 use tiff_core::alloc::OpenOptions;
 use tiff_core::tags::{
     COMPRESSION_JPEG, COMPRESSION_LZW, COMPRESSION_NONE, FILLORDER_LSB2MSB, PHOTOMETRIC_RGB,
-    PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE, SAMPLEFORMAT_IEEEFP, TIFFTAG_JPEGQUALITY,
-    TIFFTAG_PREDICTOR,
+    PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE, SAMPLEFORMAT_IEEEFP, TIFFTAG_BITSPERSAMPLE,
+    TIFFTAG_JPEGQUALITY, TIFFTAG_PREDICTOR, TIFFTAG_REFERENCEBLACKWHITE,
 };
 use tiff_io::field::codec_fields_for_scheme;
 
@@ -124,6 +124,25 @@ impl CompressionCodec for CustomHookCodec {
 
     fn codec_fields(&self) -> &'static [FieldDescriptor] {
         codec_fields_for_scheme(COMPRESSION_JPEG)
+    }
+
+    fn linked_dir_fields(&self, tag: u32, _dir: &CodecDirSnapshot) -> Vec<(u32, TagValue)> {
+        if tag == TIFFTAG_JPEGQUALITY {
+            vec![(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8]))]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn pre_write_dir_fields(&self, _dir: &CodecDirSnapshot) -> Vec<(u32, TagValue)> {
+        vec![(
+            TIFFTAG_REFERENCEBLACKWHITE,
+            TagValue::Rational(vec![(0, 1), (255, 1)]),
+        )]
+    }
+
+    fn max_compression_ratio(&self, _dir: &CodecDirSnapshot) -> u64 {
+        256
     }
 
     fn setup_decode(
@@ -395,6 +414,9 @@ fn test_minimal_codec_defaults_and_adapter() {
     assert_eq!(codec.user_layout(&dir, 4, 2, false).unwrap(), None);
     assert!(!codec.is_upsampled());
     assert!(codec.codec_fields().is_empty());
+    assert!(codec.linked_dir_fields(TIFFTAG_JPEGQUALITY, &dir).is_empty());
+    assert!(codec.pre_write_dir_fields(&dir).is_empty());
+    assert_eq!(codec.max_compression_ratio(&dir), 0);
     assert!(check_out_capacity(COMPRESSION_NONE, "Minimal", 5, 5).is_ok());
     assert!(check_out_capacity(COMPRESSION_NONE, "Minimal", 5, 0).is_ok());
     assert!(check_out_capacity(COMPRESSION_NONE, "Minimal", 3, 5).is_err());
@@ -470,6 +492,19 @@ fn test_codec_hooks_adapter_forwarding_and_helpers() {
     assert_eq!(adapter.default_tile_size(17, 33), (32, 48));
 
     let mut dir = CodecDirSnapshot::default();
+    assert_eq!(
+        adapter.linked_dir_fields(TIFFTAG_JPEGQUALITY, &dir),
+        vec![(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8]))]
+    );
+    assert!(adapter.linked_dir_fields(TIFFTAG_PREDICTOR, &dir).is_empty());
+    assert_eq!(
+        adapter.pre_write_dir_fields(&dir),
+        vec![(
+            TIFFTAG_REFERENCEBLACKWHITE,
+            TagValue::Rational(vec![(0, 1), (255, 1)]),
+        )]
+    );
+    assert_eq!(adapter.max_compression_ratio(&dir), 256);
     let mut io = NoopCodecIoContext::new();
     // Bounded adapter tracker enforces limit during non-_with_io setup_decode/fixup_tags.
     assert!(matches!(

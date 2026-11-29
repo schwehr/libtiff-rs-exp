@@ -481,4 +481,47 @@ fn test_sgilog_vset_vget_and_errors() {
     let float_in = pack_floats(&[0.0; 6], false);
     assert!(encode_sgilog(&float_in, &mut enc, 2, 1, &cfg, &mut tight_tracker).is_err());
     assert!(encode_sgilog(&float_in, &mut enc, 2, 1, &cfg24, &mut tight_tracker).is_err());
+
+    // SgiLogCodec::linked_dir_fields parity.
+    let mut codec = SgiLogCodec::log32();
+    let dir16 = CodecDirSnapshot {
+        compression: COMPRESSION_SGILOG,
+        bits_per_sample: 16,
+        sample_format: SAMPLEFORMAT_INT,
+        ..Default::default()
+    };
+    assert!(codec
+        .linked_dir_fields(TIFFTAG_SGILOGENCODE, &dir16)
+        .is_empty());
+    codec
+        .vset_field(
+            TIFFTAG_SGILOGDATAFMT,
+            CodecFieldVal::I32(SGILOGDATAFMT_16BIT),
+        )
+        .unwrap();
+    assert!(codec
+        .linked_dir_fields(TIFFTAG_SGILOGDATAFMT, &dir16)
+        .is_empty());
+    for (fmt, exp_bps, exp_sf) in [
+        (SGILOGDATAFMT_FLOAT, 32_u16, SAMPLEFORMAT_IEEEFP),
+        (SGILOGDATAFMT_RAW, 32, SAMPLEFORMAT_UINT),
+        (SGILOGDATAFMT_8BIT, 8, SAMPLEFORMAT_UINT),
+    ] {
+        codec
+            .vset_field(TIFFTAG_SGILOGDATAFMT, CodecFieldVal::I32(fmt))
+            .unwrap();
+        assert_eq!(
+            codec.linked_dir_fields(TIFFTAG_SGILOGDATAFMT, &dir16),
+            vec![
+                (
+                    TIFFTAG_BITSPERSAMPLE,
+                    tiff_io::tag_value::TagValue::Short(vec![exp_bps]),
+                ),
+                (
+                    TIFFTAG_SAMPLEFORMAT,
+                    tiff_io::tag_value::TagValue::Short(vec![exp_sf]),
+                ),
+            ]
+        );
+    }
 }

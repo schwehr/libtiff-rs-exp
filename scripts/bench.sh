@@ -171,7 +171,10 @@ static void encode_c(
         size_t start = (size_t)s * (size_t)stripsz;
         size_t len = pixel_len - start;
         if (len > (size_t)stripsz) len = (size_t)stripsz;
-        TIFFWriteEncodedStrip(t, s, (void *)(pixels + start), (tsize_t)len);
+        if (TIFFWriteEncodedStrip(t, s, (void *)(pixels + start), (tsize_t)len) < 0) {
+            fprintf(stderr, "TIFFWriteEncodedStrip failed on strip %u\n", s);
+            exit(2);
+        }
     }
     TIFFClose(t);
 }
@@ -186,7 +189,10 @@ static void decode_c(MemBuf *mb, uint8_t *out, size_t out_len) {
         size_t start = (size_t)s * (size_t)stripsz;
         size_t avail = out_len - start;
         if (avail > (size_t)stripsz) avail = (size_t)stripsz;
-        TIFFReadEncodedStrip(t, s, out + start, (tsize_t)avail);
+        if (TIFFReadEncodedStrip(t, s, out + start, (tsize_t)avail) < 0) {
+            fprintf(stderr, "TIFFReadEncodedStrip failed on strip %u\n", s);
+            exit(2);
+        }
     }
     TIFFClose(t);
 }
@@ -269,7 +275,7 @@ echo "=== Building C comparison benchmark against $SYS_LIBTIFF ==="
 
 echo "=== Building Rust release codec benchmark (tiff-codecs/examples/codec_bench.rs) ==="
 cargo build --release -p tiff-codecs --example codec_bench --quiet
-RS_BIN="$ROOT/target/release/examples/codec_bench"
+RS_BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/examples/codec_bench"
 
 RS_OUT="$TMP_DIR/rs.txt"
 C_OUT="$TMP_DIR/c.txt"

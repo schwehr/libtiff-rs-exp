@@ -23,7 +23,7 @@
  */
 
 //! Thread-safe layered [`CodecRegistry`] (`TIFFRegisterCODEC` / `TIFFFindCODEC` /
-//! `TIFFGetConfiguredCODECs`) and public re-exports of the Wave 3/4 compression codec wrappers.
+//! `TIFFGetConfiguredCODECs`).
 
 #![deny(unsafe_code)]
 
@@ -32,27 +32,29 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
+use tiff_core::alloc::{AllocTracker, OpenOptions};
 #[cfg(not(feature = "jbig"))]
 use tiff_core::tags::COMPRESSION_JBIG;
 use tiff_io::codec_hooks::{CodecFactory, CodecHooks, CodecInfo};
 
-pub use crate::ccitt::CcittCodec;
+use crate::ccitt::CcittCodec;
 use crate::codec::{CodecHooksAdapter, CompressionCodec};
-pub use crate::deflate::DeflateCodec;
+use crate::deflate::DeflateCodec;
 use crate::dump::DumpCodec;
-pub use crate::jbig_codec::JbigCodec;
-pub use crate::jpeg_codec::JpegCodec;
-pub use crate::lerc_codec::LercCodec;
-pub use crate::logluv::SgiLogCodec;
-pub use crate::lzma_codec::LzmaCodec;
+#[cfg(feature = "jbig")]
+use crate::jbig_codec::JbigCodec;
+use crate::jpeg_codec::JpegCodec;
+use crate::lerc_codec::LercCodec;
+use crate::logluv::SgiLogCodec;
+use crate::lzma_codec::LzmaCodec;
 use crate::lzw::LzwCodec;
-pub use crate::next::NextCodec;
-pub use crate::ojpeg_codec::OjpegCodec;
+use crate::next::NextCodec;
+use crate::ojpeg_codec::OjpegCodec;
 use crate::packbits::PackBitsCodec;
-pub use crate::pixarlog::PixarLogCodec;
-pub use crate::thunderscan::ThunderScanCodec;
-pub use crate::webp_codec::WebpCodec;
-pub use crate::zstd_codec::ZstdCodec;
+use crate::pixarlog::PixarLogCodec;
+use crate::thunderscan::ThunderScanCodec;
+use crate::webp_codec::WebpCodec;
+use crate::zstd_codec::ZstdCodec;
 
 #[cfg(test)]
 #[path = "registry_tests.rs"]
@@ -318,6 +320,19 @@ impl CodecFactory for CodecRegistry {
     fn create_hooks(&self, scheme: u16) -> Option<Box<dyn CodecHooks>> {
         self.create_codec(scheme)
             .map(|codec| Box::new(CodecHooksAdapter::new(codec)) as Box<dyn CodecHooks>)
+    }
+
+    fn create_hooks_with_options(
+        &self,
+        scheme: u16,
+        options: &OpenOptions,
+    ) -> Option<Box<dyn CodecHooks>> {
+        self.create_codec(scheme).map(|codec| {
+            Box::new(CodecHooksAdapter::with_tracker(
+                codec,
+                AllocTracker::new(options),
+            )) as Box<dyn CodecHooks>
+        })
     }
 
     fn find_codec(&self, scheme: u16) -> Option<CodecInfo> {

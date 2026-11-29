@@ -40,10 +40,11 @@ use tiff_core::tags::{
     COMPRESSION_SGILOG, COMPRESSION_SGILOG24, PHOTOMETRIC_LOGL, PHOTOMETRIC_LOGLUV,
     PLANARCONFIG_CONTIG, SAMPLEFORMAT_IEEEFP, SAMPLEFORMAT_INT, SAMPLEFORMAT_UINT,
     SGILOGDATAFMT_16BIT, SGILOGDATAFMT_8BIT, SGILOGDATAFMT_FLOAT, SGILOGDATAFMT_RAW,
-    TIFFTAG_SGILOGDATAFMT, TIFFTAG_SGILOGENCODE,
+    TIFFTAG_BITSPERSAMPLE, TIFFTAG_SAMPLEFORMAT, TIFFTAG_SGILOGDATAFMT, TIFFTAG_SGILOGENCODE,
 };
 use tiff_io::codec_hooks::{CodecDirSnapshot, CodecFieldVal, CodecIoContext};
 use tiff_io::field::{codec_fields_for_scheme, FieldDescriptor};
+use tiff_io::tag_value::TagValue;
 
 use crate::codec::{
     apply_tracked_field, check_out_capacity, host_is_big_endian, ChunkInfo, CompressionCodec,
@@ -768,6 +769,15 @@ impl SgiLogCodec {
         &self.config
     }
 
+    const fn data_fmt_tags(fmt: SgiLogDataFmt) -> (u16, u16) {
+        match fmt {
+            SgiLogDataFmt::Float => (32, SAMPLEFORMAT_IEEEFP),
+            SgiLogDataFmt::Bit16 => (16, SAMPLEFORMAT_INT),
+            SgiLogDataFmt::Raw => (32, SAMPLEFORMAT_UINT),
+            SgiLogDataFmt::Bit8 => (8, SAMPLEFORMAT_UINT),
+        }
+    }
+
     fn infer_data_fmt_from_dir(dir: &CodecDirSnapshot) -> SgiLogDataFmt {
         if dir.sample_format == SAMPLEFORMAT_IEEEFP {
             SgiLogDataFmt::Float
@@ -880,12 +890,7 @@ impl CompressionCodec for SgiLogCodec {
             self.config.scheme,
             "SGILog chunk byte overflow",
         )?;
-        let (bits_per_sample, sample_format) = match fmt {
-            SgiLogDataFmt::Float => (32, SAMPLEFORMAT_IEEEFP),
-            SgiLogDataFmt::Bit16 => (16, SAMPLEFORMAT_INT),
-            SgiLogDataFmt::Raw => (32, SAMPLEFORMAT_UINT),
-            SgiLogDataFmt::Bit8 => (8, SAMPLEFORMAT_UINT),
-        };
+        let (bits_per_sample, sample_format) = Self::data_fmt_tags(fmt);
         Ok(Some(UserChunkLayout {
             row_bytes: row_bytes_usize as u64,
             expected_decoded_bytes,
@@ -896,6 +901,21 @@ impl CompressionCodec for SgiLogCodec {
 
     fn codec_fields(&self) -> &'static [FieldDescriptor] {
         codec_fields_for_scheme(self.config.scheme)
+    }
+
+    fn linked_dir_fields(&self, tag: u32, dir: &CodecDirSnapshot) -> Vec<(u32, TagValue)> {
+        if tag != TIFFTAG_SGILOGDATAFMT {
+            return Vec::new();
+        }
+        let (bps, sf) = Self::data_fmt_tags(self.config.data_fmt);
+        let mut fields = Vec::new();
+        if bps != dir.bits_per_sample {
+            fields.push((TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![bps])));
+        }
+        if sf != dir.sample_format {
+            fields.push((TIFFTAG_SAMPLEFORMAT, TagValue::Short(vec![sf])));
+        }
+        fields
     }
 
     fn setup_decode(

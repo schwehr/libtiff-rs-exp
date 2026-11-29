@@ -32,22 +32,20 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use tiff_core::alloc::{AllocTracker, OpenOptions};
-use tiff_core::error::{TiffError, TiffResult};
+use tiff_core::error::{DiagArg, Diagnostic, TiffError, TiffResult};
 use tiff_core::math::TIFF_TMSIZE_T_MAX;
 use tiff_core::swab::{
     reverse_bits, swab_16bit_data, swab_32bit_data, swab_64bit_data, swab_array_of_triples,
 };
 use tiff_core::tags::{
-    COMPRESSION_LERC, FILLORDER_LSB2MSB, FILLORDER_MSB2LSB, LERC_ADD_COMPRESSION_NONE,
-    LERC_VERSION_2_4, PLANARCONFIG_SEPARATE, PREDICTOR_NONE, TIFFTAG_BITSPERSAMPLE,
-    TIFFTAG_COMPRESSION, TIFFTAG_IMAGELENGTH, TIFFTAG_LERC_ADD_COMPRESSION,
-    TIFFTAG_LERC_PARAMETERS, TIFFTAG_LERC_VERSION, TIFFTAG_PHOTOMETRIC, TIFFTAG_PLANARCONFIG,
-    TIFFTAG_PREDICTOR, TIFFTAG_SAMPLEFORMAT, TIFFTAG_SAMPLESPERPIXEL, TIFFTAG_STRIPBYTECOUNTS,
+    FILLORDER_LSB2MSB, FILLORDER_MSB2LSB, PLANARCONFIG_SEPARATE, PREDICTOR_NONE,
+    TIFFTAG_BITSPERSAMPLE, TIFFTAG_COMPRESSION, TIFFTAG_IMAGELENGTH, TIFFTAG_PHOTOMETRIC,
+    TIFFTAG_PLANARCONFIG, TIFFTAG_PREDICTOR, TIFFTAG_SAMPLESPERPIXEL, TIFFTAG_STRIPBYTECOUNTS,
     TIFFTAG_STRIPOFFSETS, TIFFTAG_TILEBYTECOUNTS, TIFFTAG_TILEOFFSETS, TIFFTAG_YCBCRSUBSAMPLING,
 };
 use tiff_io::codec_hooks::{CodecDirSnapshot, CodecFactory, CodecFieldVal, CodecIoContext};
 use tiff_io::directory::TiffDocument;
-use tiff_io::field::{FieldDescriptor, SetGetFieldType};
+use tiff_io::field::FieldDescriptor;
 use tiff_io::geometry::ImageGeometry;
 use tiff_io::stream::{DiagnosticHandler, NoopDiagnosticHandler, TiffIo};
 use tiff_io::tag_value::TagValue;
@@ -171,10 +169,25 @@ fn temp_tracked_delta(tracker: &AllocTracker, before: usize) -> usize {
     tracker.current_cumulated().saturating_sub(before)
 }
 
-fn cap_buffer_for_reuse(buf: &mut Vec<u8>, tracker: &AllocTracker) {
+fn initial_max_decoded_bytes(opts: &OpenOptions) -> usize {
+    match (opts.max_single_mem_alloc, opts.max_cumulated_mem_alloc) {
+        (0, 0) => 0,
+        (a, 0) => a,
+        (0, b) => b,
+        (a, b) => a.min(b),
+    }
+}
+
+fn cap_buffer_for_reuse(buf: &mut Vec<u8>, tracker: &AllocTracker, min_keep_hint: usize) {
     buf.clear();
+    let cap = buf.capacity();
+    let max_keep = (4 << 20).max(min_keep_hint);
     let max_single = tracker.max_single();
-    if (max_single > 0 && buf.capacity() > max_single) || buf.capacity() > (4 << 20) {
+    let max_cum = tracker.max_cumulated();
+    if (max_single > 0 && cap > max_single)
+        || (max_cum > 0 && cap > max_cum)
+        || cap > max_keep
+    {
         *buf = Vec::new();
     }
 }
@@ -185,115 +198,6 @@ fn predictor_chunk(chunk: &ChunkInfo, native_endian_user_buf: bool) -> ChunkInfo
         pred_chunk.is_big_endian = host_is_big_endian();
     }
     pred_chunk
-}
-
-fn u64_slice_to_codec_field(vals: &[u64]) -> CodecFieldVal {
-    if let Ok(u32s) = vals.iter().map(|&v| u32::try_from(v)).collect::<Result<Vec<u32>, _>>() {
-        CodecFieldVal::U32Slice(u32s)
-    } else {
-        let mut bytes = Vec::with_capacity(vals.len().saturating_mul(8));
-        for &v in vals {
-            bytes.extend_from_slice(&v.to_le_bytes());
-        }
-        CodecFieldVal::Bytes(bytes)
-    }
-}
-
-fn tag_val_fallback_to_codec_field(val: &TagValue) -> Option<CodecFieldVal> {
-    match val {
-        TagValue::Short(v) if v.len() == 1 => Some(CodecFieldVal::U16(v[0])),
-        TagValue::Short(v) => Some(CodecFieldVal::U16Slice(v.clone())),
-        TagValue::Long(v) | TagValue::Ifd(v) if v.len() == 1 => Some(CodecFieldVal::U32(v[0])),
-        TagValue::Long(v) | TagValue::Ifd(v) => Some(CodecFieldVal::U32Slice(v.clone())),
-        TagValue::SLong(v) if v.len() == 1 => Some(CodecFieldVal::I32(v[0])),
-        TagValue::Long8(v) | TagValue::Ifd8(v) if v.len() == 1 => Some(CodecFieldVal::U64(v[0])),
-        TagValue::Long8(v) | TagValue::Ifd8(v) => Some(u64_slice_to_codec_field(v)),
-        TagValue::Double(v) if v.len() == 1 => Some(CodecFieldVal::F64(v[0])),
-        TagValue::Double(v) => Some(CodecFieldVal::F64Slice(v.clone())),
-        TagValue::Float(v) if v.len() == 1 => Some(CodecFieldVal::F64(f64::from(v[0]))),
-        TagValue::Float(v) => Some(CodecFieldVal::F32Slice(v.clone())),
-        TagValue::Ascii(v) => Some(CodecFieldVal::Ascii(v.clone())),
-        TagValue::Byte(v) | TagValue::Undefined(v) => Some(CodecFieldVal::Bytes(v.clone())),
-        _ => None,
-    }
-}
-
-fn tag_val_to_codec_field(val: &TagValue, sg_hint: SetGetFieldType) -> Option<CodecFieldVal> {
-    match sg_hint {
-        SetGetFieldType::Undefined => None,
-        SetGetFieldType::Ascii
-        | SetGetFieldType::C0Ascii
-        | SetGetFieldType::C16Ascii
-        | SetGetFieldType::C32Ascii => match val {
-            TagValue::Ascii(b) => Some(CodecFieldVal::Ascii(b.clone())),
-            _ => None,
-        },
-        SetGetFieldType::Int
-        | SetGetFieldType::Sint8
-        | SetGetFieldType::Sint16
-        | SetGetFieldType::Sint32
-        | SetGetFieldType::Sint64 => val.as_i32().map(CodecFieldVal::I32),
-        SetGetFieldType::Uint8
-        | SetGetFieldType::C0Uint8
-        | SetGetFieldType::C16Uint8
-        | SetGetFieldType::C32Uint8
-        | SetGetFieldType::C0Sint8
-        | SetGetFieldType::C16Sint8
-        | SetGetFieldType::C32Sint8 => match val {
-            TagValue::Byte(v) | TagValue::Undefined(v) => Some(CodecFieldVal::Bytes(v.clone())),
-            TagValue::SByte(v) => Some(CodecFieldVal::Bytes(v.iter().map(|&b| b as u8).collect())),
-            _ => None,
-        },
-        SetGetFieldType::Uint16 => val.as_u16().map(CodecFieldVal::U16),
-        SetGetFieldType::Uint16Pair
-        | SetGetFieldType::C0Uint16
-        | SetGetFieldType::C16Uint16
-        | SetGetFieldType::C32Uint16
-        | SetGetFieldType::C0Sint16
-        | SetGetFieldType::C16Sint16
-        | SetGetFieldType::C32Sint16 => match val {
-            TagValue::Short(v) => Some(CodecFieldVal::U16Slice(v.clone())),
-            _ => val.as_u16().map(|v| CodecFieldVal::U16Slice(vec![v])),
-        },
-        SetGetFieldType::Uint32 => val.as_u32().map(CodecFieldVal::U32),
-        SetGetFieldType::C0Uint32
-        | SetGetFieldType::C16Uint32
-        | SetGetFieldType::C32Uint32
-        | SetGetFieldType::C0Sint32
-        | SetGetFieldType::C16Sint32
-        | SetGetFieldType::C32Sint32 => match val {
-            TagValue::Long(v) | TagValue::Ifd(v) => Some(CodecFieldVal::U32Slice(v.clone())),
-            _ => val.as_u32().map(|v| CodecFieldVal::U32Slice(vec![v])),
-        },
-        SetGetFieldType::Uint64 | SetGetFieldType::Ifd8 => val.as_u64().map(CodecFieldVal::U64),
-        SetGetFieldType::C0Uint64
-        | SetGetFieldType::C16Uint64
-        | SetGetFieldType::C32Uint64
-        | SetGetFieldType::C0Ifd8
-        | SetGetFieldType::C16Ifd8
-        | SetGetFieldType::C32Ifd8
-        | SetGetFieldType::C0Sint64
-        | SetGetFieldType::C16Sint64
-        | SetGetFieldType::C32Sint64 => match val {
-            TagValue::Long8(v) | TagValue::Ifd8(v) => Some(u64_slice_to_codec_field(v)),
-            TagValue::Long(v) | TagValue::Ifd(v) => Some(CodecFieldVal::U32Slice(v.clone())),
-            _ => val.as_u64().map(CodecFieldVal::U64),
-        },
-        SetGetFieldType::Float | SetGetFieldType::Double => val.as_f64().map(CodecFieldVal::F64),
-        SetGetFieldType::C0Float | SetGetFieldType::C16Float | SetGetFieldType::C32Float => {
-            match val {
-                TagValue::Float(v) => Some(CodecFieldVal::F32Slice(v.clone())),
-                _ => val.as_f64().map(|v| CodecFieldVal::F32Slice(vec![v as f32])),
-            }
-        }
-        SetGetFieldType::C0Double | SetGetFieldType::C16Double | SetGetFieldType::C32Double => {
-            match val {
-                TagValue::Double(v) => Some(CodecFieldVal::F64Slice(v.clone())),
-                _ => val.as_f64().map(|v| CodecFieldVal::F64Slice(vec![v])),
-            }
-        }
-        SetGetFieldType::Other => tag_val_fallback_to_codec_field(val),
-    }
 }
 
 fn is_core_codec_sync_tag(tag: u32) -> bool {
@@ -377,6 +281,7 @@ pub struct TiffPipeline {
     doc: TiffDocument,
     registry: CodecRegistry,
     guard: CompressionBombGuard,
+    max_ratio_override: Option<u64>,
     setup_state: CodecSetupState,
     scanline_buf: Option<ScanlineBuffer>,
     flushed_scanline_strips: BTreeSet<u32>,
@@ -432,11 +337,12 @@ impl TiffPipeline {
 
     /// Wraps an already-opened [`TiffDocument`] and matching [`CodecRegistry`].
     pub fn from_document(doc: TiffDocument, registry: CodecRegistry) -> Self {
-        let max_decoded_bytes = doc.options().max_single_mem_alloc;
+        let max_decoded_bytes = initial_max_decoded_bytes(doc.options());
         let mut pipe = Self {
             doc,
             registry,
             guard: CompressionBombGuard::new(0, max_decoded_bytes),
+            max_ratio_override: None,
             setup_state: CodecSetupState::Unset,
             scanline_buf: None,
             flushed_scanline_strips: BTreeSet::new(),
@@ -448,10 +354,11 @@ impl TiffPipeline {
     }
 
     /// Flushes any buffered scanline writes and `post_encode()`, releases scratch buffers, and
-    /// unwraps the inner [`TiffDocument`], propagating any flush or codec error.
+    /// unwraps the inner [`TiffDocument`] while preserving active codec state for subsequent
+    /// `write_directory()` / `checkpoint_directory()` calls, propagating any flush or codec error.
     pub fn into_document(mut self) -> TiffResult<TiffDocument> {
         self.flush_data()?;
-        self.cleanup_codec_and_hooks();
+        self.reset_pipeline_cache();
         Ok(self.doc)
     }
 
@@ -482,6 +389,7 @@ impl TiffPipeline {
     /// Replaces the active [`CompressionBombGuard`] and propagates `max_ratio` to the codec.
     pub fn set_bomb_guard(&mut self, guard: CompressionBombGuard) {
         self.guard = guard;
+        self.max_ratio_override = Some(guard.max_ratio);
         self.sync_adapter_settings();
     }
 
@@ -493,33 +401,20 @@ impl TiffPipeline {
 
     /// Retrieves a tag value from the active codec or underlying directory.
     pub fn get_field(&self, tag: u32) -> Option<Cow<'_, TagValue>> {
-        self.get_field_from_active_codec(tag)
+        self.doc
+            .codec_hooks()
+            .vget_field(tag)
+            .map(|cv| Cow::Owned(cv.into_tag_value()))
             .or_else(|| self.doc.get_field(tag))
     }
 
     /// Retrieves a tag value or its TIFF default from the active codec / underlying directory.
     pub fn get_field_defaulted(&self, tag: u32) -> Option<Cow<'_, TagValue>> {
-        self.get_field_from_active_codec(tag)
+        self.doc
+            .codec_hooks()
+            .vget_field(tag)
+            .map(|cv| Cow::Owned(cv.into_tag_value()))
             .or_else(|| self.doc.get_field_defaulted(tag))
-    }
-
-    fn get_field_from_active_codec(&self, tag: u32) -> Option<Cow<'_, TagValue>> {
-        let cv = self.doc.codec_hooks().vget_field(tag)?;
-        let tv = match cv {
-            CodecFieldVal::U16(v) => TagValue::Short(vec![v]),
-            CodecFieldVal::U32(v) => TagValue::Long(vec![v]),
-            CodecFieldVal::I32(v) => TagValue::SLong(vec![v]),
-            CodecFieldVal::U64(v) => TagValue::Long8(vec![v]),
-            CodecFieldVal::F64(v) => TagValue::Double(vec![v]),
-            CodecFieldVal::Ascii(v) => TagValue::Ascii(v),
-            CodecFieldVal::U16Slice(v) => TagValue::Short(v),
-            CodecFieldVal::U32Slice(v) => TagValue::Long(v),
-            CodecFieldVal::U64Slice(v) => TagValue::Long8(v),
-            CodecFieldVal::F32Slice(v) => TagValue::Float(v),
-            CodecFieldVal::F64Slice(v) => TagValue::Double(v),
-            CodecFieldVal::Bytes(v) => TagValue::Undefined(v),
-        };
-        Some(Cow::Owned(tv))
     }
 
     /// Sets `tag` on the underlying directory and flushes/invalidates stale scanline or codec state.
@@ -543,48 +438,7 @@ impl TiffPipeline {
             return Ok(());
         }
 
-        if self
-            .doc
-            .current_dir()
-            .get_field(tag)
-            .is_some_and(|v| v.as_u64_slice().is_some_and(|s| s.len() > 1))
-            && self
-                .doc
-                .codec_hooks()
-                .codec_fields()
-                .iter()
-                .any(|d| d.tag == tag)
-        {
-            if let Some(cv) = self
-                .doc
-                .current_dir()
-                .get_field(tag)
-                .and_then(|v| v.as_u64_slice())
-                .map(u64_slice_to_codec_field)
-            {
-                self.doc.codec_hooks_mut().vset_field(tag, cv)?;
-            }
-        }
-
         self.setup_state = CodecSetupState::Unset;
-
-        let snap = self.doc.codec_snapshot();
-        if !snap.read_mode && tag > u32::from(u16::MAX) {
-            if let Ok(Some(layout)) = self.query_user_layout(&snap, 1, 1, false) {
-                if layout.bits_per_sample != snap.bits_per_sample {
-                    let _ = self.doc.set_field(
-                        TIFFTAG_BITSPERSAMPLE,
-                        TagValue::Short(vec![layout.bits_per_sample]),
-                    );
-                }
-                if layout.sample_format != snap.sample_format {
-                    let _ = self.doc.set_field(
-                        TIFFTAG_SAMPLEFORMAT,
-                        TagValue::Short(vec![layout.sample_format]),
-                    );
-                }
-            }
-        }
         Ok(())
     }
 
@@ -637,7 +491,6 @@ impl TiffPipeline {
     /// Flushes buffered encoded data and writes the active IFD (`TIFFWriteDirectory`).
     pub fn write_directory(&mut self) -> TiffResult<()> {
         self.flush_dirty_write_scanline()?;
-        self.persist_lerc_parameters_before_write()?;
         self.doc.write_directory()?;
         self.reset_pipeline_cache();
         self.sync_adapter_settings_and_tags();
@@ -647,14 +500,12 @@ impl TiffPipeline {
     /// Flushes buffered data and checkpoints the active IFD in place (`TIFFCheckpointDirectory`).
     pub fn checkpoint_directory(&mut self) -> TiffResult<()> {
         self.flush_dirty_write_scanline()?;
-        self.persist_lerc_parameters_before_write()?;
         self.doc.checkpoint_directory()
     }
 
     /// Flushes buffered data and rewrites the active IFD (`TIFFRewriteDirectory`).
     pub fn rewrite_directory(&mut self) -> TiffResult<()> {
         self.flush_dirty_write_scanline()?;
-        self.persist_lerc_parameters_before_write()?;
         self.doc.rewrite_directory()?;
         self.reset_pipeline_cache();
         self.sync_adapter_settings_and_tags();
@@ -687,7 +538,6 @@ impl TiffPipeline {
     /// I/O (`TIFFFlush`).
     pub fn flush(&mut self) -> TiffResult<()> {
         self.flush_data()?;
-        self.persist_lerc_parameters_before_write()?;
         let res = self.doc.flush();
         self.release_scratch_buffers();
         res
@@ -981,51 +831,22 @@ impl TiffPipeline {
 
     fn sync_adapter_settings(&mut self) {
         let tracker_template = AllocTracker::new(self.doc.options());
-        let max_ratio = self.guard.max_ratio;
+        let max_ratio_override = self.max_ratio_override;
         let hooks = self.doc.codec_hooks_mut();
         if let Some(adapter) = hooks
             .as_any_mut()
             .and_then(|a| a.downcast_mut::<CodecHooksAdapter>())
         {
             adapter.set_tracker(tracker_template);
-            adapter.inner_mut().set_max_ratio(max_ratio);
+            if let Some(max_ratio) = max_ratio_override {
+                adapter.inner_mut().set_max_ratio(max_ratio);
+            }
         }
-    }
-
-    fn persist_lerc_parameters_before_write(&mut self) -> TiffResult<()> {
-        if !self.doc.mode().access.allows_write()
-            || self.doc.codec_hooks().scheme() != COMPRESSION_LERC
-        {
-            return Ok(());
-        }
-        let dir = self.doc.current_dir();
-        let has_pseudo = dir.tags().contains_key(&TIFFTAG_LERC_VERSION)
-            || dir.tags().contains_key(&TIFFTAG_LERC_ADD_COMPRESSION);
-        if !self.doc.encode_dirty() && !dir.is_dirty() && !has_pseudo {
-            return Ok(());
-        }
-        let hooks = self.doc.codec_hooks();
-        let ver = hooks
-            .vget_field(TIFFTAG_LERC_VERSION)
-            .and_then(|v| v.as_u32())
-            .unwrap_or(LERC_VERSION_2_4 as u32);
-        let add = hooks
-            .vget_field(TIFFTAG_LERC_ADD_COMPRESSION)
-            .and_then(|v| v.as_u32())
-            .unwrap_or(LERC_ADD_COMPRESSION_NONE as u32);
-        let existing = dir
-            .get_field(TIFFTAG_LERC_PARAMETERS)
-            .and_then(|v| v.as_u32_slice());
-        if existing.is_none() || (has_pseudo && existing != Some(&[ver, add][..])) {
-            self.doc
-                .set_field(TIFFTAG_LERC_PARAMETERS, TagValue::Long(vec![ver, add]))?;
-        }
-        Ok(())
     }
 
     fn sync_adapter_settings_and_tags(&mut self) {
         self.sync_adapter_settings();
-        let replay: Vec<(u32, CodecFieldVal)> = {
+        let mut replay: Vec<(u32, CodecFieldVal)> = {
             let codec_fields = self.doc.codec_hooks().codec_fields();
             let reg = self.doc.registry();
             self.doc
@@ -1044,14 +865,33 @@ impl TiffPipeline {
                         .iter()
                         .find(|d| d.tag == t)
                         .or_else(|| reg.field_with_tag(t))
-                        .map_or(SetGetFieldType::Other, |d| d.set_get_type);
-                    tag_val_to_codec_field(val, hint).map(|cv| (t, cv))
+                        .map(|d| d.set_get_type);
+                    CodecFieldVal::from_tag_value(val, hint).map(|cv| (t, cv))
                 })
                 .collect()
         };
-        let hooks = self.doc.codec_hooks_mut();
-        for (tag, cv) in replay {
-            let _ = hooks.vset_field(tag, cv);
+        // Replay pseudo-tags (`> u16::MAX`) before persistent real tags (`<= u16::MAX`) so
+        // authoritative directory tags (such as `LercParameters`) take precedence over stale
+        // pseudo-tags.
+        replay.sort_by_key(|(t, _)| (*t <= u32::from(u16::MAX), *t));
+        let mut warnings = Vec::new();
+        {
+            let hooks = self.doc.codec_hooks_mut();
+            for (tag, cv) in replay {
+                if let Err(err) = hooks.vset_field(tag, cv) {
+                    warnings.push(Diagnostic::warning(
+                        PIPELINE_MODULE,
+                        "Ignoring invalid codec tag %u during directory sync: %s",
+                        vec![DiagArg::U32(tag), DiagArg::Str(err.to_string())],
+                    ));
+                }
+            }
+        }
+        if !warnings.is_empty() {
+            let handler = self.doc.diagnostic_handler();
+            for diag in &warnings {
+                handler.emit(diag);
+            }
         }
     }
 
@@ -1115,9 +955,11 @@ impl TiffPipeline {
         }
         self.setup_state = CodecSetupState::Unset;
         let snap = self.doc.codec_snapshot();
-        let max_ratio = self.guard.max_ratio;
+        let max_ratio_override = self.max_ratio_override;
         self.with_adapter_mut(snap.compression, &mut |adapter, io_ctx| {
-            adapter.inner_mut().set_max_ratio(max_ratio);
+            if let Some(max_ratio) = max_ratio_override {
+                adapter.inner_mut().set_max_ratio(max_ratio);
+            }
             adapter.inner_mut().setup_decode(&snap, io_ctx)?;
             Ok(0)
         })?;
@@ -1551,11 +1393,6 @@ impl TiffPipeline {
         self.release_scratch_buffers();
     }
 
-    fn cleanup_codec_and_hooks(&mut self) {
-        self.reset_pipeline_cache();
-        self.doc.codec_hooks_mut().cleanup();
-    }
-
     fn flush_dirty_write_scanline(&mut self) -> TiffResult<()> {
         let Some(sb) = self.scanline_buf.take() else {
             return Ok(());
@@ -1697,6 +1534,10 @@ impl TiffPipeline {
         let mut compressed = std::mem::take(&mut self.compressed_buf);
         compressed.clear();
         let alloc_res = (|| -> TiffResult<()> {
+            self.doc.tracker().check_limit(compressed_len, PIPELINE_MODULE)?;
+            compressed
+                .try_reserve_exact(compressed_len)
+                .map_err(|_| TiffError::out_of_memory(PIPELINE_MODULE, compressed_len))?;
             self.doc
                 .tracker_mut()
                 .record_alloc(compressed_len as isize, PIPELINE_MODULE)?;
@@ -1704,7 +1545,7 @@ impl TiffPipeline {
             Ok(())
         })();
         if let Err(err) = alloc_res {
-            cap_buffer_for_reuse(&mut compressed, self.doc.tracker());
+            cap_buffer_for_reuse(&mut compressed, self.doc.tracker(), 0);
             self.compressed_buf = compressed;
             return Err(err);
         }
@@ -1715,9 +1556,11 @@ impl TiffPipeline {
                 reverse_bits(&mut compressed[..compressed_len]);
             }
 
-            let max_ratio = self.guard.max_ratio;
+            let max_ratio_override = self.max_ratio_override;
             let decoded = self.with_adapter_mut(snap.compression, &mut |adapter, io_ctx| {
-                adapter.inner_mut().set_max_ratio(max_ratio);
+                if let Some(max_ratio) = max_ratio_override {
+                    adapter.inner_mut().set_max_ratio(max_ratio);
+                }
                 invoke_codec_decode(
                     adapter.inner_mut(),
                     &compressed[..compressed_len],
@@ -1758,7 +1601,7 @@ impl TiffPipeline {
         })();
 
         self.doc.tracker_mut().record_free(compressed_len);
-        cap_buffer_for_reuse(&mut compressed, self.doc.tracker());
+        cap_buffer_for_reuse(&mut compressed, self.doc.tracker(), compressed_len);
         self.compressed_buf = compressed;
 
         if decode_res.is_err() {
@@ -1855,11 +1698,11 @@ impl TiffPipeline {
             Ok(0)
         });
 
-        cap_buffer_for_reuse(&mut scratch, self.doc.tracker());
+        cap_buffer_for_reuse(&mut scratch, self.doc.tracker(), data.len());
         self.scratch_buf = scratch;
 
         if let Err(err) = encode_res {
-            cap_buffer_for_reuse(&mut compressed, self.doc.tracker());
+            cap_buffer_for_reuse(&mut compressed, self.doc.tracker(), 0);
             self.compressed_buf = compressed;
             let temp_delta = temp_tracked_delta(self.doc.tracker(), before_temp);
             self.doc.tracker_mut().record_free(temp_delta);
@@ -1871,8 +1714,9 @@ impl TiffPipeline {
         }
 
         let write_res = self.commit_strile_bytes(n_striles, strile, &compressed);
+        let comp_len = compressed.len();
 
-        cap_buffer_for_reuse(&mut compressed, self.doc.tracker());
+        cap_buffer_for_reuse(&mut compressed, self.doc.tracker(), comp_len);
         self.compressed_buf = compressed;
         let temp_delta = temp_tracked_delta(self.doc.tracker(), before_temp);
         self.doc.tracker_mut().record_free(temp_delta);

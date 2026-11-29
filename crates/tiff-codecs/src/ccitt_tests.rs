@@ -853,8 +853,17 @@ fn test_ccitt_vset_vget_validation_and_tiffcp_differential() {
                     pixels[rb * 2 - 1] &= 0xff_u8 << (8 - tail_bits);
                 }
             }
+            struct TempFilesDrop([std::path::PathBuf; 2]);
+            impl Drop for TempFilesDrop {
+                fn drop(&mut self) {
+                    for p in &self.0 {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+            }
             let raw_p = dir.join(format!("libtiff_rs_ccitt_raw_{pid}_{w}.tif"));
             let g4_p = dir.join(format!("libtiff_rs_ccitt_g4_{pid}_{w}.tif"));
+            let _cleanup_guard = TempFilesDrop([raw_p.clone(), g4_p.clone()]);
 
             let mut tif = vec![0_u8; 128 + pixels.len()];
             tif[0..2].copy_from_slice(b"II");
