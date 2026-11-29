@@ -1446,6 +1446,28 @@ impl TiffDocument {
         &*self.codec_hooks
     }
 
+    /// Returns a mutable reference to the active [`CodecHooks`].
+    pub fn codec_hooks_mut(&mut self) -> &mut dyn CodecHooks {
+        &mut *self.codec_hooks
+    }
+
+    /// Invokes `f` with simultaneous mutable access to the active [`CodecHooks`] and a
+    /// [`CodecIoContext`] backed by disjoint fields of this document.
+    pub fn with_codec_hooks_and_io<R>(
+        &mut self,
+        f: impl FnOnce(&mut dyn CodecHooks, &mut dyn CodecIoContext) -> R,
+    ) -> R {
+        let mut io_ctx = DirCodecIoContext {
+            io: &mut *self.io,
+            dir: &mut self.current_dir,
+            endian: self.header.endian,
+            on_demand: self.identity.mode.lazy_strile_load,
+            diag: &*self.diag,
+            tracker: &mut self.tracker,
+        };
+        f(&mut *self.codec_hooks, &mut io_ctx)
+    }
+
     /// Returns a shared reference to the currently loaded or staged [`TiffDirectory`].
     pub const fn current_dir(&self) -> &TiffDirectory {
         &self.current_dir
@@ -1489,6 +1511,12 @@ impl TiffDocument {
     /// Marks the active directory as having encoded pixel data requiring `post_encode()`.
     pub fn mark_encode_dirty(&mut self) {
         self.encode_dirty = true;
+    }
+
+    /// Sets whether the active directory has encoded pixel data requiring pre-write fixups and
+    /// `post_encode()`.
+    pub fn set_encode_dirty(&mut self, dirty: bool) {
+        self.encode_dirty = dirty;
     }
 
     /// Returns `true` when `set_directory` must resolve from header `first_dir_offset` / main chain.
@@ -2837,16 +2865,9 @@ impl TiffDocument {
         if self.codec_hooks.can_encode() {
             let snap_before = self.codec_snapshot();
             let mut snap_after = snap_before.clone();
-            let mut io_ctx = DirCodecIoContext {
-                io: &mut *self.io,
-                dir: &mut self.current_dir,
-                endian: self.header.endian,
-                on_demand: self.identity.mode.lazy_strile_load,
-                diag: &*self.diag,
-                tracker: &mut self.tracker,
-            };
-            self.codec_hooks
-                .fixup_tags_with_io(&mut snap_after, &mut io_ctx)?;
+            self.with_codec_hooks_and_io(|hooks, io_ctx| {
+                hooks.fixup_tags_with_io(&mut snap_after, io_ctx)
+            })?;
             self.current_dir
                 .apply_snapshot_fixups(&snap_before, &snap_after);
         }
@@ -2903,6 +2924,7 @@ impl TiffDocument {
                 "Cannot checkpoint a custom directory; use write_custom_directory()".into(),
             ));
         }
+        self.run_pre_write_codec_hooks()?;
         let subifd_count = self.current_dir.subifd_remaining;
         let written = if self.current_dir_offset == 0 {
             self.write_new_main_dir()?
@@ -2926,6 +2948,7 @@ impl TiffDocument {
         if self.current_dir_offset == 0 {
             return self.write_directory();
         }
+        self.run_pre_write_codec_hooks()?;
         self.rewrite_existing_dir()?;
         Ok(())
     }
@@ -3427,6 +3450,78 @@ impl TiffDocument {
         Ok(offset)
     }
 
+    /// Updates strip or tile `index` `(offset, byte_count)` in O(1), loading any existing lazy
+    /// strile arrays first (propagating load errors rather than zeroing) or initializing/growing
+    /// tracked vectors to `n_striles.max(index + 1)` via [`AllocTracker::try_reserve_vec`].
+    pub fn set_strile(
+        &mut self,
+        index: usize,
+        offset: u64,
+        byte_count: u64,
+        n_striles: usize,
+    ) -> TiffResult<()> {
+        let Some(min_len) = index.checked_add(1) else {
+            return Err(TiffError::integer_overflow(DIR_MODULE));
+        };
+        let target_len = n_striles.max(min_len);
+
+        load_lazy_strile_if_needed(
+            &mut self.current_dir.strip_offsets,
+            &mut self.current_dir.strip_offsets_tracked,
+            &self.current_dir.strile_offsets_loc,
+            &mut *self.io,
+            self.header.endian,
+            &mut self.tracker,
+        )?;
+        load_lazy_strile_if_needed(
+            &mut self.current_dir.strip_byte_counts,
+            &mut self.current_dir.strip_byte_counts_tracked,
+            &self.current_dir.strile_bytecounts_loc,
+            &mut *self.io,
+            self.header.endian,
+            &mut self.tracker,
+        )?;
+
+        let offs = ensure_strile_capacity(
+            &mut self.current_dir.strip_offsets,
+            &mut self.current_dir.strip_offsets_tracked,
+            &mut self.current_dir.strile_offsets_loc,
+            target_len,
+            &mut self.tracker,
+        )?;
+        let cnts = ensure_strile_capacity(
+            &mut self.current_dir.strip_byte_counts,
+            &mut self.current_dir.strip_byte_counts_tracked,
+            &mut self.current_dir.strile_bytecounts_loc,
+            target_len,
+            &mut self.tracker,
+        )?;
+
+        offs[index] = offset;
+        cnts[index] = byte_count;
+        self.current_dir.is_strip_chopped = false;
+        self.current_dir.dirty = true;
+        self.current_dir.strile_dirty = true;
+        Ok(())
+    }
+
+    /// Writes strile payload `data` (`TIFFAppendToStrip`), overwriting in place at `prev_offset`
+    /// when `prev_offset != 0 && (data.len() as u64) <= prev_byte_count` or appending at EOF
+    /// otherwise, enforcing write access and Classic 4 GiB offset bounds.
+    pub fn write_strile_data(
+        &mut self,
+        prev_offset: u64,
+        prev_byte_count: u64,
+        data: &[u8],
+    ) -> TiffResult<u64> {
+        self.require_writable()?;
+        if prev_offset != 0 && (data.len() as u64) <= prev_byte_count {
+            self.write_raw_at(prev_offset, data)?;
+            return Ok(prev_offset);
+        }
+        self.append_data(data)
+    }
+
     #[cfg(test)]
     pub(crate) fn current_dir_mut_for_test(&mut self) -> &mut TiffDirectory {
         &mut self.current_dir
@@ -3436,4 +3531,45 @@ impl TiffDocument {
     pub fn io_size(&mut self) -> TiffResult<u64> {
         self.io.size()
     }
+}
+
+fn load_lazy_strile_if_needed(
+    cache: &mut Option<Vec<u64>>,
+    tracked: &mut usize,
+    loc: &Option<StrileArrayLocation>,
+    io: &mut dyn TiffIo,
+    endian: Endian,
+    tracker: &mut AllocTracker,
+) -> TiffResult<()> {
+    if cache.is_none() {
+        if let Some(array_loc) = loc.as_ref() {
+            let is_deferred_placeholder =
+                array_loc.data_type == TiffDataType::Notype && array_loc.count == 0;
+            if !is_deferred_placeholder {
+                let before = tracker.current_cumulated();
+                let loaded = array_loc.load_all(io, endian, tracker)?;
+                *tracked += tracker.current_cumulated().saturating_sub(before);
+                *cache = Some(loaded);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_strile_capacity<'a>(
+    cache: &'a mut Option<Vec<u64>>,
+    tracked: &mut usize,
+    loc: &mut Option<StrileArrayLocation>,
+    target_len: usize,
+    tracker: &mut AllocTracker,
+) -> TiffResult<&'a mut Vec<u64>> {
+    let vec = cache.get_or_insert_with(Vec::new);
+    if vec.len() < target_len {
+        let additional = target_len - vec.len();
+        let delta = tracker.try_reserve_vec(vec, additional, DIR_MODULE)?;
+        *tracked += delta;
+        vec.resize(target_len, 0);
+    }
+    *loc = None;
+    Ok(vec)
 }

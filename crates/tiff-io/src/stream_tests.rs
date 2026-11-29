@@ -351,6 +351,54 @@ fn test_memory_io_and_tiff_io_defaults() {
     assert_eq!(from_v.size().unwrap(), 3);
 }
 
+#[test]
+fn test_memory_io_write_at_paths_and_geometric_growth() {
+    // 1. Append at EOF uses geometric growth (far fewer reallocs than append count).
+    let mut mem = MemoryIo::new("geom.tif");
+    let mut cap_changes = 0_usize;
+    let mut prev_cap = mem.data.capacity();
+    let chunk = [0xAB_u8; 32];
+    for i in 0..512_u64 {
+        let off = i * (chunk.len() as u64);
+        assert_eq!(mem.write_at(off, &chunk).unwrap(), chunk.len());
+        let cap = mem.data.capacity();
+        if cap != prev_cap {
+            cap_changes += 1;
+            prev_cap = cap;
+        }
+    }
+    assert_eq!(mem.size().unwrap(), 512 * 32);
+    assert!(
+        cap_changes <= 20,
+        "expected amortized geometric capacity growth, observed {cap_changes} reallocations"
+    );
+    assert!(mem.as_slice().iter().all(|&b| b == 0xAB));
+
+    // 2. Gap past EOF zero-fills only the gap and appends payload cleanly.
+    let mut gap_io = MemoryIo::from_vec(vec![1, 2], "gap.tif");
+    assert_eq!(gap_io.write_at(6, b"XYZ").unwrap(), 3);
+    assert_eq!(gap_io.as_slice(), b"\x01\x02\0\0\0\0XYZ");
+
+    // 3. Overwrite strictly within 0..len.
+    assert_eq!(gap_io.write_at(2, b"ab").unwrap(), 2);
+    assert_eq!(gap_io.as_slice(), b"\x01\x02ab\0\0XYZ");
+    // Overwrite ending exactly at cur_len.
+    assert_eq!(gap_io.write_at(7, b"yz").unwrap(), 2);
+    assert_eq!(gap_io.as_slice(), b"\x01\x02ab\0\0Xyz");
+
+    // 4. Overwrite starting within 0..len and extending past cur_len.
+    assert_eq!(gap_io.write_at(7, b"12345").unwrap(), 5);
+    assert_eq!(gap_io.as_slice(), b"\x01\x02ab\0\0X12345");
+
+    // 5. OOM leaves existing bytes unmodified (atomic failure).
+    let snapshot = gap_io.as_slice().to_vec();
+    assert!(matches!(
+        gap_io.write_at((isize::MAX as u64) - 8, b"oom"),
+        Err(TiffError::OutOfMemory { .. })
+    ));
+    assert_eq!(gap_io.as_slice(), snapshot.as_slice());
+}
+
 struct StubChunkedIo {
     data: Vec<u8>,
     max_chunk: usize,

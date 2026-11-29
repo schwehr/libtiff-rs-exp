@@ -692,6 +692,12 @@ impl MemoryIo {
         Ok(())
     }
 
+    fn try_reserve_for_write(&mut self, additional: usize, target_end: usize) -> TiffResult<()> {
+        self.data
+            .try_reserve(additional)
+            .map_err(|_| TiffError::out_of_memory(IO_MODULE, target_end))
+    }
+
     /// Resizes the in-memory stream to `len` bytes (zero-filling if grown).
     pub fn truncate(&mut self, len: u64) -> TiffResult<()> {
         if !self.access.allows_write() {
@@ -749,9 +755,28 @@ impl TiffIo for MemoryIo {
             return Err(TiffError::integer_overflow(IO_MODULE));
         };
         let end = end_isize as usize;
-        self.ensure_len(end)?;
         let start = offset as usize;
-        self.data[start..end].copy_from_slice(buf);
+        let cur_len = self.data.len();
+
+        if start == cur_len {
+            // Fast path: append directly at EOF with geometric growth and no zero-fill.
+            self.try_reserve_for_write(buf.len(), end)?;
+            self.data.extend_from_slice(buf);
+        } else if start > cur_len {
+            // Sparse write past EOF: reserve gap + payload geometrically, zero-fill gap only.
+            self.try_reserve_for_write(end - cur_len, end)?;
+            self.data.resize(start, 0);
+            self.data.extend_from_slice(buf);
+        } else {
+            let overlap = cur_len - start;
+            if buf.len() <= overlap {
+                self.data[start..end].copy_from_slice(buf);
+            } else {
+                self.try_reserve_for_write(buf.len() - overlap, end)?;
+                self.data[start..cur_len].copy_from_slice(&buf[..overlap]);
+                self.data.extend_from_slice(&buf[overlap..]);
+            }
+        }
         Ok(buf.len())
     }
 

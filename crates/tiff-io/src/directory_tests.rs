@@ -3714,3 +3714,497 @@ fn test_directory_remaining_coverage_gaps() {
     let _ = TIFFTAG_COLORMAP;
 }
 
+#[test]
+fn test_stage3_codec_hooks_and_with_io() {
+    #[derive(Debug)]
+    struct SingleInstanceHooks {
+        state_val: i32,
+        fixup_calls: usize,
+        post_encode_calls: usize,
+        fail_fixup: bool,
+        fail_post_encode: bool,
+    }
+
+    impl CodecHooks for SingleInstanceHooks {
+        fn scheme(&self) -> u16 {
+            COMPRESSION_LZW
+        }
+
+        fn name(&self) -> &str {
+            "single-instance"
+        }
+
+        fn as_any(&self) -> Option<&dyn std::any::Any> {
+            Some(self)
+        }
+
+        fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+            Some(self)
+        }
+
+        fn fixup_tags_with_io(
+            &mut self,
+            dir: &mut CodecDirSnapshot,
+            io: &mut dyn CodecIoContext,
+        ) -> TiffResult<()> {
+            self.fixup_calls += 1;
+            if self.fail_fixup {
+                return Err(TiffError::Unsupported("injected fixup failure".into()));
+            }
+            if dir.read_mode {
+                let off = io.strile_offset(0)?;
+                let cnt = io.strile_byte_count(0)?;
+                let mut head = [0_u8; 2];
+                let got = io.read_raw_at(off, &mut head)?;
+                assert_eq!(got, 2);
+                assert_eq!(cnt, 4);
+                io.emit_diagnostic(&Diagnostic::warning(
+                    "SingleHook",
+                    "probe=%u",
+                    vec![DiagArg::U32(u32::from(head[0]))],
+                ));
+                let _ = io.tracker().max_single();
+            } else {
+                // Encode pre-write fixup reflects live hook state into directory tags.
+                dir.rows_per_strip = self.state_val as u32;
+            }
+            Ok(())
+        }
+
+        fn post_encode(&mut self) -> TiffResult<()> {
+            self.post_encode_calls += 1;
+            if self.fail_post_encode {
+                return Err(TiffError::Unsupported("injected post_encode failure".into()));
+            }
+            Ok(())
+        }
+    }
+
+    struct SingleHookFactory;
+    impl CodecFactory for SingleHookFactory {
+        fn create_hooks(&self, scheme: u16) -> Option<Box<dyn CodecHooks>> {
+            (scheme == COMPRESSION_LZW).then(|| {
+                Box::new(SingleInstanceHooks {
+                    state_val: 4,
+                    fixup_calls: 0,
+                    post_encode_calls: 0,
+                    fail_fixup: false,
+                    fail_post_encode: false,
+                }) as Box<dyn CodecHooks>
+            })
+        }
+
+        fn find_codec(&self, _scheme: u16) -> Option<CodecInfo> {
+            None
+        }
+    }
+
+    let factory: Arc<dyn CodecFactory> = Arc::new(SingleHookFactory);
+    let diag = Arc::new(VecDiagnosticHandler::new());
+    let mut doc = TiffDocument::open_with_options(
+        mem_io_with_bytes(Vec::new()),
+        "w",
+        OpenOptions::default(),
+        diag.clone(),
+        Some(Arc::clone(&factory)),
+    )
+    .unwrap();
+    doc.set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![COMPRESSION_LZW]))
+        .unwrap();
+    doc.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8])).unwrap();
+    doc.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![8])).unwrap();
+    let payload_off = doc.write_strile_data(0, 0, &[0xCA, 0xFE, 0xBA, 0xBE]).unwrap();
+    doc.set_strile(0, payload_off, 4, 1).unwrap();
+
+    // Mutate the single CodecHooks instance directly via codec_hooks_mut + inspect via codec_hooks.
+    {
+        let h = doc
+            .codec_hooks_mut()
+            .as_any_mut()
+            .and_then(|a| a.downcast_mut::<SingleInstanceHooks>())
+            .unwrap();
+        h.state_val = 2;
+    }
+    assert_eq!(
+        doc.codec_hooks()
+            .as_any()
+            .and_then(|a| a.downcast_ref::<SingleInstanceHooks>())
+            .map(|h| h.state_val),
+        Some(2)
+    );
+
+    // checkpoint_directory skips pre-write hooks when encode_dirty is false.
+    doc.set_encode_dirty(false);
+    assert!(!doc.encode_dirty());
+    doc.checkpoint_directory().unwrap();
+    assert_eq!(
+        doc.codec_hooks()
+            .as_any()
+            .and_then(|a| a.downcast_ref::<SingleInstanceHooks>())
+            .map(|h| (h.fixup_calls, h.post_encode_calls)),
+        Some((0, 0))
+    );
+
+    // checkpoint_directory runs pre-write hooks when encode_dirty is true.
+    doc.set_encode_dirty(true);
+    assert!(doc.encode_dirty());
+    doc.checkpoint_directory().unwrap();
+    assert!(!doc.encode_dirty());
+    assert_eq!(doc.get_field(TIFFTAG_ROWSPERSTRIP).unwrap().as_u32(), Some(2));
+    assert_eq!(
+        doc.codec_hooks()
+            .as_any()
+            .and_then(|a| a.downcast_ref::<SingleInstanceHooks>())
+            .map(|h| (h.fixup_calls, h.post_encode_calls)),
+        Some((1, 1))
+    );
+
+    // checkpoint_directory propagates pre-write hook error cleanly.
+    doc.codec_hooks_mut()
+        .as_any_mut()
+        .and_then(|a| a.downcast_mut::<SingleInstanceHooks>())
+        .unwrap()
+        .fail_post_encode = true;
+    doc.set_encode_dirty(true);
+    assert!(doc.checkpoint_directory().is_err());
+    assert!(doc.encode_dirty());
+
+    // rewrite_directory on existing IFD runs pre-write hooks and persists fixups.
+    {
+        let h = doc
+            .codec_hooks_mut()
+            .as_any_mut()
+            .and_then(|a| a.downcast_mut::<SingleInstanceHooks>())
+            .unwrap();
+        h.fail_post_encode = false;
+        h.state_val = 4;
+    }
+    doc.rewrite_directory().unwrap();
+    assert!(!doc.encode_dirty());
+    assert_eq!(doc.get_field(TIFFTAG_ROWSPERSTRIP).unwrap().as_u32(), Some(4));
+    assert_eq!(
+        doc.codec_hooks()
+            .as_any()
+            .and_then(|a| a.downcast_ref::<SingleInstanceHooks>())
+            .map(|h| (h.fixup_calls, h.post_encode_calls)),
+        Some((3, 3))
+    );
+
+    // rewrite_directory propagates pre-write hook failure cleanly.
+    doc.codec_hooks_mut()
+        .as_any_mut()
+        .and_then(|a| a.downcast_mut::<SingleInstanceHooks>())
+        .unwrap()
+        .fail_fixup = true;
+    doc.set_encode_dirty(true);
+    assert!(doc.rewrite_directory().is_err());
+    assert!(doc.encode_dirty());
+    doc.codec_hooks_mut()
+        .as_any_mut()
+        .and_then(|a| a.downcast_mut::<SingleInstanceHooks>())
+        .unwrap()
+        .fail_fixup = false;
+    doc.set_encode_dirty(false);
+
+    // Reopen in 'rO' and test with_codec_hooks_and_io borrowing disjoint fields cleanly.
+    let sz = doc.io_size().unwrap() as usize;
+    let mut raw_bytes = vec![0_u8; sz];
+    doc.read_raw_at(0, &mut raw_bytes).unwrap();
+    let rd_diag = Arc::new(VecDiagnosticHandler::new());
+    let mut rd = TiffDocument::open_with_options(
+        mem_io_with_bytes(raw_bytes),
+        "rO",
+        OpenOptions::default(),
+        rd_diag.clone(),
+        Some(factory),
+    )
+    .unwrap();
+    assert_eq!(rd.get_field(TIFFTAG_ROWSPERSTRIP).unwrap().as_u32(), Some(4));
+
+    let snap = rd.codec_snapshot();
+    rd.with_codec_hooks_and_io(|hooks, io_ctx| {
+        let mut s = snap.clone();
+        hooks.fixup_tags_with_io(&mut s, io_ctx).unwrap();
+        assert_eq!(io_ctx.strile_offset(0).unwrap(), payload_off);
+        assert_eq!(io_ctx.strile_byte_count(0).unwrap(), 4);
+    });
+    assert!(rd_diag.warnings().iter().any(|w| w.module == "SingleHook"));
+    assert_eq!(
+        rd.codec_hooks()
+            .as_any()
+            .and_then(|a| a.downcast_ref::<SingleInstanceHooks>())
+            .map(|h| h.fixup_calls),
+        Some(2)
+    );
+}
+
+#[test]
+fn test_stage3_set_strile_and_write_strile_data() {
+    // 1. Fresh document: set_strile initializes, updates in O(1), grows, and writes cleanly.
+    let mut doc = TiffDocument::open(mem_io_with_bytes(Vec::new()), "w").unwrap();
+    doc.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8])).unwrap();
+    doc.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![6])).unwrap();
+    doc.set_field(TIFFTAG_ROWSPERSTRIP, TagValue::Long(vec![2])).unwrap();
+
+    let off0 = doc.write_strile_data(0, 0, b"AAAA").unwrap();
+    let off1 = doc.write_strile_data(0, 0, b"BBBBBBBB").unwrap();
+    let off2 = doc.write_strile_data(0, 0, b"CCCC").unwrap();
+    assert!(off0 >= 8);
+    assert!(off1 > off0);
+    assert!(off2 > off1);
+
+    doc.set_strile(0, off0, 4, 3).unwrap();
+    assert!(doc.current_dir().is_dirty());
+    assert!(doc.current_dir().is_strile_dirty());
+    assert_eq!(doc.get_strile_offset_with_err(0).unwrap(), off0);
+    assert_eq!(doc.get_strile_byte_count_with_err(0).unwrap(), 4);
+    assert_eq!(doc.get_strile_offset_with_err(1).unwrap(), 0);
+    doc.set_strile(1, off1, 8, 3).unwrap();
+    doc.set_strile(2, off2, 4, 3).unwrap();
+    assert_eq!(
+        doc.get_field(TIFFTAG_STRIPOFFSETS).unwrap().as_u32_slice(),
+        Some(&[off0 as u32, off1 as u32, off2 as u32][..])
+    );
+    assert_eq!(
+        doc.get_field(TIFFTAG_STRIPBYTECOUNTS).unwrap().as_u32_slice(),
+        Some(&[4, 8, 4][..])
+    );
+
+    // Growing index beyond n_striles extends while preserving prior slots.
+    doc.set_strile(4, 999, 12, 2).unwrap();
+    assert_eq!(
+        doc.get_field(TIFFTAG_STRIPOFFSETS).unwrap().as_u32_slice(),
+        Some(&[off0 as u32, off1 as u32, off2 as u32, 0, 999][..])
+    );
+
+    // Reset back to 3 strips for clean file roundtrip.
+    doc.set_field(
+        TIFFTAG_STRIPOFFSETS,
+        TagValue::Long(vec![off0 as u32, off1 as u32, off2 as u32]),
+    )
+    .unwrap();
+    doc.set_field(TIFFTAG_STRIPBYTECOUNTS, TagValue::Long(vec![4, 8, 4]))
+        .unwrap();
+    doc.checkpoint_directory().unwrap();
+
+    // 2. write_strile_data in-place shrink, equal-size overwrite, and grow-append in r+ & a.
+    let size_before_shrink = doc.io_size().unwrap();
+    let shrink_off = doc.write_strile_data(off1, 8, b"bbbb").unwrap();
+    assert_eq!(shrink_off, off1);
+    assert_eq!(doc.io_size().unwrap(), size_before_shrink);
+
+    let eq_off = doc.write_strile_data(off0, 4, b"aaaa").unwrap();
+    assert_eq!(eq_off, off0);
+    assert_eq!(doc.io_size().unwrap(), size_before_shrink);
+
+    let grow_off = doc.write_strile_data(off2, 4, b"CCCCCC").unwrap();
+    assert!(grow_off >= size_before_shrink);
+    assert!(doc.io_size().unwrap() >= grow_off + 6);
+    let mut check_buf = [0_u8; 4];
+    doc.read_raw_at(off0, &mut check_buf).unwrap();
+    assert_eq!(&check_buf, b"aaaa");
+    doc.read_raw_at(off1, &mut check_buf).unwrap();
+    assert_eq!(&check_buf, b"bbbb");
+    let mut grow_buf = [0_u8; 6];
+    doc.read_raw_at(grow_off, &mut grow_buf).unwrap();
+    assert_eq!(&grow_buf, b"CCCCCC");
+
+    // Empty data with prev_offset != 0 overwrites 0 bytes in place cleanly.
+    assert_eq!(doc.write_strile_data(off0, 4, &[]).unwrap(), off0);
+
+    // Classic 4 GiB offset checks in write_strile_data.
+    assert!(matches!(
+        doc.write_strile_data(u64::from(u32::MAX) + 1, 8, b"x"),
+        Err(TiffError::MaxFileSizeExceeded { .. })
+    ));
+    assert!(matches!(
+        doc.write_strile_data(u64::from(u32::MAX), 8, b"xy"),
+        Err(TiffError::MaxFileSizeExceeded { .. })
+    ));
+
+    // Reopen in 'r+D' and 'rO': set_strile must load existing lazy striles FIRST without zeroing!
+    let dsz = doc.io_size().unwrap() as usize;
+    let mut bytes = vec![0_u8; dsz];
+    doc.read_raw_at(0, &mut bytes).unwrap();
+
+    for mode in ["r+D", "rO"] {
+        let mut rw = TiffDocument::open(mem_io_with_bytes(bytes.clone()), mode).unwrap();
+        assert!(rw.current_dir().strip_offsets().is_none());
+        assert!(rw.current_dir().strile_offsets_loc().is_some());
+        rw.set_strile(1, off1, 4, 3).unwrap();
+        assert_eq!(rw.get_strile_offset_with_err(0).unwrap(), off0);
+        assert_eq!(rw.get_strile_offset_with_err(1).unwrap(), off1);
+        assert_eq!(rw.get_strile_offset_with_err(2).unwrap(), off2);
+        assert_eq!(rw.get_strile_byte_count_with_err(0).unwrap(), 4);
+        assert_eq!(rw.get_strile_byte_count_with_err(1).unwrap(), 4);
+        assert_eq!(rw.get_strile_byte_count_with_err(2).unwrap(), 4);
+    }
+
+    // Reopen in 'a' mode and verify write_strile_data works in append mode too.
+    let mut app = TiffDocument::open(mem_io_with_bytes(bytes.clone()), "a").unwrap();
+    assert_eq!(app.write_strile_data(off0, 4, b"zzzz").unwrap(), off0);
+    let app_new = app.write_strile_data(0, 0, b"TAIL").unwrap();
+    assert!(app_new >= dsz as u64);
+
+    // Read-only rejects write_strile_data cleanly.
+    let mut ro = TiffDocument::open(mem_io_with_bytes(bytes), "r").unwrap();
+    assert!(matches!(
+        ro.write_strile_data(0, 0, b"nope"),
+        Err(TiffError::Io {
+            kind: io::ErrorKind::PermissionDenied,
+            ..
+        })
+    ));
+
+    // 3. Reopen deferred placeholder ('Notype', count = 0) in 'r+D': set_strile + force_strile_array_writing.
+    let mut def_doc = TiffDocument::open(mem_io_with_bytes(Vec::new()), "w").unwrap();
+    def_doc.defer_strile_array_writing().unwrap();
+    def_doc.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8])).unwrap();
+    def_doc.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![4])).unwrap();
+    def_doc.set_field(TIFFTAG_ROWSPERSTRIP, TagValue::Long(vec![2])).unwrap();
+    def_doc.write_directory().unwrap();
+    let def_sz = def_doc.io_size().unwrap() as usize;
+    let mut def_bytes = vec![0_u8; def_sz];
+    def_doc.read_raw_at(0, &mut def_bytes).unwrap();
+
+    let mut def_rw = TiffDocument::open(mem_io_with_bytes(def_bytes), "r+D").unwrap();
+    let d_off0 = def_rw.write_strile_data(0, 0, b"S0").unwrap();
+    def_rw.set_strile(0, d_off0, 2, 2).unwrap();
+    def_rw.set_strile(1, d_off0 + 2, 2, 2).unwrap();
+    def_rw.force_strile_array_writing().unwrap();
+    assert_eq!(def_rw.get_strile_offset_with_err(0).unwrap(), d_off0);
+
+    // 4. Corrupt/truncated lazy strile array MUST propagate error instead of silently zeroing!
+    let hdr = TiffHeader::classic(Endian::Little, 8);
+    let mut trk = AllocTracker::default();
+    let mut bad_lazy_io = MemoryIo::new("bad_lazy");
+    hdr.write_to(&mut bad_lazy_io).unwrap();
+    ifd::write_ifd(
+        &mut bad_lazy_io,
+        &hdr,
+        8,
+        &BTreeMap::from([
+            (TIFFTAG_IMAGEWIDTH as u16, TagValue::Long(vec![8])),
+            (TIFFTAG_IMAGELENGTH as u16, TagValue::Long(vec![8])),
+            (TIFFTAG_ROWSPERSTRIP as u16, TagValue::Long(vec![2])),
+            (
+                TIFFTAG_STRIPOFFSETS as u16,
+                TagValue::Long(vec![100, 110, 120, 130]),
+            ),
+            (
+                TIFFTAG_STRIPBYTECOUNTS as u16,
+                TagValue::Long(vec![10, 10, 10, 10]),
+            ),
+        ]),
+        0,
+        false,
+        &mut trk,
+    )
+    .unwrap();
+    // Truncate inside StripOffsets (size - 24) and inside StripByteCounts (size - 8).
+    let full_bad = bad_lazy_io.into_vec();
+    for cut in [24_usize, 8_usize] {
+        let bad_bytes = full_bad[..full_bad.len() - cut].to_vec();
+        for mode in ["r+D", "rO"] {
+            let mut corrupt_doc =
+                TiffDocument::open(mem_io_with_bytes(bad_bytes.clone()), mode).unwrap();
+            let err = corrupt_doc.set_strile(0, 500, 16, 4).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    TiffError::Io {
+                        kind: io::ErrorKind::UnexpectedEof,
+                        ..
+                    }
+                ),
+                "expected UnexpectedEof on corrupt lazy strile array (cut={cut}, mode={mode}), got {err:?}"
+            );
+        }
+    }
+
+    // Corrupt StripByteCounts alone (StripOffsets inline valid) also propagates error cleanly!
+    let mut bad_sbc_io = MemoryIo::new("bad_sbc");
+    hdr.write_to(&mut bad_sbc_io).unwrap();
+    ifd::write_ifd(
+        &mut bad_sbc_io,
+        &hdr,
+        8,
+        &BTreeMap::from([
+            (TIFFTAG_IMAGEWIDTH as u16, TagValue::Long(vec![8])),
+            (TIFFTAG_IMAGELENGTH as u16, TagValue::Long(vec![8])),
+            (TIFFTAG_ROWSPERSTRIP as u16, TagValue::Long(vec![4])),
+            (TIFFTAG_STRIPOFFSETS as u16, TagValue::Short(vec![100, 120])),
+            (
+                TIFFTAG_STRIPBYTECOUNTS as u16,
+                TagValue::Long(vec![10, 10, 10, 10]),
+            ),
+        ]),
+        0,
+        false,
+        &mut trk,
+    )
+    .unwrap();
+    let sbc_trunc = bad_sbc_io.size().unwrap() - 4;
+    let mut bad_sbc_bytes = bad_sbc_io.into_vec();
+    bad_sbc_bytes.truncate(sbc_trunc as usize);
+    let mut corrupt_sbc = TiffDocument::open(mem_io_with_bytes(bad_sbc_bytes), "r+D").unwrap();
+    assert!(matches!(
+        corrupt_sbc.set_strile(0, 500, 16, 2),
+        Err(TiffError::Io {
+            kind: io::ErrorKind::UnexpectedEof,
+            ..
+        })
+    ));
+
+    // 5. Tiled directory + AllocTracker OOM bounds + usize::MAX overflow in set_strile.
+    let mut tiled = TiffDocument::open_with_options(
+        mem_io_with_bytes(Vec::new()),
+        "w",
+        OpenOptions {
+            max_single_mem_alloc: 64,
+            max_cumulated_mem_alloc: 96,
+            ..OpenOptions::default()
+        },
+        Arc::new(NoopDiagnosticHandler),
+        None,
+    )
+    .unwrap();
+    tiled.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![16])).unwrap();
+    tiled.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![16])).unwrap();
+    tiled.set_field(TIFFTAG_TILEWIDTH, TagValue::Long(vec![16])).unwrap();
+    tiled.set_field(TIFFTAG_TILELENGTH, TagValue::Long(vec![16])).unwrap();
+    assert!(matches!(
+        tiled.set_strile(usize::MAX, 100, 16, 1),
+        Err(TiffError::IntegerOverflow { .. })
+    ));
+    assert!(matches!(
+        tiled.set_strile(0, 100, 16, 16),
+        Err(TiffError::AllocationLimitExceeded { cumulated: false, .. })
+    ));
+    // 8 striles = 64 bytes for offsets (fits single=64), then 64 bytes for bytecounts exceeds cumulated=96!
+    assert!(matches!(
+        tiled.set_strile(0, 100, 16, 8),
+        Err(TiffError::AllocationLimitExceeded { cumulated: true, .. })
+    ));
+    tiled.default_directory().unwrap();
+    assert_eq!(tiled.tracker().current_cumulated(), 0);
+
+    let mut tiled_rw = TiffDocument::open(mem_io_with_bytes(Vec::new()), "w").unwrap();
+    tiled_rw.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![16])).unwrap();
+    tiled_rw.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![16])).unwrap();
+    tiled_rw.set_field(TIFFTAG_TILEWIDTH, TagValue::Long(vec![16])).unwrap();
+    tiled_rw.set_field(TIFFTAG_TILELENGTH, TagValue::Long(vec![16])).unwrap();
+    let tile_off = tiled_rw.write_strile_data(0, 0, &[7_u8; 4]).unwrap();
+    tiled_rw.set_strile(0, tile_off, 4, 1).unwrap();
+    assert_eq!(
+        tiled_rw.get_field(TIFFTAG_TILEOFFSETS).unwrap().as_u32_slice(),
+        Some(&[tile_off as u32][..])
+    );
+    assert_eq!(
+        tiled_rw.get_field(TIFFTAG_TILEBYTECOUNTS).unwrap().as_u32_slice(),
+        Some(&[4][..])
+    );
+    tiled_rw.write_directory().unwrap();
+    assert_eq!(tiled_rw.tracker().current_cumulated(), 0);
+}
+

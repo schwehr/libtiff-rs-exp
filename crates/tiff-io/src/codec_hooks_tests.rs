@@ -158,6 +158,8 @@ fn test_noop_codec_hooks_context_and_factory() {
     assert!(!hooks.is_upsampled());
     assert!(hooks.can_encode());
     assert!(hooks.can_decode());
+    assert!(hooks.as_any().is_none());
+    assert!(hooks.as_any_mut().is_none());
 
     let custom = NoopCodecHooks::new(COMPRESSION_LZW, "LZW");
     assert_eq!(custom.scheme(), COMPRESSION_LZW);
@@ -177,6 +179,8 @@ fn test_not_configured_codec_hooks_fail_closed() {
     assert!(!hooks.can_encode());
     assert!(!hooks.can_decode());
     assert!(hooks.codec_fields().is_empty());
+    assert!(hooks.as_any().is_none());
+    assert!(hooks.as_any_mut().is_none());
 
     let mut snap = CodecDirSnapshot::default();
     let mut ctx = NoopCodecIoContext::new();
@@ -206,6 +210,12 @@ impl CodecHooks for MockJpegHooks {
     }
     fn name(&self) -> &str {
         "JPEG"
+    }
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
     }
     fn vset_field(&mut self, tag: u32, val: CodecFieldVal) -> TiffResult<bool> {
         if tag == TIFFTAG_JPEGQUALITY {
@@ -269,5 +279,29 @@ fn test_custom_codec_factory_and_hooks() {
     assert_eq!(
         hooks.vget_field(TIFFTAG_JPEGQUALITY),
         Some(CodecFieldVal::I32(90))
+    );
+
+    // Downcast via as_any / as_any_mut on &'static-bounded trait object.
+    let trait_ref: &dyn CodecHooks = &*hooks;
+    assert_eq!(
+        trait_ref
+            .as_any()
+            .and_then(|a| a.downcast_ref::<MockJpegHooks>())
+            .map(|m| m.quality),
+        Some(90)
+    );
+    assert!(trait_ref
+        .as_any()
+        .and_then(|a| a.downcast_ref::<NoopCodecHooks>())
+        .is_none());
+    let trait_mut: &mut dyn CodecHooks = &mut *hooks;
+    trait_mut
+        .as_any_mut()
+        .and_then(|a| a.downcast_mut::<MockJpegHooks>())
+        .unwrap()
+        .quality = 95;
+    assert_eq!(
+        hooks.vget_field(TIFFTAG_JPEGQUALITY),
+        Some(CodecFieldVal::I32(95))
     );
 }

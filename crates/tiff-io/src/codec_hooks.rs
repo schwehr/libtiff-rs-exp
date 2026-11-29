@@ -388,12 +388,22 @@ pub struct CodecInfo {
 }
 
 /// Directory-level codec lifecycle and pseudo-tag hooks implemented by `tiff-codecs`.
-pub trait CodecHooks: Send {
+pub trait CodecHooks: Send + 'static {
     /// Returns the numeric `COMPRESSION_*` scheme handled by this instance.
     fn scheme(&self) -> u16;
 
     /// Returns the human-readable codec name.
     fn name(&self) -> &str;
+
+    /// Returns a shared [`Any`](std::any::Any) reference when concrete downcasting is supported.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
+    /// Returns a mutable [`Any`](std::any::Any) reference when concrete downcasting is supported.
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
 
     /// Prepares codec state for decoding (`tif_setupdecode`).
     fn setup_decode(&mut self, _dir: &CodecDirSnapshot) -> TiffResult<()> {
