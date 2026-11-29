@@ -40,7 +40,7 @@ mod options_ffi_tests;
 ///
 /// Caller must eventually release the non-null returned pointer using `TIFFOpenOptionsFree`.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFOpenOptionsAlloc() -> *mut CTiffOpenOptions {
+pub unsafe extern "C-unwind" fn TIFFOpenOptionsAlloc() -> *mut CTiffOpenOptions {
     ffi_guard_ptr(|| {
         // SAFETY: `size_of::<CTiffOpenOptions>()` fits `TmsizeT`; zeroed layout matches `Default`.
         unsafe { _TIFFcalloc(1, size_of::<CTiffOpenOptions>() as TmsizeT) as *mut CTiffOpenOptions }
@@ -53,7 +53,7 @@ pub unsafe extern "C" fn TIFFOpenOptionsAlloc() -> *mut CTiffOpenOptions {
 ///
 /// `opts` must be null or previously returned by `TIFFOpenOptionsAlloc` and not yet freed.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFOpenOptionsFree(opts: *mut CTiffOpenOptions) {
+pub unsafe extern "C-unwind" fn TIFFOpenOptionsFree(opts: *mut CTiffOpenOptions) {
     ffi_guard_void(|| {
         // SAFETY: Forwards nullable pointer to `_TIFFfree`.
         unsafe { _TIFFfree(opts as *mut c_void) };
@@ -66,7 +66,7 @@ pub unsafe extern "C" fn TIFFOpenOptionsFree(opts: *mut CTiffOpenOptions) {
 ///
 /// If non-null, `opts` must point to a valid mutable [`CTiffOpenOptions`].
 #[no_mangle]
-pub unsafe extern "C" fn TIFFOpenOptionsSetMaxSingleMemAlloc(
+pub unsafe extern "C-unwind" fn TIFFOpenOptionsSetMaxSingleMemAlloc(
     opts: *mut CTiffOpenOptions,
     max_single_mem_alloc: TmsizeT,
 ) {
@@ -84,7 +84,7 @@ pub unsafe extern "C" fn TIFFOpenOptionsSetMaxSingleMemAlloc(
 ///
 /// If non-null, `opts` must point to a valid mutable [`CTiffOpenOptions`].
 #[no_mangle]
-pub unsafe extern "C" fn TIFFOpenOptionsSetMaxCumulatedMemAlloc(
+pub unsafe extern "C-unwind" fn TIFFOpenOptionsSetMaxCumulatedMemAlloc(
     opts: *mut CTiffOpenOptions,
     max_cumulated_mem_alloc: TmsizeT,
 ) {
@@ -102,7 +102,7 @@ pub unsafe extern "C" fn TIFFOpenOptionsSetMaxCumulatedMemAlloc(
 ///
 /// If non-null, `opts` must point to a valid mutable [`CTiffOpenOptions`].
 #[no_mangle]
-pub unsafe extern "C" fn TIFFOpenOptionsSetWarnAboutUnknownTags(
+pub unsafe extern "C-unwind" fn TIFFOpenOptionsSetWarnAboutUnknownTags(
     opts: *mut CTiffOpenOptions,
     warn_about_unknown_tags: c_int,
 ) {
@@ -121,7 +121,7 @@ pub unsafe extern "C" fn TIFFOpenOptionsSetWarnAboutUnknownTags(
 /// If non-null, `opts` must point to a valid mutable [`CTiffOpenOptions`] and callback pointers
 /// must remain valid while attached.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFOpenOptionsSetErrorHandlerExtR(
+pub unsafe extern "C-unwind" fn TIFFOpenOptionsSetErrorHandlerExtR(
     opts: *mut CTiffOpenOptions,
     handler: TIFFErrorHandlerExtR,
     errorhandler_user_data: *mut c_void,
@@ -142,7 +142,7 @@ pub unsafe extern "C" fn TIFFOpenOptionsSetErrorHandlerExtR(
 /// If non-null, `opts` must point to a valid mutable [`CTiffOpenOptions`] and callback pointers
 /// must remain valid while attached.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFOpenOptionsSetWarningHandlerExtR(
+pub unsafe extern "C-unwind" fn TIFFOpenOptionsSetWarningHandlerExtR(
     opts: *mut CTiffOpenOptions,
     handler: TIFFErrorHandlerExtR,
     warnhandler_user_data: *mut c_void,

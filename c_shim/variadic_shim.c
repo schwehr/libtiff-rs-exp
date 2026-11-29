@@ -26,8 +26,7 @@
  * Variadic C shim providing:
  * - Default stderr error/warning handlers matching upstream tif_unix.c
  * - va_copy-preserving dispatch for TIFFError*, TIFFWarning*, and Rust Diagnostics
- * - Default TIFFTagMethods placeholders (full variadic GetField/SetField/PrintDirectory
- *   are completed in Stage 6 Wave 6B).
+ * - Default TIFFTagMethods and variadic GetField/SetField/PrintDirectory dispatch
  */
 
 #include "tiffio.h"
@@ -80,6 +79,9 @@ static void dispatch_diag_va(
     const char *fmt,
     va_list ap) {
     va_list ap_copy;
+    if (fmt == NULL) {
+        return;
+    }
     if (ext_handler != NULL) {
         int stop;
         va_copy(ap_copy, ap);
@@ -122,9 +124,19 @@ static void dispatch_va_pack(
     va_end(ap);
 }
 
-static uintptr_t diag_gp_val(uint32_t kind, uint64_t iv, const char *sv) {
+#if UINTPTR_MAX >= UINT64_MAX
+typedef uint64_t LrsDiagWord;
+
+static LrsDiagWord diag_gp_val(uint32_t kind, uint64_t iv, const char *sv) {
+    return (kind == 5U) ? (uint64_t)(uintptr_t)sv : iv;
+}
+#else
+typedef uintptr_t LrsDiagWord;
+
+static LrsDiagWord diag_gp_val(uint32_t kind, uint64_t iv, const char *sv) {
     return (kind == 5U) ? (uintptr_t)sv : (uintptr_t)iv;
 }
+#endif
 
 void libtiff_rs_dispatch_diag(
     int is_error,
@@ -147,9 +159,9 @@ void libtiff_rs_dispatch_diag(
     }
 
     if (fmask != 0U && argc <= 3U) {
-        uintptr_t g0 = (argc > 0U) ? diag_gp_val(kinds[0], ivals[0], svals[0]) : 0U;
-        uintptr_t g1 = (argc > 1U) ? diag_gp_val(kinds[1], ivals[1], svals[1]) : 0U;
-        uintptr_t g2 = (argc > 2U) ? diag_gp_val(kinds[2], ivals[2], svals[2]) : 0U;
+        LrsDiagWord g0 = (argc > 0U) ? diag_gp_val(kinds[0], ivals[0], svals[0]) : 0U;
+        LrsDiagWord g1 = (argc > 1U) ? diag_gp_val(kinds[1], ivals[1], svals[1]) : 0U;
+        LrsDiagWord g2 = (argc > 2U) ? diag_gp_val(kinds[2], ivals[2], svals[2]) : 0U;
         switch (argc) {
             case 1:
                 dispatch_va_pack(
@@ -204,7 +216,7 @@ void libtiff_rs_dispatch_diag(
         }
     }
 
-    uintptr_t a[6] = {0};
+    LrsDiagWord a[6] = {0};
     uint32_t count = (argc <= 6U) ? argc : 6U;
     for (uint32_t i = 0; i < count; i++) {
         a[i] = diag_gp_val(kinds[i], ivals[i], svals[i]);
@@ -342,11 +354,16 @@ enum {
     LRS_ARG_SAMPLE_EXTREME_SCALAR,
     LRS_ARG_SAMPLE_EXTREME_ARRAY,
     LRS_ARG_MATTEING,
-    LRS_ARG_DATATYPE
+    LRS_ARG_DATATYPE,
+    LRS_ARG_FAXFILLFUNC
 };
+
+typedef void (*LrsFaxFillFunc)(unsigned char *, uint32_t *, uint32_t *,
+                               uint32_t);
 
 extern TIFFTagMethods *TIFFAccessTagMethods(TIFF *tif);
 
+extern int libtiff_rs_vget_field_precheck(TIFF *tif, uint32_t tag);
 extern int libtiff_rs_plan_set_field(TIFF *tif, uint32_t tag, LibtiffRsFieldPlan *out_plan);
 extern int libtiff_rs_exec_set_field(TIFF *tif, uint32_t tag, const LibtiffRsArgValue *arg);
 extern int libtiff_rs_exec_get_field(TIFF *tif, uint32_t tag, int defaulted,
@@ -356,7 +373,14 @@ extern void libtiff_rs_free_printdir_buf(char *ptr, size_t len);
 
 static int libtiff_rs_vgetfield_impl(TIFF *tif, uint32_t tag, va_list ap, int defaulted) {
     LibtiffRsArgValue res;
-    if (tif == NULL || !libtiff_rs_exec_get_field(tif, tag, defaulted, &res)) {
+    memset(&res, 0, sizeof(res));
+    if (tif == NULL) {
+        return 0;
+    }
+    if (!libtiff_rs_exec_get_field(tif, tag, defaulted, &res)) {
+        if (defaulted && res.kind == LRS_ARG_U16) {
+            *va_arg(ap, uint16_t *) = (uint16_t)res.u64_val;
+        }
         return 0;
     }
 
@@ -410,7 +434,7 @@ static int libtiff_rs_vgetfield_impl(TIFF *tif, uint32_t tag, va_list ap, int de
             return 1;
         case LRS_ARG_TRANSFERFUNC:
             *va_arg(ap, const uint16_t **) = (const uint16_t *)res.p0;
-            if (!defaulted || res.elem_kind == 3) {
+            if (res.elem_kind == 3) {
                 *va_arg(ap, const uint16_t **) = (const uint16_t *)res.p1;
                 *va_arg(ap, const uint16_t **) = (const uint16_t *)res.p2;
             }
@@ -418,6 +442,14 @@ static int libtiff_rs_vgetfield_impl(TIFF *tif, uint32_t tag, va_list ap, int de
         case LRS_ARG_C0_ARRAY:
             memcpy(va_arg(ap, void *), &res.p0, sizeof(res.p0));
             return 1;
+        case LRS_ARG_FAXFILLFUNC: {
+            LrsFaxFillFunc fn = NULL;
+            if (sizeof(fn) <= sizeof(res.p0)) {
+                memcpy(&fn, &res.p0, sizeof(fn));
+            }
+            *va_arg(ap, LrsFaxFillFunc *) = fn;
+            return 1;
+        }
         case LRS_ARG_C16_ARRAY:
             *va_arg(ap, uint16_t *) = (uint16_t)res.count;
             memcpy(va_arg(ap, void *), &res.p0, sizeof(res.p0));
@@ -517,6 +549,13 @@ int libtiff_rs_default_vsetfield(TIFF *tif, uint32_t tag, va_list ap) {
             arg.count = va_arg(ap, uint32_t);
             arg.p0 = va_arg(ap, const void *);
             break;
+        case LRS_ARG_FAXFILLFUNC: {
+            LrsFaxFillFunc fn = va_arg(ap, LrsFaxFillFunc);
+            if (sizeof(fn) <= sizeof(arg.p0)) {
+                memcpy((void *)&arg.p0, &fn, sizeof(fn));
+            }
+            break;
+        }
         default:
             return 0;
     }
@@ -566,7 +605,7 @@ int TIFFSetField(TIFF *tif, uint32_t tag, ...) {
 
 __attribute__((visibility("default")))
 int TIFFVGetField(TIFF *tif, uint32_t tag, va_list ap) {
-    if (tif == NULL) {
+    if (tif == NULL || !libtiff_rs_vget_field_precheck(tif, tag)) {
         return 0;
     }
     TIFFTagMethods *tm = TIFFAccessTagMethods(tif);
@@ -614,6 +653,7 @@ void TIFFPrintDirectory(TIFF *tif, FILE *fd, long flags) {
     if (tif == NULL) {
         return;
     }
+    libtiff_rs_default_printdir(tif, fd, flags);
     TIFFTagMethods *tm = TIFFAccessTagMethods(tif);
     if (tm != NULL && tm->printdir != NULL) {
         (*tm->printdir)(tif, fd, flags);

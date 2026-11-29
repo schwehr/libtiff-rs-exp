@@ -50,7 +50,7 @@ use crate::handle::{
     make_c_doc_tag_extender, CClientIoOps, CapiDiagnosticHandler, CTiffOpenOptions, ClientProcs,
     HandleOpenOpts, TIFFCloseProc, TIFFMapFileProc, TIFFReadWriteProc, TIFFSeekProc, TIFFSizeProc,
     TIFFUnmapFileProc, ThandleT, TiffHandle, TmsizeT, ToffT, ffi_guard_const_ptr, ffi_guard_int,
-    ffi_guard_ptr, ffi_guard_val, ffi_guard_void,
+    ffi_guard_ptr, ffi_guard_result, ffi_guard_val, ffi_guard_void,
 };
 
 #[cfg(test)]
@@ -111,7 +111,7 @@ fn emit_early_diag(opts: HandleOpenOpts, clientdata: usize, diag: &Diagnostic) {
     handler.dispatch_diag(diag);
 }
 
-unsafe extern "C" fn c_dummy_map_proc(
+unsafe extern "C-unwind" fn c_dummy_map_proc(
     _fd: ThandleT,
     _pbase: *mut *mut c_void,
     _psize: *mut ToffT,
@@ -119,91 +119,162 @@ unsafe extern "C" fn c_dummy_map_proc(
     0
 }
 
-unsafe extern "C" fn c_dummy_unmap_proc(_fd: ThandleT, _base: *mut c_void, _size: ToffT) {}
+unsafe extern "C-unwind" fn c_dummy_unmap_proc(
+    _fd: ThandleT,
+    _base: *mut c_void,
+    _size: ToffT,
+) {
+}
 
-unsafe extern "C" fn c_posix_read_proc(
+unsafe extern "C-unwind" fn c_posix_read_proc(
     fd_handle: ThandleT,
     buf: *mut c_void,
     size: TmsizeT,
 ) -> TmsizeT {
-    let fd = fd_handle as isize as c_int;
-    if fd < 0 || buf.is_null() || size < 0 {
-        return -1;
-    }
-    if size == 0 {
-        return 0;
-    }
-    // SAFETY: `fd >= 0` and wrapped in `ManuallyDrop` so we do not take ownership or close it;
-    // caller guarantees `buf` is writable for `size` bytes.
-    let file = unsafe { ManuallyDrop::new(File::from_raw_fd(fd)) };
-    // SAFETY: `size > 0` checked above and fits `usize` on 64-bit targets.
-    let slice = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), size as usize) };
-    match (&*file).read(slice) {
-        Ok(n) => TmsizeT::try_from(n).unwrap_or(-1),
-        Err(_) => -1,
-    }
+    ffi_guard_val(-1, || {
+        let fd = fd_handle as isize as c_int;
+        if fd < 0 || buf.is_null() || size < 0 {
+            return -1;
+        }
+        if size == 0 {
+            return 0;
+        }
+        // SAFETY: `fd >= 0` and wrapped in `ManuallyDrop` so we do not take ownership or close
+        // it; caller guarantees `buf` is writable for `size` bytes (`size <= isize::MAX`).
+        let file = unsafe { ManuallyDrop::new(File::from_raw_fd(fd)) };
+        // SAFETY: `size > 0` checked above and bounded by `TmsizeT::MAX == isize::MAX`.
+        let slice = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), size as usize) };
+        match (&*file).read(slice) {
+            Ok(n) => TmsizeT::try_from(n).unwrap_or(-1),
+            Err(_) => -1,
+        }
+    })
 }
 
-unsafe extern "C" fn c_posix_write_proc(
+unsafe extern "C-unwind" fn c_posix_write_proc(
     fd_handle: ThandleT,
     buf: *mut c_void,
     size: TmsizeT,
 ) -> TmsizeT {
-    let fd = fd_handle as isize as c_int;
-    if fd < 0 || buf.is_null() || size < 0 {
-        return -1;
-    }
-    if size == 0 {
-        return 0;
-    }
-    // SAFETY: `fd >= 0` and wrapped in `ManuallyDrop` so we do not take ownership or close it;
-    // caller guarantees `buf` is readable for `size` bytes.
-    let file = unsafe { ManuallyDrop::new(File::from_raw_fd(fd)) };
-    // SAFETY: `size > 0` checked above and fits `usize` on 64-bit targets.
-    let slice = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), size as usize) };
-    match (&*file).write(slice) {
-        Ok(n) => TmsizeT::try_from(n).unwrap_or(-1),
-        Err(_) => -1,
-    }
+    ffi_guard_val(-1, || {
+        let fd = fd_handle as isize as c_int;
+        if fd < 0 || buf.is_null() || size < 0 {
+            return -1;
+        }
+        if size == 0 {
+            return 0;
+        }
+        // SAFETY: `fd >= 0` and wrapped in `ManuallyDrop` so we do not take ownership or close
+        // it; caller guarantees `buf` is readable for `size` bytes (`size <= isize::MAX`).
+        let file = unsafe { ManuallyDrop::new(File::from_raw_fd(fd)) };
+        // SAFETY: `size > 0` checked above and bounded by `TmsizeT::MAX == isize::MAX`.
+        let slice = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), size as usize) };
+        match (&*file).write(slice) {
+            Ok(n) => TmsizeT::try_from(n).unwrap_or(-1),
+            Err(_) => -1,
+        }
+    })
 }
 
-unsafe extern "C" fn c_posix_seek_proc(
+unsafe extern "C-unwind" fn c_posix_seek_proc(
     fd_handle: ThandleT,
     offset: ToffT,
     whence: c_int,
 ) -> ToffT {
-    let fd = fd_handle as isize as c_int;
-    if fd < 0 {
-        return u64::MAX;
-    }
-    let seek_from = match whence {
-        0 => SeekFrom::Start(offset),
-        1 => SeekFrom::Current(offset as i64),
-        2 => SeekFrom::End(offset as i64),
-        _ => return u64::MAX,
-    };
-    // SAFETY: `fd >= 0` and wrapped in `ManuallyDrop` so `File` does not close it.
-    let mut file = unsafe { ManuallyDrop::new(File::from_raw_fd(fd)) };
-    file.seek(seek_from).unwrap_or(u64::MAX)
+    ffi_guard_val(u64::MAX, || {
+        let fd = fd_handle as isize as c_int;
+        if fd < 0 {
+            return u64::MAX;
+        }
+        let seek_from = match whence {
+            0 => SeekFrom::Start(offset),
+            1 => SeekFrom::Current(offset as i64),
+            2 => SeekFrom::End(offset as i64),
+            _ => return u64::MAX,
+        };
+        // SAFETY: `fd >= 0` and wrapped in `ManuallyDrop` so `File` does not close it.
+        let mut file = unsafe { ManuallyDrop::new(File::from_raw_fd(fd)) };
+        file.seek(seek_from).unwrap_or(u64::MAX)
+    })
 }
 
-unsafe extern "C" fn c_posix_close_proc(fd_handle: ThandleT) -> c_int {
-    let fd = fd_handle as isize as c_int;
-    if fd < 0 {
-        return -1;
-    }
-    // SAFETY: Caller invoked close on the raw file descriptor owned by this handle.
-    unsafe { close(fd) }
+unsafe extern "C-unwind" fn c_posix_close_proc(fd_handle: ThandleT) -> c_int {
+    ffi_guard_val(-1, || {
+        let fd = fd_handle as isize as c_int;
+        if fd < 0 {
+            return -1;
+        }
+        // SAFETY: Caller invoked close on the raw file descriptor owned by this handle.
+        unsafe { close(fd) }
+    })
 }
 
-unsafe extern "C" fn c_posix_size_proc(fd_handle: ThandleT) -> ToffT {
-    let fd = fd_handle as isize as c_int;
-    if fd < 0 {
-        return u64::MAX;
+unsafe extern "C-unwind" fn c_posix_size_proc(fd_handle: ThandleT) -> ToffT {
+    ffi_guard_val(u64::MAX, || {
+        let fd = fd_handle as isize as c_int;
+        if fd < 0 {
+            return u64::MAX;
+        }
+        // SAFETY: `fd >= 0` and wrapped in `ManuallyDrop` so `File` does not close it.
+        let file = unsafe { ManuallyDrop::new(File::from_raw_fd(fd)) };
+        file.metadata().map_or(u64::MAX, |m| m.len())
+    })
+}
+
+struct DropBoxGuard(*mut TiffHandle);
+
+impl Drop for DropBoxGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Owns unreturned or closing `TiffHandle` pointer with stream already taken/disarmed.
+            unsafe { drop(Box::from_raw(self.0)) };
+        }
     }
-    // SAFETY: `fd >= 0` and wrapped in `ManuallyDrop` so `File` does not close it.
-    let file = unsafe { ManuallyDrop::new(File::from_raw_fd(fd)) };
-    file.metadata().map_or(u64::MAX, |m| m.len())
+}
+
+enum OpenClientOutcome {
+    Ok(*mut TiffHandle),
+    EarlyDiag(HandleOpenOpts, usize, Diagnostic),
+    HandleError(*mut TiffHandle, &'static str, TiffError),
+    HandleDiag(*mut TiffHandle, Diagnostic),
+    Panic,
+}
+
+enum IoOutcome<T> {
+    Ok(T),
+    Err(TiffError),
+    Diag(Diagnostic),
+    Panic,
+}
+
+unsafe fn io_guard_outcome<T>(
+    handle: Option<&TiffHandle>,
+    module: &str,
+    err_val: T,
+    f: impl FnOnce() -> IoOutcome<T>,
+) -> T {
+    match ffi_guard_val(IoOutcome::Panic, f) {
+        IoOutcome::Ok(v) => v,
+        IoOutcome::Err(err) => {
+            if let Some(h) = handle {
+                h.emit_error(module, &err);
+            }
+            err_val
+        }
+        IoOutcome::Diag(diag) => {
+            if let Some(h) = handle {
+                h.emit_diag(&diag);
+            }
+            err_val
+        }
+        IoOutcome::Panic => err_val,
+    }
+}
+
+fn strip_os_error_suffix(msg: &str) -> &str {
+    msg.rfind(" (os error ")
+        .filter(|_| msg.ends_with(')'))
+        .map_or(msg, |idx| &msg[..idx])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -221,118 +292,144 @@ unsafe fn open_client_internal(
     unmapproc: TIFFUnmapFileProc,
     opts: *mut CTiffOpenOptions,
 ) -> *mut TiffHandle {
-    // SAFETY: Null pointer check precedes C dereference.
-    let c_opts = if opts.is_null() { None } else { Some(unsafe { &*opts }) };
-    let (handle_opts, rust_opts) = HandleOpenOpts::from_c_opts(c_opts);
-    let clientdata_usize = clientdata as usize;
+    let outcome = ffi_guard_val(OpenClientOutcome::Panic, || {
+        // SAFETY: Null pointer check precedes C dereference.
+        let c_opts = if opts.is_null() { None } else { Some(unsafe { &*opts }) };
+        let (handle_opts, rust_opts) = HandleOpenOpts::from_c_opts(c_opts);
+        let clientdata_usize = clientdata as usize;
 
-    if mode.is_null() {
-        emit_early_diag(
-            handle_opts,
-            clientdata_usize,
-            &Diagnostic::error("TIFFOpen", "\"%s\": Bad mode", vec![DiagArg::Str("(null)".into())]),
-        );
-        return null_mut();
-    }
-    // SAFETY: Caller guarantees non-null `mode` is NUL-terminated.
-    let mode_str = unsafe { CStr::from_ptr(mode) }.to_string_lossy().into_owned();
-    let parsed_mode = match OpenMode::parse(&mode_str) {
-        Ok(m) => m,
-        Err(err) => {
-            emit_early_diag(handle_opts, clientdata_usize, &err.to_diagnostic());
-            return null_mut();
+        if mode.is_null() {
+            return OpenClientOutcome::EarlyDiag(
+                handle_opts,
+                clientdata_usize,
+                Diagnostic::error("TIFFOpen", "\"%s\": Bad mode", vec![DiagArg::Str("(null)".into())]),
+            );
         }
-    };
+        // SAFETY: Caller guarantees non-null `mode` is NUL-terminated.
+        let mode_str = unsafe { CStr::from_ptr(mode) }.to_string_lossy().into_owned();
+        let parsed_mode = match OpenMode::parse(&mode_str) {
+            Ok(m) => m,
+            Err(err) => {
+                return OpenClientOutcome::EarlyDiag(
+                    handle_opts,
+                    clientdata_usize,
+                    err.to_diagnostic(),
+                );
+            }
+        };
 
-    if name.is_null() {
-        emit_early_diag(
+        if name.is_null() {
+            return OpenClientOutcome::EarlyDiag(
+                handle_opts,
+                clientdata_usize,
+                Diagnostic::error("TIFFClientOpenExt", "Invalid NULL filename", vec![]),
+            );
+        }
+        // SAFETY: Caller guarantees non-null `name` is NUL-terminated.
+        let name_str = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+
+        let procs = ClientProcs {
+            read_proc: readproc,
+            write_proc: writeproc,
+            seek_proc: seekproc,
+            close_proc: closeproc,
+            size_proc: sizeproc,
+            map_proc: mapproc.or(Some(c_dummy_map_proc)),
+            unmap_proc: unmapproc.or(Some(c_dummy_unmap_proc)),
+        };
+
+        let cd_atomic = Arc::new(AtomicUsize::new(clientdata_usize));
+        let ptr_slot = Arc::new(AtomicUsize::new(0));
+        let handle_box = Box::new(TiffHandle::new(
+            &name_str,
+            parsed_mode.access.posix_open_mode(),
+            fileno,
+            Arc::clone(&cd_atomic),
+            Arc::clone(&ptr_slot),
+            procs,
             handle_opts,
-            clientdata_usize,
-            &Diagnostic::error("TIFFClientOpenExt", "Invalid NULL filename", vec![]),
-        );
-        return null_mut();
-    }
-    // SAFETY: Caller guarantees non-null `name` is NUL-terminated.
-    let name_str = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
-
-    let procs = ClientProcs {
-        read_proc: readproc,
-        write_proc: writeproc,
-        seek_proc: seekproc,
-        close_proc: closeproc,
-        size_proc: sizeproc,
-        map_proc: mapproc.or(Some(c_dummy_map_proc)),
-        unmap_proc: unmapproc.or(Some(c_dummy_unmap_proc)),
-    };
-
-    let cd_atomic = Arc::new(AtomicUsize::new(clientdata_usize));
-    let ptr_slot = Arc::new(AtomicUsize::new(0));
-    let handle_box = Box::new(TiffHandle::new(
-        &name_str,
-        parsed_mode.access.posix_open_mode(),
-        fileno,
-        Arc::clone(&cd_atomic),
-        Arc::clone(&ptr_slot),
-        procs,
-        handle_opts,
-        None,
-    ));
-    let tif_ptr = Box::into_raw(handle_box);
-    // SAFETY: `tif_ptr` was just heap-allocated via `Box::into_raw`.
-    let handle = unsafe { &*tif_ptr };
-    handle.bind_self_ptr(tif_ptr);
-
-    if readproc.is_none()
-        || writeproc.is_none()
-        || seekproc.is_none()
-        || closeproc.is_none()
-        || sizeproc.is_none()
-    {
-        handle.emit_diag(&Diagnostic::error(
-            "TIFFClientOpenExt",
-            "One of the client procedures is NULL pointer.",
-            vec![],
+            None,
         ));
-        // SAFETY: `tif_ptr` owns `TiffHandle` with `pipe = None`, so `closeproc` is not invoked.
-        drop(unsafe { Box::from_raw(tif_ptr) });
-        return null_mut();
-    }
+        let mut panic_cleanup = DropBoxGuard(Box::into_raw(handle_box));
+        let tif_ptr = panic_cleanup.0;
+        // SAFETY: `tif_ptr` was just heap-allocated via `Box::into_raw`.
+        let handle = unsafe { &*tif_ptr };
+        handle.bind_self_ptr(tif_ptr);
 
-    let close_armed = Arc::new(AtomicBool::new(false));
-    let guarded_ops = GuardedClientOps {
-        inner: CClientIoOps::new(cd_atomic, procs),
-        close_armed: Arc::clone(&close_armed),
-    };
-    let client_io = ClientCallbackIo::new(Box::new(guarded_ops), name_str);
-    let diag = Arc::new(CapiDiagnosticHandler::new(
-        Arc::clone(&handle.tif_ptr_slot),
-        Arc::clone(&handle.clientdata),
-        handle_opts,
-    ));
-    let extender = Some(make_c_doc_tag_extender(Arc::clone(&handle.tif_ptr_slot)));
-    let registry = CodecRegistry::default_registry().clone();
-
-    match TiffDocument::open_client(
-        client_io,
-        &mode_str,
-        rust_opts,
-        diag,
-        Some(registry.as_factory()),
-        clientdata_usize,
-        extender,
-    ) {
-        Ok(doc) => {
-            close_armed.store(true, Ordering::Release);
-            let pipe = TiffPipeline::from_document(doc, registry);
-            *handle.pipe.borrow_mut() = Some(pipe);
-            tif_ptr
+        if readproc.is_none()
+            || writeproc.is_none()
+            || seekproc.is_none()
+            || closeproc.is_none()
+            || sizeproc.is_none()
+        {
+            panic_cleanup.0 = null_mut();
+            return OpenClientOutcome::HandleDiag(
+                tif_ptr,
+                Diagnostic::error(
+                    "TIFFClientOpenExt",
+                    "One of the client procedures is NULL pointer.",
+                    vec![],
+                ),
+            );
         }
-        Err(err) => {
-            handle.emit_error("TIFFClientOpenExt", &err);
-            // SAFETY: `close_armed` remains false so dropping open failure never calls `closeproc`.
-            drop(unsafe { Box::from_raw(tif_ptr) });
+
+        let close_armed = Arc::new(AtomicBool::new(false));
+        let guarded_ops = GuardedClientOps {
+            inner: CClientIoOps::new(cd_atomic, procs),
+            close_armed: Arc::clone(&close_armed),
+        };
+        let client_io = ClientCallbackIo::new(Box::new(guarded_ops), name_str);
+        let diag = Arc::new(CapiDiagnosticHandler::new(
+            Arc::clone(&handle.tif_ptr_slot),
+            Arc::clone(&handle.clientdata),
+            handle_opts,
+        ));
+        let extender = Some(make_c_doc_tag_extender(Arc::clone(&handle.tif_ptr_slot)));
+        let registry = CodecRegistry::default_registry().clone();
+
+        match TiffDocument::open_client(
+            client_io,
+            &mode_str,
+            rust_opts,
+            diag,
+            Some(registry.as_factory()),
+            clientdata_usize,
+            extender,
+        ) {
+            Ok(doc) => {
+                close_armed.store(true, Ordering::Release);
+                handle.sync_doc_flags_from_doc(&doc, false);
+                let pipe = TiffPipeline::from_document(doc, registry);
+                *handle.pipe.borrow_mut() = Some(pipe);
+                panic_cleanup.0 = null_mut();
+                OpenClientOutcome::Ok(tif_ptr)
+            }
+            Err(err) => {
+                panic_cleanup.0 = null_mut();
+                OpenClientOutcome::HandleError(tif_ptr, "TIFFClientOpenExt", err)
+            }
+        }
+    });
+
+    match outcome {
+        OpenClientOutcome::Ok(tif_ptr) => tif_ptr,
+        OpenClientOutcome::EarlyDiag(handle_opts, clientdata_usize, diag) => {
+            emit_early_diag(handle_opts, clientdata_usize, &diag);
             null_mut()
         }
+        OpenClientOutcome::HandleError(tif_ptr, module, err) => {
+            let _cleanup = DropBoxGuard(tif_ptr);
+            // SAFETY: `tif_ptr` remains valid until `_cleanup` drops after `emit_error`.
+            unsafe { &*tif_ptr }.emit_error(module, &err);
+            null_mut()
+        }
+        OpenClientOutcome::HandleDiag(tif_ptr, diag) => {
+            let _cleanup = DropBoxGuard(tif_ptr);
+            // SAFETY: `tif_ptr` remains valid until `_cleanup` drops after `emit_diag`.
+            unsafe { &*tif_ptr }.emit_diag(&diag);
+            null_mut()
+        }
+        OpenClientOutcome::Panic => null_mut(),
     }
 }
 
@@ -342,7 +439,10 @@ unsafe fn open_client_internal(
 ///
 /// `name` and `mode` must be valid NUL-terminated C strings.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFOpen(name: *const c_char, mode: *const c_char) -> *mut TiffHandle {
+pub unsafe extern "C-unwind" fn TIFFOpen(
+    name: *const c_char,
+    mode: *const c_char,
+) -> *mut TiffHandle {
     // SAFETY: Null options are permitted by `TIFFOpenExt`.
     unsafe { TIFFOpenExt(name, mode, null_mut()) }
 }
@@ -353,41 +453,39 @@ pub unsafe extern "C" fn TIFFOpen(name: *const c_char, mode: *const c_char) -> *
 ///
 /// `name` and `mode` must be valid NUL-terminated C strings; `opts` if non-null must be valid.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFOpenExt(
+pub unsafe extern "C-unwind" fn TIFFOpenExt(
     name: *const c_char,
     mode: *const c_char,
     opts: *mut CTiffOpenOptions,
 ) -> *mut TiffHandle {
-    ffi_guard_ptr(|| {
+    enum OpenExtPrep {
+        FdReady(c_int),
+        EarlyDiag(HandleOpenOpts, Diagnostic),
+        Panic,
+    }
+    let prep = ffi_guard_val(OpenExtPrep::Panic, || {
         // SAFETY: Null check precedes dereference.
         let c_opts = if opts.is_null() { None } else { Some(unsafe { &*opts }) };
         let (handle_opts, _) = HandleOpenOpts::from_c_opts(c_opts);
 
         if mode.is_null() {
-            emit_early_diag(
+            return OpenExtPrep::EarlyDiag(
                 handle_opts,
-                0,
-                &Diagnostic::error("TIFFOpen", "\"%s\": Bad mode", vec![DiagArg::Str("(null)".into())]),
+                Diagnostic::error("TIFFOpen", "\"%s\": Bad mode", vec![DiagArg::Str("(null)".into())]),
             );
-            return null_mut();
         }
         // SAFETY: Caller guarantees non-null `mode` is NUL-terminated.
         let mode_str = unsafe { CStr::from_ptr(mode) }.to_string_lossy().into_owned();
         let parsed_mode = match OpenMode::parse(&mode_str) {
             Ok(m) => m,
-            Err(err) => {
-                emit_early_diag(handle_opts, 0, &err.to_diagnostic());
-                return null_mut();
-            }
+            Err(err) => return OpenExtPrep::EarlyDiag(handle_opts, err.to_diagnostic()),
         };
 
         if name.is_null() {
-            emit_early_diag(
+            return OpenExtPrep::EarlyDiag(
                 handle_opts,
-                0,
-                &Diagnostic::error("TIFFOpen", "Invalid NULL filename", vec![]),
+                Diagnostic::error("TIFFOpen", "Invalid NULL filename", vec![]),
             );
-            return null_mut();
         }
         // SAFETY: Caller guarantees non-null `name` is NUL-terminated.
         let name_cstr = unsafe { CStr::from_ptr(name) };
@@ -411,29 +509,49 @@ pub unsafe extern "C" fn TIFFOpenExt(
         let file = match fs_opts.open(path) {
             Ok(f) => f,
             Err(err) => {
+                let raw = err.to_string();
+                let clean = strip_os_error_suffix(&raw).to_owned();
                 let diag = Diagnostic::error(
                     "TIFFOpen",
                     "%s: %s",
                     vec![
                         DiagArg::Str(name_cstr.to_string_lossy().into_owned()),
-                        DiagArg::Str(err.to_string()),
+                        DiagArg::Str(clean),
                     ],
                 );
-                emit_early_diag(handle_opts, 0, &diag);
-                return null_mut();
+                return OpenExtPrep::EarlyDiag(handle_opts, diag);
             }
         };
+        OpenExtPrep::FdReady(file.into_raw_fd())
+    });
 
-        let raw_fd = file.into_raw_fd();
-        // SAFETY: `raw_fd` was just opened exclusively by us; if `TIFFFdOpenExt` fails,
-        // `TIFFFdOpenExt` guarantees it leaves `raw_fd` open so we close it exactly once below.
-        let tif = unsafe { TIFFFdOpenExt(raw_fd, name, mode, opts) };
-        if tif.is_null() {
-            // SAFETY: `raw_fd` was opened above and not closed on failure inside `TIFFFdOpenExt`.
-            unsafe { close(raw_fd) };
+    let raw_fd = match prep {
+        OpenExtPrep::FdReady(fd) => fd,
+        OpenExtPrep::EarlyDiag(handle_opts, diag) => {
+            emit_early_diag(handle_opts, 0, &diag);
+            return null_mut();
         }
-        tif
-    })
+        OpenExtPrep::Panic => return null_mut(),
+    };
+
+    struct FdCloseGuard(c_int);
+    impl Drop for FdCloseGuard {
+        fn drop(&mut self) {
+            if self.0 >= 0 {
+                // SAFETY: `self.0` was opened exclusively above and open did not take ownership.
+                unsafe { close(self.0) };
+            }
+        }
+    }
+
+    let mut fd_guard = FdCloseGuard(raw_fd);
+    // SAFETY: `raw_fd` was just opened exclusively by us; if `TIFFFdOpenExt` fails,
+    // `TIFFFdOpenExt` guarantees it leaves `raw_fd` open so `fd_guard` closes it once.
+    let tif = unsafe { TIFFFdOpenExt(raw_fd, name, mode, opts) };
+    if !tif.is_null() {
+        fd_guard.0 = -1;
+    }
+    tif
 }
 
 /// C ABI `TIFFFdOpen`: wraps an open POSIX file descriptor `fd` without taking close ownership if
@@ -443,7 +561,7 @@ pub unsafe extern "C" fn TIFFOpenExt(
 ///
 /// `name` and `mode` must be valid NUL-terminated C strings.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFFdOpen(
+pub unsafe extern "C-unwind" fn TIFFFdOpen(
     fd: c_int,
     name: *const c_char,
     mode: *const c_char,
@@ -458,33 +576,32 @@ pub unsafe extern "C" fn TIFFFdOpen(
 ///
 /// `name` and `mode` must be valid NUL-terminated C strings; `opts` if non-null must be valid.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFFdOpenExt(
+pub unsafe extern "C-unwind" fn TIFFFdOpenExt(
     fd: c_int,
     name: *const c_char,
     mode: *const c_char,
     opts: *mut CTiffOpenOptions,
 ) -> *mut TiffHandle {
-    ffi_guard_ptr(|| {
-        let fd_handle = (fd as isize) as ThandleT;
-        // SAFETY: All POSIX fd procs handle `fd < 0` safely and `open_client_internal` does not
-        // close `fd` if open fails.
-        unsafe {
-            open_client_internal(
-                name,
-                mode,
-                fd_handle,
-                fd,
-                Some(c_posix_read_proc),
-                Some(c_posix_write_proc),
-                Some(c_posix_seek_proc),
-                Some(c_posix_close_proc),
-                Some(c_posix_size_proc),
-                Some(c_dummy_map_proc),
-                Some(c_dummy_unmap_proc),
-                opts,
-            )
-        }
-    })
+    let fd_handle = (fd as isize) as ThandleT;
+    // SAFETY: All POSIX fd procs handle `fd < 0` safely and `open_client_internal` catches
+    // panics internally, dispatches diagnostics outside `catch_unwind`, and does not close `fd`
+    // if open fails.
+    unsafe {
+        open_client_internal(
+            name,
+            mode,
+            fd_handle,
+            fd,
+            Some(c_posix_read_proc),
+            Some(c_posix_write_proc),
+            Some(c_posix_seek_proc),
+            Some(c_posix_close_proc),
+            Some(c_posix_size_proc),
+            Some(c_dummy_map_proc),
+            Some(c_dummy_unmap_proc),
+            opts,
+        )
+    }
 }
 
 /// C ABI `TIFFClientOpen`: opens a callback-backed TIFF stream with default options.
@@ -494,7 +611,7 @@ pub unsafe extern "C" fn TIFFFdOpenExt(
 /// `name` and `mode` must be valid NUL-terminated C strings and callback pointers must uphold
 /// LibTIFF client I/O contracts.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFClientOpen(
+pub unsafe extern "C-unwind" fn TIFFClientOpen(
     name: *const c_char,
     mode: *const c_char,
     clientdata: ThandleT,
@@ -521,7 +638,7 @@ pub unsafe extern "C" fn TIFFClientOpen(
 ///
 /// `name`, `mode`, callback pointers, and optional `opts` must uphold LibTIFF contracts.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFClientOpenExt(
+pub unsafe extern "C-unwind" fn TIFFClientOpenExt(
     name: *const c_char,
     mode: *const c_char,
     clientdata: ThandleT,
@@ -534,40 +651,44 @@ pub unsafe extern "C" fn TIFFClientOpenExt(
     unmapproc: TIFFUnmapFileProc,
     opts: *mut CTiffOpenOptions,
 ) -> *mut TiffHandle {
-    ffi_guard_ptr(|| {
-        // SAFETY: Delegates to `open_client_internal` matching upstream `tif_fd = 0`.
-        unsafe {
-            open_client_internal(
-                name, mode, clientdata, 0, readproc, writeproc, seekproc, closeproc, sizeproc,
-                mapproc, unmapproc, opts,
-            )
-        }
-    })
+    // SAFETY: Delegates to `open_client_internal` matching upstream `tif_fd = 0`.
+    unsafe {
+        open_client_internal(
+            name, mode, clientdata, 0, readproc, writeproc, seekproc, closeproc, sizeproc,
+            mapproc, unmapproc, opts,
+        )
+    }
 }
 
 unsafe fn teardown_handle(tif: *mut TiffHandle, invoke_close: bool) {
     if tif.is_null() {
         return;
     }
+    let _drop_guard = DropBoxGuard(tif);
     // SAFETY: Caller passes exclusive ownership of `tif` for final destruction.
     let handle = unsafe { &*tif };
-    let mut pipe_opt = handle.pipe.borrow_mut().take();
-    if let Some(pipe) = pipe_opt.as_mut() {
-        if handle.raw_mode_int.get() != 0 {
-            if let Err(err) = pipe.flush() {
-                handle.emit_error("TIFFFlush", &err);
+    let flush_err = ffi_guard_val(None, || {
+        let mut pipe_opt = handle.pipe.try_borrow_mut().ok()?.take();
+        let mut err_out = None;
+        if let Some(pipe) = pipe_opt.as_mut() {
+            if handle.raw_mode_int.get() != 0 {
+                if let Err(err) = pipe.flush() {
+                    err_out = Some(err);
+                }
+            }
+            pipe.free_directory();
+            if !invoke_close {
+                if let Ok(doc) = pipe.doc_mut() {
+                    doc.cleanup_disarm();
+                }
             }
         }
-        pipe.free_directory();
-        if !invoke_close {
-            if let Ok(doc) = pipe.doc_mut() {
-                doc.cleanup_disarm();
-            }
-        }
+        drop(pipe_opt);
+        err_out
+    });
+    if let Some(err) = flush_err {
+        handle.emit_error("TIFFFlush", &err);
     }
-    drop(pipe_opt);
-    // SAFETY: Reclaims the heap allocation created in `open_client_internal`.
-    drop(unsafe { Box::from_raw(tif) });
 }
 
 /// C ABI `TIFFCleanup`: flushes writable streams and releases the handle WITHOUT invoking client
@@ -577,11 +698,10 @@ unsafe fn teardown_handle(tif: *mut TiffHandle, invoke_close: bool) {
 ///
 /// If non-null, `tif` must point to a live handle and must not be used after return.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFCleanup(tif: *mut TiffHandle) {
-    ffi_guard_void(|| {
-        // SAFETY: Teardown frees `tif` with `close` disarmed.
-        unsafe { teardown_handle(tif, false) };
-    });
+pub unsafe extern "C-unwind" fn TIFFCleanup(tif: *mut TiffHandle) {
+    // SAFETY: Teardown handles panics internally, frees `tif` with `close` disarmed, and runs
+    // diagnostics outside `catch_unwind`.
+    unsafe { teardown_handle(tif, false) };
 }
 
 /// C ABI `TIFFClose`: flushes writable streams, closes the underlying stream via `closeproc`/`fd`,
@@ -591,11 +711,10 @@ pub unsafe extern "C" fn TIFFCleanup(tif: *mut TiffHandle) {
 ///
 /// If non-null, `tif` must point to a live handle and must not be used after return.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFClose(tif: *mut TiffHandle) {
-    ffi_guard_void(|| {
-        // SAFETY: Teardown frees `tif` with `close` armed.
-        unsafe { teardown_handle(tif, true) };
-    });
+pub unsafe extern "C-unwind" fn TIFFClose(tif: *mut TiffHandle) {
+    // SAFETY: Teardown handles panics internally, frees `tif` with `close` armed, and runs
+    // diagnostics outside `catch_unwind`.
+    unsafe { teardown_handle(tif, true) };
 }
 
 /// C ABI `TIFFFlush`: flushes buffered pixel data, dirty directory metadata, and I/O buffers.
@@ -604,30 +723,23 @@ pub unsafe extern "C" fn TIFFClose(tif: *mut TiffHandle) {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFFlush(tif: *mut TiffHandle) -> c_int {
-    ffi_guard_int(|| {
-        // SAFETY: Null check precedes dereference.
-        let Some(handle) = (unsafe { handle_ref(tif) }) else {
-            return 0;
-        };
-        if handle.raw_mode_int.get() == 0 {
-            return 1;
-        }
-        let res = {
-            let mut pipe_ref = handle.pipe.borrow_mut();
-            let Some(pipe) = pipe_ref.as_mut() else {
-                return 0;
-            };
-            pipe.flush()
-        };
-        match res {
-            Ok(()) => 1,
-            Err(err) => {
-                handle.emit_error("TIFFFlush", &err);
-                0
+pub unsafe extern "C-unwind" fn TIFFFlush(tif: *mut TiffHandle) -> c_int {
+    // SAFETY: Null/validity contract upheld by caller; `ffi_guard_result` checks `tif.is_null()`.
+    unsafe {
+        ffi_guard_result(tif, "TIFFFlush", 0, |handle| {
+            if handle.raw_mode_int.get() == 0 {
+                return Ok(1);
             }
-        }
-    })
+            let mut pipe_ref = handle.borrow_pipe_mut("TIFFFlush")?;
+            let Some(pipe) = pipe_ref.as_mut() else {
+                return Ok(0);
+            };
+            pipe.flush()?;
+            drop(pipe_ref);
+            handle.invalidate_strile_caches();
+            Ok(1)
+        })
+    }
 }
 
 /// C ABI `TIFFFlushData`: flushes dirty scanline writes and calls codec `post_encode()`.
@@ -636,27 +748,20 @@ pub unsafe extern "C" fn TIFFFlush(tif: *mut TiffHandle) -> c_int {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFFlushData(tif: *mut TiffHandle) -> c_int {
-    ffi_guard_int(|| {
-        // SAFETY: Null check precedes dereference.
-        let Some(handle) = (unsafe { handle_ref(tif) }) else {
-            return 0;
-        };
-        let res = {
-            let mut pipe_ref = handle.pipe.borrow_mut();
+pub unsafe extern "C-unwind" fn TIFFFlushData(tif: *mut TiffHandle) -> c_int {
+    // SAFETY: Null/validity contract upheld by caller; `ffi_guard_result` checks `tif.is_null()`.
+    unsafe {
+        ffi_guard_result(tif, "TIFFFlushData", 0, |handle| {
+            let mut pipe_ref = handle.borrow_pipe_mut("TIFFFlushData")?;
             let Some(pipe) = pipe_ref.as_mut() else {
-                return 0;
+                return Ok(0);
             };
-            pipe.flush_data()
-        };
-        match res {
-            Ok(()) => 1,
-            Err(err) => {
-                handle.emit_error("TIFFFlushData", &err);
-                0
-            }
-        }
-    })
+            pipe.flush_data()?;
+            drop(pipe_ref);
+            handle.invalidate_strile_caches();
+            Ok(1)
+        })
+    }
 }
 
 /// C ABI `TIFFSetWriteOffset`: overrides the next strile/data write offset cursor.
@@ -665,16 +770,17 @@ pub unsafe extern "C" fn TIFFFlushData(tif: *mut TiffHandle) -> c_int {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSetWriteOffset(tif: *mut TiffHandle, off: ToffT) {
+pub unsafe extern "C-unwind" fn TIFFSetWriteOffset(tif: *mut TiffHandle, off: ToffT) {
     ffi_guard_void(|| {
         // SAFETY: Null check precedes dereference.
         let Some(handle) = (unsafe { handle_ref(tif) }) else {
             return;
         };
-        let mut pipe_ref = handle.pipe.borrow_mut();
-        if let Some(pipe) = pipe_ref.as_mut() {
-            if let Ok(doc) = pipe.doc_mut() {
-                doc.set_write_offset(off);
+        if let Ok(mut pipe_ref) = handle.pipe.try_borrow_mut() {
+            if let Some(pipe) = pipe_ref.as_mut() {
+                if let Ok(doc) = pipe.doc_mut() {
+                    doc.set_write_offset(off);
+                }
             }
         }
     });
@@ -690,7 +796,7 @@ pub unsafe extern "C" fn TIFFSetWriteOffset(tif: *mut TiffHandle, off: ToffT) {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFFileName(tif: *mut TiffHandle) -> *const c_char {
+pub unsafe extern "C-unwind" fn TIFFFileName(tif: *mut TiffHandle) -> *const c_char {
     ffi_guard_const_ptr(|| {
         // SAFETY: Null check precedes dereference.
         let Some(handle) = (unsafe { handle_ref(tif) }) else {
@@ -707,7 +813,7 @@ pub unsafe extern "C" fn TIFFFileName(tif: *mut TiffHandle) -> *const c_char {
 /// `tif` must be a valid [`TiffHandle`] (or null) and `name` must be a valid NUL-terminated C
 /// string (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSetFileName(
+pub unsafe extern "C-unwind" fn TIFFSetFileName(
     tif: *mut TiffHandle,
     name: *const c_char,
 ) -> *const c_char {
@@ -739,7 +845,7 @@ pub unsafe extern "C" fn TIFFSetFileName(
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null, returning `-1`).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFFileno(tif: *mut TiffHandle) -> c_int {
+pub unsafe extern "C-unwind" fn TIFFFileno(tif: *mut TiffHandle) -> c_int {
     ffi_guard_val(-1, || {
         // SAFETY: Null check precedes dereference.
         let Some(handle) = (unsafe { handle_ref(tif) }) else {
@@ -755,7 +861,7 @@ pub unsafe extern "C" fn TIFFFileno(tif: *mut TiffHandle) -> c_int {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSetFileno(tif: *mut TiffHandle, fd: c_int) -> c_int {
+pub unsafe extern "C-unwind" fn TIFFSetFileno(tif: *mut TiffHandle, fd: c_int) -> c_int {
     ffi_guard_val(-1, || {
         // SAFETY: Null check precedes dereference.
         let Some(handle) = (unsafe { handle_ref(tif) }) else {
@@ -771,7 +877,7 @@ pub unsafe extern "C" fn TIFFSetFileno(tif: *mut TiffHandle, fd: c_int) -> c_int
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFClientdata(tif: *mut TiffHandle) -> ThandleT {
+pub unsafe extern "C-unwind" fn TIFFClientdata(tif: *mut TiffHandle) -> ThandleT {
     ffi_guard_ptr(|| {
         // SAFETY: Null check precedes dereference.
         let Some(handle) = (unsafe { handle_ref(tif) }) else {
@@ -787,7 +893,7 @@ pub unsafe extern "C" fn TIFFClientdata(tif: *mut TiffHandle) -> ThandleT {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSetClientdata(
+pub unsafe extern "C-unwind" fn TIFFSetClientdata(
     tif: *mut TiffHandle,
     newvalue: ThandleT,
 ) -> ThandleT {
@@ -815,7 +921,7 @@ pub unsafe extern "C" fn TIFFSetClientdata(
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null) and `name` to a valid C string (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFGetClientInfo(
+pub unsafe extern "C-unwind" fn TIFFGetClientInfo(
     tif: *mut TiffHandle,
     name: *const c_char,
 ) -> *mut c_void {
@@ -838,7 +944,7 @@ pub unsafe extern "C" fn TIFFGetClientInfo(
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null) and `name` to a valid C string (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSetClientInfo(
+pub unsafe extern "C-unwind" fn TIFFSetClientInfo(
     tif: *mut TiffHandle,
     data: *mut c_void,
     name: *const c_char,
@@ -862,7 +968,7 @@ pub unsafe extern "C" fn TIFFSetClientInfo(
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFGetMode(tif: *mut TiffHandle) -> c_int {
+pub unsafe extern "C-unwind" fn TIFFGetMode(tif: *mut TiffHandle) -> c_int {
     ffi_guard_val(-1, || {
         // SAFETY: Null check precedes dereference.
         let Some(handle) = (unsafe { handle_ref(tif) }) else {
@@ -878,7 +984,7 @@ pub unsafe extern "C" fn TIFFGetMode(tif: *mut TiffHandle) -> c_int {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSetMode(tif: *mut TiffHandle, mode: c_int) -> c_int {
+pub unsafe extern "C-unwind" fn TIFFSetMode(tif: *mut TiffHandle, mode: c_int) -> c_int {
     ffi_guard_val(-1, || {
         // SAFETY: Null check precedes dereference.
         let Some(handle) = (unsafe { handle_ref(tif) }) else {
@@ -894,7 +1000,7 @@ pub unsafe extern "C" fn TIFFSetMode(tif: *mut TiffHandle, mode: c_int) -> c_int
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFGetReadProc(tif: *mut TiffHandle) -> TIFFReadWriteProc {
+pub unsafe extern "C-unwind" fn TIFFGetReadProc(tif: *mut TiffHandle) -> TIFFReadWriteProc {
     ffi_guard_val(None, || {
         // SAFETY: Null check precedes dereference.
         unsafe { handle_ref(tif) }.and_then(|h| h.procs.get().read_proc)
@@ -907,7 +1013,7 @@ pub unsafe extern "C" fn TIFFGetReadProc(tif: *mut TiffHandle) -> TIFFReadWriteP
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFGetWriteProc(tif: *mut TiffHandle) -> TIFFReadWriteProc {
+pub unsafe extern "C-unwind" fn TIFFGetWriteProc(tif: *mut TiffHandle) -> TIFFReadWriteProc {
     ffi_guard_val(None, || {
         // SAFETY: Null check precedes dereference.
         unsafe { handle_ref(tif) }.and_then(|h| h.procs.get().write_proc)
@@ -920,7 +1026,7 @@ pub unsafe extern "C" fn TIFFGetWriteProc(tif: *mut TiffHandle) -> TIFFReadWrite
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFGetSeekProc(tif: *mut TiffHandle) -> TIFFSeekProc {
+pub unsafe extern "C-unwind" fn TIFFGetSeekProc(tif: *mut TiffHandle) -> TIFFSeekProc {
     ffi_guard_val(None, || {
         // SAFETY: Null check precedes dereference.
         unsafe { handle_ref(tif) }.and_then(|h| h.procs.get().seek_proc)
@@ -933,7 +1039,7 @@ pub unsafe extern "C" fn TIFFGetSeekProc(tif: *mut TiffHandle) -> TIFFSeekProc {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFGetCloseProc(tif: *mut TiffHandle) -> TIFFCloseProc {
+pub unsafe extern "C-unwind" fn TIFFGetCloseProc(tif: *mut TiffHandle) -> TIFFCloseProc {
     ffi_guard_val(None, || {
         // SAFETY: Null check precedes dereference.
         unsafe { handle_ref(tif) }.and_then(|h| h.procs.get().close_proc)
@@ -946,7 +1052,7 @@ pub unsafe extern "C" fn TIFFGetCloseProc(tif: *mut TiffHandle) -> TIFFCloseProc
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFGetSizeProc(tif: *mut TiffHandle) -> TIFFSizeProc {
+pub unsafe extern "C-unwind" fn TIFFGetSizeProc(tif: *mut TiffHandle) -> TIFFSizeProc {
     ffi_guard_val(None, || {
         // SAFETY: Null check precedes dereference.
         unsafe { handle_ref(tif) }.and_then(|h| h.procs.get().size_proc)
@@ -959,7 +1065,7 @@ pub unsafe extern "C" fn TIFFGetSizeProc(tif: *mut TiffHandle) -> TIFFSizeProc {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFGetMapFileProc(tif: *mut TiffHandle) -> TIFFMapFileProc {
+pub unsafe extern "C-unwind" fn TIFFGetMapFileProc(tif: *mut TiffHandle) -> TIFFMapFileProc {
     ffi_guard_val(None, || {
         // SAFETY: Null check precedes dereference.
         unsafe { handle_ref(tif) }.and_then(|h| h.procs.get().map_proc)
@@ -972,7 +1078,7 @@ pub unsafe extern "C" fn TIFFGetMapFileProc(tif: *mut TiffHandle) -> TIFFMapFile
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFGetUnmapFileProc(tif: *mut TiffHandle) -> TIFFUnmapFileProc {
+pub unsafe extern "C-unwind" fn TIFFGetUnmapFileProc(tif: *mut TiffHandle) -> TIFFUnmapFileProc {
     ffi_guard_val(None, || {
         // SAFETY: Null check precedes dereference.
         unsafe { handle_ref(tif) }.and_then(|h| h.procs.get().unmap_proc)
@@ -989,11 +1095,26 @@ unsafe fn query_doc_flag(tif: *mut TiffHandle, f: fn(&TiffDocument) -> bool) -> 
         let Some(handle) = (unsafe { handle_ref(tif) }) else {
             return 0;
         };
-        let pipe_ref = handle.pipe.borrow();
+        let Ok(pipe_ref) = handle.pipe.try_borrow() else {
+            return 0;
+        };
         let Some(pipe) = pipe_ref.as_ref() else {
             return 0;
         };
         c_int::from(f(pipe.doc()))
+    })
+}
+
+unsafe fn read_cached_doc_flag(tif: *mut TiffHandle, get: fn(&TiffHandle) -> bool) -> c_int {
+    ffi_guard_int(|| {
+        // SAFETY: Null check precedes dereference.
+        let Some(handle) = (unsafe { handle_ref(tif) }) else {
+            return 0;
+        };
+        if handle.pipe.try_borrow().is_ok_and(|p| p.is_none()) {
+            return 0;
+        }
+        c_int::from(get(handle))
     })
 }
 
@@ -1003,9 +1124,9 @@ unsafe fn query_doc_flag(tif: *mut TiffHandle, f: fn(&TiffDocument) -> bool) -> 
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFIsTiled(tif: *mut TiffHandle) -> c_int {
-    // SAFETY: Validated inside `query_doc_flag`.
-    unsafe { query_doc_flag(tif, TiffDocument::is_tiled) }
+pub unsafe extern "C-unwind" fn TIFFIsTiled(tif: *mut TiffHandle) -> c_int {
+    // SAFETY: Validated inside `read_cached_doc_flag`.
+    unsafe { read_cached_doc_flag(tif, |h| h.is_tiled.get()) }
 }
 
 /// C ABI `TIFFIsByteSwapped`: returns `1` if stream byte order differs from host endianness.
@@ -1014,9 +1135,9 @@ pub unsafe extern "C" fn TIFFIsTiled(tif: *mut TiffHandle) -> c_int {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFIsByteSwapped(tif: *mut TiffHandle) -> c_int {
-    // SAFETY: Validated inside `query_doc_flag`.
-    unsafe { query_doc_flag(tif, TiffDocument::is_byte_swapped) }
+pub unsafe extern "C-unwind" fn TIFFIsByteSwapped(tif: *mut TiffHandle) -> c_int {
+    // SAFETY: Validated inside `read_cached_doc_flag`.
+    unsafe { read_cached_doc_flag(tif, |h| h.is_byte_swapped.get()) }
 }
 
 /// C ABI `TIFFIsUpSampled`: returns `1` if the active codec upsamples chroma data.
@@ -1025,7 +1146,7 @@ pub unsafe extern "C" fn TIFFIsByteSwapped(tif: *mut TiffHandle) -> c_int {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFIsUpSampled(tif: *mut TiffHandle) -> c_int {
+pub unsafe extern "C-unwind" fn TIFFIsUpSampled(tif: *mut TiffHandle) -> c_int {
     // SAFETY: Validated inside `query_doc_flag`.
     unsafe { query_doc_flag(tif, TiffDocument::is_upsampled) }
 }
@@ -1036,7 +1157,7 @@ pub unsafe extern "C" fn TIFFIsUpSampled(tif: *mut TiffHandle) -> c_int {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFIsMSB2LSB(tif: *mut TiffHandle) -> c_int {
+pub unsafe extern "C-unwind" fn TIFFIsMSB2LSB(tif: *mut TiffHandle) -> c_int {
     // SAFETY: Validated inside `query_doc_flag`.
     unsafe { query_doc_flag(tif, TiffDocument::is_msb2lsb) }
 }
@@ -1047,9 +1168,9 @@ pub unsafe extern "C" fn TIFFIsMSB2LSB(tif: *mut TiffHandle) -> c_int {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFIsBigEndian(tif: *mut TiffHandle) -> c_int {
-    // SAFETY: Validated inside `query_doc_flag`.
-    unsafe { query_doc_flag(tif, TiffDocument::is_big_endian) }
+pub unsafe extern "C-unwind" fn TIFFIsBigEndian(tif: *mut TiffHandle) -> c_int {
+    // SAFETY: Validated inside `read_cached_doc_flag`.
+    unsafe { read_cached_doc_flag(tif, |h| h.is_big_endian.get()) }
 }
 
 /// C ABI `TIFFIsBigTIFF`: returns `1` if container uses BigTIFF 64-bit offsets.
@@ -1058,9 +1179,9 @@ pub unsafe extern "C" fn TIFFIsBigEndian(tif: *mut TiffHandle) -> c_int {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFIsBigTIFF(tif: *mut TiffHandle) -> c_int {
-    // SAFETY: Validated inside `query_doc_flag`.
-    unsafe { query_doc_flag(tif, TiffDocument::is_big_tiff) }
+pub unsafe extern "C-unwind" fn TIFFIsBigTIFF(tif: *mut TiffHandle) -> c_int {
+    // SAFETY: Validated inside `read_cached_doc_flag`.
+    unsafe { read_cached_doc_flag(tif, |h| h.is_big_tiff.get()) }
 }
 
 /// C ABI `TIFFCurrentRow`: returns the current scanline row cursor.
@@ -1069,7 +1190,7 @@ pub unsafe extern "C" fn TIFFIsBigTIFF(tif: *mut TiffHandle) -> c_int {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFCurrentRow(tif: *mut TiffHandle) -> u32 {
+pub unsafe extern "C-unwind" fn TIFFCurrentRow(tif: *mut TiffHandle) -> u32 {
     ffi_guard_val(u32::MAX, || {
         // SAFETY: Null check precedes dereference.
         unsafe { handle_ref(tif) }.map_or(u32::MAX, |h| h.cur_row.get())
@@ -1082,7 +1203,7 @@ pub unsafe extern "C" fn TIFFCurrentRow(tif: *mut TiffHandle) -> u32 {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFCurrentStrip(tif: *mut TiffHandle) -> u32 {
+pub unsafe extern "C-unwind" fn TIFFCurrentStrip(tif: *mut TiffHandle) -> u32 {
     ffi_guard_val(u32::MAX, || {
         // SAFETY: Null check precedes dereference.
         unsafe { handle_ref(tif) }.map_or(u32::MAX, |h| h.cur_strip.get())
@@ -1095,7 +1216,7 @@ pub unsafe extern "C" fn TIFFCurrentStrip(tif: *mut TiffHandle) -> u32 {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFCurrentTile(tif: *mut TiffHandle) -> u32 {
+pub unsafe extern "C-unwind" fn TIFFCurrentTile(tif: *mut TiffHandle) -> u32 {
     ffi_guard_val(u32::MAX, || {
         // SAFETY: Null check precedes dereference.
         unsafe { handle_ref(tif) }.map_or(u32::MAX, |h| h.cur_tile.get())
@@ -1108,41 +1229,40 @@ pub unsafe extern "C" fn TIFFCurrentTile(tif: *mut TiffHandle) -> u32 {
 
 unsafe fn with_pipe_u64(
     tif: *mut TiffHandle,
-    module: &str,
+    module: &'static str,
     f: &mut dyn FnMut(&TiffPipeline) -> TiffResult<u64>,
 ) -> u64 {
-    ffi_guard_val(0, || {
-        // SAFETY: Null check precedes dereference.
-        let Some(handle) = (unsafe { handle_ref(tif) }) else {
-            return 0;
-        };
-        let pipe_ref = handle.pipe.borrow();
-        let Some(pipe) = pipe_ref.as_ref() else {
-            return 0;
-        };
-        match f(pipe) {
-            Ok(v) => v,
-            Err(err) => {
-                handle.emit_error(module, &err);
-                0
-            }
-        }
-    })
+    // SAFETY: Null/validity contract upheld by caller; `ffi_guard_result` checks `tif.is_null()`.
+    unsafe {
+        ffi_guard_result(tif, module, 0, |handle| {
+            let pipe_ref = handle.borrow_pipe(module)?;
+            let Some(pipe) = pipe_ref.as_ref() else {
+                return Ok(0);
+            };
+            f(pipe)
+        })
+    }
 }
 
-unsafe fn size64_to_ssize(tif: *mut TiffHandle, module: &str, val: u64) -> TmsizeT {
-    if val == 0 {
-        return 0;
-    }
-    match cast_u64_to_ssize(val, module) {
-        Ok(s) => s,
-        Err(err) => {
-            // SAFETY: Null check precedes dereference.
-            if let Some(handle) = unsafe { handle_ref(tif) } {
-                handle.emit_error(module, &err);
+unsafe fn with_pipe_ssize(
+    tif: *mut TiffHandle,
+    module: &'static str,
+    f: &mut dyn FnMut(&TiffPipeline) -> TiffResult<u64>,
+) -> TmsizeT {
+    // SAFETY: Null/validity contract upheld by caller; `ffi_guard_result` checks `tif.is_null()`.
+    unsafe {
+        ffi_guard_result(tif, module, 0, |handle| {
+            let pipe_ref = handle.borrow_pipe(module)?;
+            let Some(pipe) = pipe_ref.as_ref() else {
+                return Ok(0);
+            };
+            let val = f(pipe)?;
+            if val == 0 {
+                Ok(0)
+            } else {
+                cast_u64_to_ssize(val, module)
             }
-            0
-        }
+        })
     }
 }
 
@@ -1199,7 +1319,7 @@ fn pipe_vtile_size64(pipe: &TiffPipeline, nrows: u32, module: &str) -> TiffResul
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFScanlineSize64(tif: *mut TiffHandle) -> u64 {
+pub unsafe extern "C-unwind" fn TIFFScanlineSize64(tif: *mut TiffHandle) -> u64 {
     // SAFETY: Validated inside `with_pipe_u64`.
     unsafe { with_pipe_u64(tif, "TIFFScanlineSize64", &mut |p| p.scanline_size64()) }
 }
@@ -1210,13 +1330,9 @@ pub unsafe extern "C" fn TIFFScanlineSize64(tif: *mut TiffHandle) -> u64 {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFScanlineSize(tif: *mut TiffHandle) -> TmsizeT {
-    ffi_guard_val(0, || {
-        // SAFETY: Validated inside `TIFFScanlineSize64`.
-        let sz = unsafe { TIFFScanlineSize64(tif) };
-        // SAFETY: Null check inside `size64_to_ssize`.
-        unsafe { size64_to_ssize(tif, "TIFFScanlineSize", sz) }
-    })
+pub unsafe extern "C-unwind" fn TIFFScanlineSize(tif: *mut TiffHandle) -> TmsizeT {
+    // SAFETY: Validated inside `with_pipe_ssize`.
+    unsafe { with_pipe_ssize(tif, "TIFFScanlineSize", &mut |p| p.scanline_size64()) }
 }
 
 /// C ABI `TIFFRasterScanlineSize64`: returns un-upsampled raster scanline bytes.
@@ -1225,7 +1341,7 @@ pub unsafe extern "C" fn TIFFScanlineSize(tif: *mut TiffHandle) -> TmsizeT {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFRasterScanlineSize64(tif: *mut TiffHandle) -> u64 {
+pub unsafe extern "C-unwind" fn TIFFRasterScanlineSize64(tif: *mut TiffHandle) -> u64 {
     // SAFETY: Validated inside `with_pipe_u64`.
     unsafe {
         with_pipe_u64(tif, "TIFFRasterScanlineSize64", &mut |p| {
@@ -1240,13 +1356,13 @@ pub unsafe extern "C" fn TIFFRasterScanlineSize64(tif: *mut TiffHandle) -> u64 {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFRasterScanlineSize(tif: *mut TiffHandle) -> TmsizeT {
-    ffi_guard_val(0, || {
-        // SAFETY: Validated inside `TIFFRasterScanlineSize64`.
-        let sz = unsafe { TIFFRasterScanlineSize64(tif) };
-        // SAFETY: Null check inside `size64_to_ssize`.
-        unsafe { size64_to_ssize(tif, "TIFFRasterScanlineSize", sz) }
-    })
+pub unsafe extern "C-unwind" fn TIFFRasterScanlineSize(tif: *mut TiffHandle) -> TmsizeT {
+    // SAFETY: Validated inside `with_pipe_ssize`.
+    unsafe {
+        with_pipe_ssize(tif, "TIFFRasterScanlineSize", &mut |p| {
+            p.doc().geometry().and_then(|g| g.raster_scanline_size64())
+        })
+    }
 }
 
 /// C ABI `TIFFStripSize64`: returns nominal decoded strip byte size.
@@ -1255,7 +1371,7 @@ pub unsafe extern "C" fn TIFFRasterScanlineSize(tif: *mut TiffHandle) -> TmsizeT
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFStripSize64(tif: *mut TiffHandle) -> u64 {
+pub unsafe extern "C-unwind" fn TIFFStripSize64(tif: *mut TiffHandle) -> u64 {
     // SAFETY: Validated inside `with_pipe_u64`.
     unsafe { with_pipe_u64(tif, "TIFFStripSize64", &mut |p| p.strip_size64()) }
 }
@@ -1266,13 +1382,9 @@ pub unsafe extern "C" fn TIFFStripSize64(tif: *mut TiffHandle) -> u64 {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFStripSize(tif: *mut TiffHandle) -> TmsizeT {
-    ffi_guard_val(0, || {
-        // SAFETY: Validated inside `TIFFStripSize64`.
-        let sz = unsafe { TIFFStripSize64(tif) };
-        // SAFETY: Null check inside `size64_to_ssize`.
-        unsafe { size64_to_ssize(tif, "TIFFStripSize", sz) }
-    })
+pub unsafe extern "C-unwind" fn TIFFStripSize(tif: *mut TiffHandle) -> TmsizeT {
+    // SAFETY: Validated inside `with_pipe_ssize`.
+    unsafe { with_pipe_ssize(tif, "TIFFStripSize", &mut |p| p.strip_size64()) }
 }
 
 /// C ABI `TIFFVStripSize64`: returns byte size of a strip containing `nrows` rows.
@@ -1281,7 +1393,7 @@ pub unsafe extern "C" fn TIFFStripSize(tif: *mut TiffHandle) -> TmsizeT {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFVStripSize64(tif: *mut TiffHandle, nrows: u32) -> u64 {
+pub unsafe extern "C-unwind" fn TIFFVStripSize64(tif: *mut TiffHandle, nrows: u32) -> u64 {
     // SAFETY: Validated inside `with_pipe_u64`.
     unsafe {
         with_pipe_u64(tif, "TIFFVStripSize64", &mut |p| {
@@ -1296,13 +1408,13 @@ pub unsafe extern "C" fn TIFFVStripSize64(tif: *mut TiffHandle, nrows: u32) -> u
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFVStripSize(tif: *mut TiffHandle, nrows: u32) -> TmsizeT {
-    ffi_guard_val(0, || {
-        // SAFETY: Validated inside `TIFFVStripSize64`.
-        let sz = unsafe { TIFFVStripSize64(tif, nrows) };
-        // SAFETY: Null check inside `size64_to_ssize`.
-        unsafe { size64_to_ssize(tif, "TIFFVStripSize", sz) }
-    })
+pub unsafe extern "C-unwind" fn TIFFVStripSize(tif: *mut TiffHandle, nrows: u32) -> TmsizeT {
+    // SAFETY: Validated inside `with_pipe_ssize`.
+    unsafe {
+        with_pipe_ssize(tif, "TIFFVStripSize", &mut |p| {
+            pipe_vstrip_size64(p, nrows, "TIFFVStripSize")
+        })
+    }
 }
 
 /// C ABI `TIFFRawStripSize64`: returns stored byte count for `strip`, or `u64::MAX` on error/zero.
@@ -1311,36 +1423,36 @@ pub unsafe extern "C" fn TIFFVStripSize(tif: *mut TiffHandle, nrows: u32) -> Tms
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFRawStripSize64(tif: *mut TiffHandle, strip: u32) -> u64 {
-    ffi_guard_val(u64::MAX, || {
-        // SAFETY: Null check precedes dereference.
-        let Some(handle) = (unsafe { handle_ref(tif) }) else {
-            return u64::MAX;
-        };
-        let res = {
-            let mut pipe_ref = handle.pipe.borrow_mut();
-            let Some(pipe) = pipe_ref.as_mut() else {
-                return u64::MAX;
+pub unsafe extern "C-unwind" fn TIFFRawStripSize64(tif: *mut TiffHandle, strip: u32) -> u64 {
+    // SAFETY: Null check precedes dereference.
+    let handle = unsafe { handle_ref(tif) };
+    // SAFETY: Dispatches diagnostics outside `catch_unwind`.
+    unsafe {
+        io_guard_outcome(handle, "TIFFRawStripSize64", u64::MAX, || {
+            let Some(handle) = handle else {
+                return IoOutcome::Ok(u64::MAX);
             };
-            pipe.doc_mut()
+            let mut pipe_ref = match handle.borrow_pipe_mut("TIFFRawStripSize64") {
+                Ok(g) => g,
+                Err(err) => return IoOutcome::Err(err),
+            };
+            let Some(pipe) = pipe_ref.as_mut() else {
+                return IoOutcome::Ok(u64::MAX);
+            };
+            match pipe
+                .doc_mut()
                 .and_then(|doc| doc.get_strile_byte_count_with_err(strip))
-        };
-        match res {
-            Ok(0) => {
-                handle.emit_diag(&Diagnostic::error(
+            {
+                Ok(0) => IoOutcome::Diag(Diagnostic::error(
                     "TIFFRawStripSize64",
                     "%lu: Invalid strip byte count, strip %lu",
                     vec![DiagArg::U64(0), DiagArg::U32(strip)],
-                ));
-                u64::MAX
+                )),
+                Ok(cnt) => IoOutcome::Ok(cnt),
+                Err(err) => IoOutcome::Err(err),
             }
-            Ok(cnt) => cnt,
-            Err(err) => {
-                handle.emit_error("TIFFRawStripSize64", &err);
-                u64::MAX
-            }
-        }
-    })
+        })
+    }
 }
 
 /// C ABI `TIFFRawStripSize`: returns `tmsize_t` raw strip byte count, `-1` on invalid count, `0` on
@@ -1350,16 +1462,18 @@ pub unsafe extern "C" fn TIFFRawStripSize64(tif: *mut TiffHandle, strip: u32) ->
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFRawStripSize(tif: *mut TiffHandle, strip: u32) -> TmsizeT {
-    ffi_guard_val(-1, || {
-        // SAFETY: Validated inside `TIFFRawStripSize64`.
-        let m = unsafe { TIFFRawStripSize64(tif, strip) };
-        if m == u64::MAX {
-            return -1;
-        }
-        // SAFETY: Null check inside `size64_to_ssize`.
-        unsafe { size64_to_ssize(tif, "TIFFRawStripSize", m) }
-    })
+pub unsafe extern "C-unwind" fn TIFFRawStripSize(tif: *mut TiffHandle, strip: u32) -> TmsizeT {
+    // SAFETY: Validated inside `TIFFRawStripSize64`.
+    let m = unsafe { TIFFRawStripSize64(tif, strip) };
+    if m == u64::MAX {
+        return -1;
+    }
+    // SAFETY: Null/validity contract upheld by caller; `ffi_guard_result` checks `tif.is_null()`.
+    unsafe {
+        ffi_guard_result(tif, "TIFFRawStripSize", 0, |_| {
+            cast_u64_to_ssize(m, "TIFFRawStripSize")
+        })
+    }
 }
 
 /// C ABI `TIFFTileRowSize64`: returns byte size of one row within a tile.
@@ -1368,7 +1482,7 @@ pub unsafe extern "C" fn TIFFRawStripSize(tif: *mut TiffHandle, strip: u32) -> T
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFTileRowSize64(tif: *mut TiffHandle) -> u64 {
+pub unsafe extern "C-unwind" fn TIFFTileRowSize64(tif: *mut TiffHandle) -> u64 {
     // SAFETY: Validated inside `with_pipe_u64`.
     unsafe { with_pipe_u64(tif, "TIFFTileRowSize64", &mut pipe_tile_row_size64) }
 }
@@ -1379,13 +1493,9 @@ pub unsafe extern "C" fn TIFFTileRowSize64(tif: *mut TiffHandle) -> u64 {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFTileRowSize(tif: *mut TiffHandle) -> TmsizeT {
-    ffi_guard_val(0, || {
-        // SAFETY: Validated inside `TIFFTileRowSize64`.
-        let sz = unsafe { TIFFTileRowSize64(tif) };
-        // SAFETY: Null check inside `size64_to_ssize`.
-        unsafe { size64_to_ssize(tif, "TIFFTileRowSize", sz) }
-    })
+pub unsafe extern "C-unwind" fn TIFFTileRowSize(tif: *mut TiffHandle) -> TmsizeT {
+    // SAFETY: Validated inside `with_pipe_ssize`.
+    unsafe { with_pipe_ssize(tif, "TIFFTileRowSize", &mut pipe_tile_row_size64) }
 }
 
 /// C ABI `TIFFTileSize64`: returns full decoded tile byte size.
@@ -1394,7 +1504,7 @@ pub unsafe extern "C" fn TIFFTileRowSize(tif: *mut TiffHandle) -> TmsizeT {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFTileSize64(tif: *mut TiffHandle) -> u64 {
+pub unsafe extern "C-unwind" fn TIFFTileSize64(tif: *mut TiffHandle) -> u64 {
     // SAFETY: Validated inside `with_pipe_u64`.
     unsafe { with_pipe_u64(tif, "TIFFTileSize64", &mut |p| p.tile_size64()) }
 }
@@ -1405,13 +1515,9 @@ pub unsafe extern "C" fn TIFFTileSize64(tif: *mut TiffHandle) -> u64 {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFTileSize(tif: *mut TiffHandle) -> TmsizeT {
-    ffi_guard_val(0, || {
-        // SAFETY: Validated inside `TIFFTileSize64`.
-        let sz = unsafe { TIFFTileSize64(tif) };
-        // SAFETY: Null check inside `size64_to_ssize`.
-        unsafe { size64_to_ssize(tif, "TIFFTileSize", sz) }
-    })
+pub unsafe extern "C-unwind" fn TIFFTileSize(tif: *mut TiffHandle) -> TmsizeT {
+    // SAFETY: Validated inside `with_pipe_ssize`.
+    unsafe { with_pipe_ssize(tif, "TIFFTileSize", &mut |p| p.tile_size64()) }
 }
 
 /// C ABI `TIFFVTileSize64`: returns byte size of `nrows` rows within a tile.
@@ -1420,7 +1526,7 @@ pub unsafe extern "C" fn TIFFTileSize(tif: *mut TiffHandle) -> TmsizeT {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFVTileSize64(tif: *mut TiffHandle, nrows: u32) -> u64 {
+pub unsafe extern "C-unwind" fn TIFFVTileSize64(tif: *mut TiffHandle, nrows: u32) -> u64 {
     // SAFETY: Validated inside `with_pipe_u64`.
     unsafe {
         with_pipe_u64(tif, "TIFFVTileSize64", &mut |p| {
@@ -1435,37 +1541,30 @@ pub unsafe extern "C" fn TIFFVTileSize64(tif: *mut TiffHandle, nrows: u32) -> u6
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFVTileSize(tif: *mut TiffHandle, nrows: u32) -> TmsizeT {
-    ffi_guard_val(0, || {
-        // SAFETY: Validated inside `TIFFVTileSize64`.
-        let sz = unsafe { TIFFVTileSize64(tif, nrows) };
-        // SAFETY: Null check inside `size64_to_ssize`.
-        unsafe { size64_to_ssize(tif, "TIFFVTileSize", sz) }
-    })
+pub unsafe extern "C-unwind" fn TIFFVTileSize(tif: *mut TiffHandle, nrows: u32) -> TmsizeT {
+    // SAFETY: Validated inside `with_pipe_ssize`.
+    unsafe {
+        with_pipe_ssize(tif, "TIFFVTileSize", &mut |p| {
+            pipe_vtile_size64(p, nrows, "TIFFVTileSize")
+        })
+    }
 }
 
 unsafe fn geometry_u32_op(
     tif: *mut TiffHandle,
-    module: &str,
+    module: &'static str,
     f: &mut dyn FnMut(&TiffPipeline) -> TiffResult<u32>,
 ) -> u32 {
-    ffi_guard_val(0, || {
-        // SAFETY: Null check precedes dereference.
-        let Some(handle) = (unsafe { handle_ref(tif) }) else {
-            return 0;
-        };
-        let pipe_ref = handle.pipe.borrow();
-        let Some(pipe) = pipe_ref.as_ref() else {
-            return 0;
-        };
-        match f(pipe) {
-            Ok(v) => v,
-            Err(err) => {
-                handle.emit_error(module, &err);
-                0
-            }
-        }
-    })
+    // SAFETY: Null/validity contract upheld by caller; `ffi_guard_result` checks `tif.is_null()`.
+    unsafe {
+        ffi_guard_result(tif, module, 0, |handle| {
+            let pipe_ref = handle.borrow_pipe(module)?;
+            let Some(pipe) = pipe_ref.as_ref() else {
+                return Ok(0);
+            };
+            f(pipe)
+        })
+    }
 }
 
 /// C ABI `TIFFDefaultStripSize`: returns default `RowsPerStrip` targeting ~8 KiB strips.
@@ -1474,7 +1573,7 @@ unsafe fn geometry_u32_op(
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFDefaultStripSize(tif: *mut TiffHandle, request: u32) -> u32 {
+pub unsafe extern "C-unwind" fn TIFFDefaultStripSize(tif: *mut TiffHandle, request: u32) -> u32 {
     // SAFETY: Validated inside `geometry_u32_op`.
     unsafe {
         geometry_u32_op(tif, "TIFFDefaultStripSize", &mut |p| {
@@ -1489,36 +1588,30 @@ pub unsafe extern "C" fn TIFFDefaultStripSize(tif: *mut TiffHandle, request: u32
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null); non-null `tw` and `th` must be writable.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFDefaultTileSize(
+pub unsafe extern "C-unwind" fn TIFFDefaultTileSize(
     tif: *mut TiffHandle,
     tw: *mut u32,
     th: *mut u32,
 ) {
-    ffi_guard_void(|| {
-        if tw.is_null() || th.is_null() {
-            return;
-        }
-        // SAFETY: Null check precedes dereference.
-        let Some(handle) = (unsafe { handle_ref(tif) }) else {
-            return;
-        };
-        let pipe_ref = handle.pipe.borrow();
-        let Some(pipe) = pipe_ref.as_ref() else {
-            return;
-        };
-        // SAFETY: Caller guarantees `tw` and `th` point to valid readable/writable `u32` values.
-        let (in_w, in_h) = unsafe { (*tw, *th) };
-        match pipe.default_tile_size(in_w, in_h) {
-            Ok((out_w, out_h)) => {
-                // SAFETY: Caller guarantees `tw` and `th` are writable.
-                unsafe {
-                    *tw = out_w;
-                    *th = out_h;
-                }
-            }
-            Err(err) => handle.emit_error("TIFFDefaultTileSize", &err),
-        }
-    });
+    if tw.is_null() || th.is_null() {
+        return;
+    }
+    // SAFETY: Null/validity contract upheld by caller; `ffi_guard_result` checks `tif.is_null()`.
+    unsafe {
+        ffi_guard_result(tif, "TIFFDefaultTileSize", (), |handle| {
+            let pipe_ref = handle.borrow_pipe("TIFFDefaultTileSize")?;
+            let Some(pipe) = pipe_ref.as_ref() else {
+                return Ok(());
+            };
+            // SAFETY: Caller guarantees `tw` and `th` point to valid readable/writable `u32` values.
+            let (in_w, in_h) = (*tw, *th);
+            let (out_w, out_h) = pipe.default_tile_size(in_w, in_h)?;
+            // SAFETY: Caller guarantees `tw` and `th` are writable.
+            *tw = out_w;
+            *th = out_h;
+            Ok(())
+        });
+    }
 }
 
 /// C ABI `TIFFComputeStrip`: maps `(row, sample)` to zero-based strip index.
@@ -1527,7 +1620,7 @@ pub unsafe extern "C" fn TIFFDefaultTileSize(
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFComputeStrip(
+pub unsafe extern "C-unwind" fn TIFFComputeStrip(
     tif: *mut TiffHandle,
     row: u32,
     sample: u16,
@@ -1546,7 +1639,7 @@ pub unsafe extern "C" fn TIFFComputeStrip(
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFNumberOfStrips(tif: *mut TiffHandle) -> u32 {
+pub unsafe extern "C-unwind" fn TIFFNumberOfStrips(tif: *mut TiffHandle) -> u32 {
     // SAFETY: Validated inside `geometry_u32_op`.
     unsafe { geometry_u32_op(tif, "TIFFNumberOfStrips", &mut TiffPipeline::number_of_strips) }
 }
@@ -1557,7 +1650,7 @@ pub unsafe extern "C" fn TIFFNumberOfStrips(tif: *mut TiffHandle) -> u32 {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFComputeTile(
+pub unsafe extern "C-unwind" fn TIFFComputeTile(
     tif: *mut TiffHandle,
     x: u32,
     y: u32,
@@ -1578,30 +1671,24 @@ pub unsafe extern "C" fn TIFFComputeTile(
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFCheckTile(
+pub unsafe extern "C-unwind" fn TIFFCheckTile(
     tif: *mut TiffHandle,
     x: u32,
     y: u32,
     z: u32,
     sample: u16,
 ) -> c_int {
-    ffi_guard_int(|| {
-        // SAFETY: Null check precedes dereference.
-        let Some(handle) = (unsafe { handle_ref(tif) }) else {
-            return 0;
-        };
-        let pipe_ref = handle.pipe.borrow();
-        let Some(pipe) = pipe_ref.as_ref() else {
-            return 0;
-        };
-        match pipe.doc().geometry().and_then(|g| g.check_tile(x, y, z, sample)) {
-            Ok(()) => 1,
-            Err(err) => {
-                handle.emit_error("TIFFCheckTile", &err);
-                0
-            }
-        }
-    })
+    // SAFETY: Null/validity contract upheld by caller; `ffi_guard_result` checks `tif.is_null()`.
+    unsafe {
+        ffi_guard_result(tif, "TIFFCheckTile", 0, |handle| {
+            let pipe_ref = handle.borrow_pipe("TIFFCheckTile")?;
+            let Some(pipe) = pipe_ref.as_ref() else {
+                return Ok(0);
+            };
+            pipe.doc().geometry().and_then(|g| g.check_tile(x, y, z, sample))?;
+            Ok(1)
+        })
+    }
 }
 
 /// C ABI `TIFFNumberOfTiles`: returns tile count for the active IFD, or `0` on error.
@@ -1610,7 +1697,7 @@ pub unsafe extern "C" fn TIFFCheckTile(
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFNumberOfTiles(tif: *mut TiffHandle) -> u32 {
+pub unsafe extern "C-unwind" fn TIFFNumberOfTiles(tif: *mut TiffHandle) -> u32 {
     // SAFETY: Validated inside `geometry_u32_op`.
     unsafe { geometry_u32_op(tif, "TIFFNumberOfTiles", &mut TiffPipeline::number_of_tiles) }
 }
@@ -1626,38 +1713,44 @@ pub unsafe extern "C" fn TIFFNumberOfTiles(tif: *mut TiffHandle) -> u32 {
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFReadBufferSetup(
+pub unsafe extern "C-unwind" fn TIFFReadBufferSetup(
     tif: *mut TiffHandle,
     bp: *mut c_void,
     size: TmsizeT,
 ) -> c_int {
-    ffi_guard_int(|| {
-        // SAFETY: Null check precedes dereference.
-        let Some(handle) = (unsafe { handle_ref(tif) }) else {
-            return 0;
-        };
-        if handle.pipe.borrow().is_none() {
-            return 0;
-        }
-        if bp.is_null() && size <= 0 {
-            handle.emit_diag(&Diagnostic::error(
-                "TIFFReadBufferSetup",
-                "Invalid buffer size",
-                vec![],
-            ));
-            return 0;
-        }
-        let limit = handle.open_opts.get().max_single_mem_alloc;
-        if bp.is_null() && limit > 0 && size > 0 && (size as usize) > limit {
-            handle.emit_diag(&Diagnostic::error(
-                "TIFFReadBufferSetup",
-                "Requested buffer size %lu exceeds MaxSingleMemAlloc %lu",
-                vec![DiagArg::U64(size as u64), DiagArg::U64(limit as u64)],
-            ));
-            return 0;
-        }
-        1
-    })
+    // SAFETY: Null check precedes dereference.
+    let handle = unsafe { handle_ref(tif) };
+    // SAFETY: Dispatches diagnostics outside `catch_unwind`.
+    unsafe {
+        io_guard_outcome(handle, "TIFFReadBufferSetup", 0, || {
+            let Some(handle) = handle else {
+                return IoOutcome::Ok(0);
+            };
+            let pipe_ref = match handle.borrow_pipe("TIFFReadBufferSetup") {
+                Ok(g) => g,
+                Err(err) => return IoOutcome::Err(err),
+            };
+            if pipe_ref.is_none() {
+                return IoOutcome::Ok(0);
+            }
+            if bp.is_null() && size <= 0 {
+                return IoOutcome::Diag(Diagnostic::error(
+                    "TIFFReadBufferSetup",
+                    "Invalid buffer size",
+                    vec![],
+                ));
+            }
+            let limit = handle.open_opts.get().max_single_mem_alloc;
+            if bp.is_null() && limit > 0 && size > 0 && (size as usize) > limit {
+                return IoOutcome::Diag(Diagnostic::error(
+                    "TIFFReadBufferSetup",
+                    "Requested buffer size %lu exceeds MaxSingleMemAlloc %lu",
+                    vec![DiagArg::U64(size as u64), DiagArg::U64(limit as u64)],
+                ));
+            }
+            IoOutcome::Ok(1)
+        })
+    }
 }
 
 /// C ABI `TIFFWriteBufferSetup`: validates requested raw write buffer parameters (pipeline manages
@@ -1667,49 +1760,54 @@ pub unsafe extern "C" fn TIFFReadBufferSetup(
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFWriteBufferSetup(
+pub unsafe extern "C-unwind" fn TIFFWriteBufferSetup(
     tif: *mut TiffHandle,
     bp: *mut c_void,
     size: TmsizeT,
 ) -> c_int {
-    ffi_guard_int(|| {
-        // SAFETY: Null check precedes dereference.
-        let Some(handle) = (unsafe { handle_ref(tif) }) else {
-            return 0;
-        };
-        let pipe_ref = handle.pipe.borrow();
-        let Some(pipe) = pipe_ref.as_ref() else {
-            return 0;
-        };
-        if size < -1 || (bp.is_null() && size == 0) {
-            handle.emit_diag(&Diagnostic::error(
-                "TIFFWriteBufferSetup",
-                "Invalid buffer size",
-                vec![],
-            ));
-            return 0;
-        }
-        let eff_size = if size == -1 {
-            let chunk = if pipe.doc().is_tiled() {
-                pipe.tile_size64().unwrap_or(8192)
-            } else {
-                pipe.strip_size64().unwrap_or(8192)
+    // SAFETY: Null check precedes dereference.
+    let handle = unsafe { handle_ref(tif) };
+    // SAFETY: Dispatches diagnostics outside `catch_unwind`.
+    unsafe {
+        io_guard_outcome(handle, "TIFFWriteBufferSetup", 0, || {
+            let Some(handle) = handle else {
+                return IoOutcome::Ok(0);
             };
-            chunk.saturating_add(chunk / 10).max(8192)
-        } else {
-            size as u64
-        };
-        let limit = handle.open_opts.get().max_single_mem_alloc;
-        if bp.is_null() && limit > 0 && eff_size > (limit as u64) {
-            handle.emit_diag(&Diagnostic::error(
-                "TIFFWriteBufferSetup",
-                "No space for output buffer",
-                vec![],
-            ));
-            return 0;
-        }
-        1
-    })
+            let pipe_ref = match handle.borrow_pipe("TIFFWriteBufferSetup") {
+                Ok(g) => g,
+                Err(err) => return IoOutcome::Err(err),
+            };
+            let Some(pipe) = pipe_ref.as_ref() else {
+                return IoOutcome::Ok(0);
+            };
+            if size < -1 || (bp.is_null() && size == 0) {
+                return IoOutcome::Diag(Diagnostic::error(
+                    "TIFFWriteBufferSetup",
+                    "Invalid buffer size",
+                    vec![],
+                ));
+            }
+            let eff_size = if size == -1 {
+                let chunk = if pipe.doc().is_tiled() {
+                    pipe.tile_size64().unwrap_or(8192)
+                } else {
+                    pipe.strip_size64().unwrap_or(8192)
+                };
+                chunk.saturating_add(chunk / 10).max(8192)
+            } else {
+                size as u64
+            };
+            let limit = handle.open_opts.get().max_single_mem_alloc;
+            if bp.is_null() && limit > 0 && eff_size > (limit as u64) {
+                return IoOutcome::Diag(Diagnostic::error(
+                    "TIFFWriteBufferSetup",
+                    "No space for output buffer",
+                    vec![],
+                ));
+            }
+            IoOutcome::Ok(1)
+        })
+    }
 }
 
 fn strip_rows_and_start(geom: &ImageGeometry, strip: u32) -> TiffResult<(u32, u32)> {
@@ -1770,20 +1868,19 @@ unsafe fn read_raw_strile_c(
     is_tiled: bool,
     module: &'static str,
 ) -> TmsizeT {
-    ffi_guard_val(-1, || {
-        // SAFETY: Null check precedes dereference.
-        let Some(handle) = (unsafe { handle_ref(tif) }) else {
-            return -1;
-        };
-        if buf.is_null() || size < -1 || size == 0 {
-            if buf.is_null() || size < -1 {
-                let err = TiffError::invalid_argument(module, "Invalid buffer/size argument in %s");
-                handle.emit_error(module, &err);
+    // SAFETY: Null/validity contract upheld by caller; `ffi_guard_result` checks `tif.is_null()`.
+    unsafe {
+        ffi_guard_result(tif, module, -1, |handle| {
+            if buf.is_null() || size < -1 || size == 0 {
+                if buf.is_null() || size < -1 {
+                    return Err(TiffError::invalid_argument(
+                        module,
+                        "Invalid buffer/size argument in %s",
+                    ));
+                }
+                return Ok(-1);
             }
-            return -1;
-        }
-        let res: TiffResult<usize> = (|| {
-            let mut pipe_ref = handle.pipe.borrow_mut();
+            let mut pipe_ref = handle.borrow_pipe_mut(module)?;
             let Some(pipe) = pipe_ref.as_mut() else {
                 return Err(TiffError::InvalidIfd("No active pipeline".into()));
             };
@@ -1828,9 +1925,9 @@ unsafe fn read_raw_strile_c(
             } else {
                 (size as usize).min(byte_count_usize)
             };
-            // SAFETY: Caller guarantees `buf` is writable for `read_len` bytes.
-            let out = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), read_len) };
-            if read_len == byte_count_usize {
+            // SAFETY: Caller guarantees `buf` is writable for `read_len` bytes (`read_len <= isize::MAX`).
+            let out = std::slice::from_raw_parts_mut(buf.cast::<u8>(), read_len);
+            let n = if read_len == byte_count_usize {
                 if is_tiled {
                     pipe.read_raw_tile(strile, out)
                 } else {
@@ -1841,37 +1938,30 @@ unsafe fn read_raw_strile_c(
                     .doc_mut()
                     .and_then(|doc| doc.get_strile_offset_with_err(strile))?;
                 if offset == 0 {
-                    return Ok(0);
-                }
-                let io_size = pipe.doc_mut().and_then(|doc| doc.io_size())?;
-                let end = offset.saturating_add(read_len as u64);
-                if offset > io_size || end > io_size {
-                    return Err(TiffError::Io {
-                        kind: std::io::ErrorKind::UnexpectedEof,
-                        message: format!(
-                            "Truncated strile {strile}: range {offset}..{end} exceeds stream length {io_size}"
-                        ),
-                    });
-                }
-                pipe.doc_mut().and_then(|doc| doc.read_raw_at(offset, out))?;
-                Ok(read_len)
-            }
-        })();
-        match res {
-            Ok(n) => {
-                if is_tiled {
-                    handle.cur_tile.set(strile);
+                    Ok(0)
                 } else {
-                    handle.cur_strip.set(strile);
+                    let io_size = pipe.doc_mut().and_then(|doc| doc.io_size())?;
+                    let end = offset.saturating_add(read_len as u64);
+                    if offset > io_size || end > io_size {
+                        return Err(TiffError::Io {
+                            kind: std::io::ErrorKind::UnexpectedEof,
+                            message: format!(
+                                "Truncated strile {strile}: range {offset}..{end} exceeds stream length {io_size}"
+                            ),
+                        });
+                    }
+                    pipe.doc_mut().and_then(|doc| doc.read_raw_at(offset, out))?;
+                    Ok(read_len)
                 }
-                TmsizeT::try_from(n).unwrap_or(-1)
+            }?;
+            if is_tiled {
+                handle.cur_tile.set(strile);
+            } else {
+                handle.cur_strip.set(strile);
             }
-            Err(err) => {
-                handle.emit_error(module, &err);
-                -1
-            }
-        }
-    })
+            Ok(TmsizeT::try_from(n).unwrap_or(-1))
+        })
+    }
 }
 
 fn checked_chunk_usize(size_res: TiffResult<u64>, module: &str) -> TiffResult<usize> {
@@ -1905,45 +1995,36 @@ fn update_tile_cursors(
 /// `tif` must point to a valid [`TiffHandle`] (or null) and `buf` must be writable for at least
 /// `TIFFScanlineSize(tif)` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFReadScanline(
+pub unsafe extern "C-unwind" fn TIFFReadScanline(
     tif: *mut TiffHandle,
     buf: *mut c_void,
     row: u32,
     sample: u16,
 ) -> c_int {
-    ffi_guard_val(-1, || {
-        // SAFETY: Null check precedes dereference.
-        let Some(handle) = (unsafe { handle_ref(tif) }) else {
-            return -1;
-        };
-        if buf.is_null() {
-            let err = TiffError::invalid_argument("TIFFReadScanline", "NULL buffer pointer in %s");
-            handle.emit_error("TIFFReadScanline", &err);
-            return -1;
-        }
-        let res = (|| -> TiffResult<()> {
-            let mut pipe_ref = handle.pipe.borrow_mut();
+    // SAFETY: Null/validity contract upheld by caller; `ffi_guard_result` checks `tif.is_null()`.
+    unsafe {
+        ffi_guard_result(tif, "TIFFReadScanline", -1, |handle| {
+            if buf.is_null() {
+                return Err(TiffError::invalid_argument(
+                    "TIFFReadScanline",
+                    "NULL buffer pointer in %s",
+                ));
+            }
+            let mut pipe_ref = handle.borrow_pipe_mut("TIFFReadScanline")?;
             let Some(pipe) = pipe_ref.as_mut() else {
                 return Err(TiffError::InvalidIfd("No active pipeline".into()));
             };
             let scan_len = checked_chunk_usize(pipe.scanline_size64(), "TIFFReadScanline")?;
             // SAFETY: Caller guarantees `buf` is writable for one full scanline (`scan_len` bytes).
-            let out = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), scan_len) };
+            let out = std::slice::from_raw_parts_mut(buf.cast::<u8>(), scan_len);
             if let Err(err) = pipe.read_scanline(row, sample, out) {
                 out.fill(0);
                 return Err(err);
             }
             update_scanline_cursors(handle, pipe, row, sample);
-            Ok(())
-        })();
-        match res {
-            Ok(()) => 1,
-            Err(err) => {
-                handle.emit_error("TIFFReadScanline", &err);
-                -1
-            }
-        }
-    })
+            Ok(1)
+        })
+    }
 }
 
 /// C ABI `TIFFWriteScanline`: writes one scanline `(row, sample)` from `buf`, returning `1` on
@@ -1954,42 +2035,36 @@ pub unsafe extern "C" fn TIFFReadScanline(
 /// `tif` must point to a valid [`TiffHandle`] (or null) and `buf` must be readable for at least
 /// `TIFFScanlineSize(tif)` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFWriteScanline(
+pub unsafe extern "C-unwind" fn TIFFWriteScanline(
     tif: *mut TiffHandle,
     buf: *mut c_void,
     row: u32,
     sample: u16,
 ) -> c_int {
-    ffi_guard_val(-1, || {
-        // SAFETY: Null check precedes dereference.
-        let Some(handle) = (unsafe { handle_ref(tif) }) else {
-            return -1;
-        };
-        if buf.is_null() {
-            let err = TiffError::invalid_argument("TIFFWriteScanline", "NULL buffer pointer in %s");
-            handle.emit_error("TIFFWriteScanline", &err);
-            return -1;
-        }
-        let res = (|| -> TiffResult<()> {
-            let mut pipe_ref = handle.pipe.borrow_mut();
+    // SAFETY: Null/validity contract upheld by caller; `ffi_guard_result` checks `tif.is_null()`.
+    unsafe {
+        ffi_guard_result(tif, "TIFFWriteScanline", -1, |handle| {
+            if buf.is_null() {
+                return Err(TiffError::invalid_argument(
+                    "TIFFWriteScanline",
+                    "NULL buffer pointer in %s",
+                ));
+            }
+            let mut pipe_ref = handle.borrow_pipe_mut("TIFFWriteScanline")?;
             let Some(pipe) = pipe_ref.as_mut() else {
                 return Err(TiffError::InvalidIfd("No active pipeline".into()));
             };
             let scan_len = checked_chunk_usize(pipe.scanline_size64(), "TIFFWriteScanline")?;
             // SAFETY: Caller guarantees `buf` holds one readable scanline (`scan_len` bytes).
-            let data = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), scan_len) };
+            let data = std::slice::from_raw_parts(buf.cast::<u8>(), scan_len);
             pipe.write_scanline(row, sample, data)?;
             update_scanline_cursors(handle, pipe, row, sample);
-            Ok(())
-        })();
-        match res {
-            Ok(()) => 1,
-            Err(err) => {
-                handle.emit_error("TIFFWriteScanline", &err);
-                -1
-            }
-        }
-    })
+            drop(pipe_ref);
+            handle.been_writing.set(true);
+            handle.invalidate_strile_caches();
+            Ok(1)
+        })
+    }
 }
 
 /// C ABI `TIFFReadEncodedStrip`: reads and decodes `strip` into `buf` (full strip size when
@@ -2000,19 +2075,16 @@ pub unsafe extern "C" fn TIFFWriteScanline(
 /// `tif` must point to a valid [`TiffHandle`] (or null) and `buf` must be writable for at least
 /// `size` bytes (or full decoded strip bytes when `size == -1`).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFReadEncodedStrip(
+pub unsafe extern "C-unwind" fn TIFFReadEncodedStrip(
     tif: *mut TiffHandle,
     strip: u32,
     buf: *mut c_void,
     size: TmsizeT,
 ) -> TmsizeT {
-    ffi_guard_val(-1, || {
-        // SAFETY: Null check precedes dereference.
-        let Some(handle) = (unsafe { handle_ref(tif) }) else {
-            return -1;
-        };
-        let res = (|| -> TiffResult<(usize, u32)> {
-            let mut pipe_ref = handle.pipe.borrow_mut();
+    // SAFETY: Null/validity contract upheld by caller; `ffi_guard_result` checks `tif.is_null()`.
+    unsafe {
+        ffi_guard_result(tif, "TIFFReadEncodedStrip", -1, |handle| {
+            let mut pipe_ref = handle.borrow_pipe_mut("TIFFReadEncodedStrip")?;
             let Some(pipe) = pipe_ref.as_mut() else {
                 return Err(TiffError::InvalidIfd("No active pipeline".into()));
             };
@@ -2025,31 +2097,22 @@ pub unsafe extern "C" fn TIFFReadEncodedStrip(
             let (rows, row_start) = strip_rows_and_start(&geom, strip)?;
             let expected_u64 = pipe_vstrip_size64(pipe, rows, "TIFFReadEncodedStrip")?;
             // SAFETY: Caller guarantees `buf` writable for computed `target_len`.
-            let target_len = unsafe {
-                read_encoded_chunk_len(buf, size, expected_u64, "TIFFReadEncodedStrip")
-            }?;
-            // SAFETY: `buf` is non-null and `target_len <= expected_u64`.
-            let out = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), target_len) };
-            match pipe.read_encoded_strip(strip, out) {
-                Ok(n) => Ok((n, row_start)),
+            let target_len =
+                read_encoded_chunk_len(buf, size, expected_u64, "TIFFReadEncodedStrip")?;
+            // SAFETY: `buf` is non-null and `target_len <= isize::MAX`.
+            let out = std::slice::from_raw_parts_mut(buf.cast::<u8>(), target_len);
+            let n = match pipe.read_encoded_strip(strip, out) {
+                Ok(n) => n,
                 Err(err) => {
                     out.fill(0);
-                    Err(err)
+                    return Err(err);
                 }
-            }
-        })();
-        match res {
-            Ok((n, row_start)) => {
-                handle.cur_strip.set(strip);
-                handle.cur_row.set(row_start);
-                TmsizeT::try_from(n).unwrap_or(-1)
-            }
-            Err(err) => {
-                handle.emit_error("TIFFReadEncodedStrip", &err);
-                -1
-            }
-        }
-    })
+            };
+            handle.cur_strip.set(strip);
+            handle.cur_row.set(row_start);
+            Ok(TmsizeT::try_from(n).unwrap_or(-1))
+        })
+    }
 }
 
 /// C ABI `TIFFReadRawStrip`: reads raw bytes of `strip` into `buf` (full `StripByteCounts[strip]`
@@ -2060,7 +2123,7 @@ pub unsafe extern "C" fn TIFFReadEncodedStrip(
 /// `tif` must point to a valid [`TiffHandle`] (or null) and `buf` must be writable for at least
 /// the read length.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFReadRawStrip(
+pub unsafe extern "C-unwind" fn TIFFReadRawStrip(
     tif: *mut TiffHandle,
     strip: u32,
     buf: *mut c_void,
@@ -2079,40 +2142,39 @@ unsafe fn write_strile_c(
     module: &'static str,
     f: fn(&mut TiffPipeline, u32, &[u8]) -> TiffResult<()>,
 ) -> TmsizeT {
-    ffi_guard_val(-1, || {
-        // SAFETY: Null check precedes dereference.
-        let Some(handle) = (unsafe { handle_ref(tif) }) else {
-            return -1;
-        };
-        if data.is_null() || cc < 0 {
-            let err = TiffError::invalid_argument(module, "Invalid buffer/size argument in %s");
-            handle.emit_error(module, &err);
-            return -1;
-        }
-        // SAFETY: Caller guarantees `data` is readable for `cc` bytes (`cc >= 0`).
-        let slice = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), cc as usize) };
-        let res = {
-            let mut pipe_ref = handle.pipe.borrow_mut();
-            let Some(pipe) = pipe_ref.as_mut() else {
-                return -1;
+    // SAFETY: Null/validity contract upheld by caller; `ffi_guard_result` checks `tif.is_null()`.
+    unsafe {
+        ffi_guard_result(tif, module, -1, |handle| {
+            if data.is_null() || cc < 0 {
+                return Err(TiffError::invalid_argument(
+                    module,
+                    "Invalid buffer/size argument in %s",
+                ));
+            }
+            let in_len = cc as usize;
+            // SAFETY: Caller guarantees `data` is readable for `in_len` bytes (`0 <= cc <= isize::MAX`).
+            let slice = if in_len == 0 {
+                &[]
+            } else {
+                std::slice::from_raw_parts(data.cast::<u8>(), in_len)
             };
-            f(pipe, strile, slice)
-        };
-        match res {
-            Ok(()) => {
-                if is_tiled {
-                    handle.cur_tile.set(strile);
-                } else {
-                    handle.cur_strip.set(strile);
-                }
-                cc
+            {
+                let mut pipe_ref = handle.borrow_pipe_mut(module)?;
+                let Some(pipe) = pipe_ref.as_mut() else {
+                    return Ok(-1);
+                };
+                f(pipe, strile, slice)?;
             }
-            Err(err) => {
-                handle.emit_error(module, &err);
-                -1
+            if is_tiled {
+                handle.cur_tile.set(strile);
+            } else {
+                handle.cur_strip.set(strile);
             }
-        }
-    })
+            handle.been_writing.set(true);
+            handle.invalidate_strile_caches();
+            Ok(in_len as TmsizeT)
+        })
+    }
 }
 
 /// C ABI `TIFFWriteEncodedStrip`: encodes and writes `cc` bytes from `data` to `strip`.
@@ -2121,7 +2183,7 @@ unsafe fn write_strile_c(
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null) and `data` must be readable for `cc` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFWriteEncodedStrip(
+pub unsafe extern "C-unwind" fn TIFFWriteEncodedStrip(
     tif: *mut TiffHandle,
     strip: u32,
     data: *mut c_void,
@@ -2147,7 +2209,7 @@ pub unsafe extern "C" fn TIFFWriteEncodedStrip(
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null) and `data` must be readable for `cc` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFWriteRawStrip(
+pub unsafe extern "C-unwind" fn TIFFWriteRawStrip(
     tif: *mut TiffHandle,
     strip: u32,
     data: *mut c_void,
@@ -2175,19 +2237,16 @@ pub unsafe extern "C" fn TIFFWriteRawStrip(
 /// `tif` must point to a valid [`TiffHandle`] (or null) and `buf` must be writable for at least
 /// the target read length.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFReadEncodedTile(
+pub unsafe extern "C-unwind" fn TIFFReadEncodedTile(
     tif: *mut TiffHandle,
     tile: u32,
     buf: *mut c_void,
     size: TmsizeT,
 ) -> TmsizeT {
-    ffi_guard_val(-1, || {
-        // SAFETY: Null check precedes dereference.
-        let Some(handle) = (unsafe { handle_ref(tif) }) else {
-            return -1;
-        };
-        let res = (|| -> TiffResult<usize> {
-            let mut pipe_ref = handle.pipe.borrow_mut();
+    // SAFETY: Null/validity contract upheld by caller; `ffi_guard_result` checks `tif.is_null()`.
+    unsafe {
+        ffi_guard_result(tif, "TIFFReadEncodedTile", -1, |handle| {
+            let mut pipe_ref = handle.borrow_pipe_mut("TIFFReadEncodedTile")?;
             let Some(pipe) = pipe_ref.as_mut() else {
                 return Err(TiffError::InvalidIfd("No active pipeline".into()));
             };
@@ -2205,29 +2264,20 @@ pub unsafe extern "C" fn TIFFReadEncodedTile(
             }
             let tile_u64 = pipe.tile_size64()?;
             // SAFETY: Caller guarantees `buf` writable for computed `target_len`.
-            let target_len =
-                unsafe { read_encoded_chunk_len(buf, size, tile_u64, "TIFFReadEncodedTile") }?;
-            // SAFETY: `buf` is non-null and `target_len <= tile_u64`.
-            let out = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), target_len) };
-            match pipe.read_encoded_tile(tile, out) {
-                Ok(n) => Ok(n),
+            let target_len = read_encoded_chunk_len(buf, size, tile_u64, "TIFFReadEncodedTile")?;
+            // SAFETY: `buf` is non-null and `target_len <= isize::MAX`.
+            let out = std::slice::from_raw_parts_mut(buf.cast::<u8>(), target_len);
+            let n = match pipe.read_encoded_tile(tile, out) {
+                Ok(n) => n,
                 Err(err) => {
                     out.fill(0);
-                    Err(err)
+                    return Err(err);
                 }
-            }
-        })();
-        match res {
-            Ok(n) => {
-                handle.cur_tile.set(tile);
-                TmsizeT::try_from(n).unwrap_or(-1)
-            }
-            Err(err) => {
-                handle.emit_error("TIFFReadEncodedTile", &err);
-                -1
-            }
-        }
-    })
+            };
+            handle.cur_tile.set(tile);
+            Ok(TmsizeT::try_from(n).unwrap_or(-1))
+        })
+    }
 }
 
 /// C ABI `TIFFReadRawTile`: reads raw bytes of `tile` into `buf` (full `TileByteCounts[tile]` when
@@ -2238,7 +2288,7 @@ pub unsafe extern "C" fn TIFFReadEncodedTile(
 /// `tif` must point to a valid [`TiffHandle`] (or null) and `buf` must be writable for the target
 /// read length.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFReadRawTile(
+pub unsafe extern "C-unwind" fn TIFFReadRawTile(
     tif: *mut TiffHandle,
     tile: u32,
     buf: *mut c_void,
@@ -2256,53 +2306,48 @@ pub unsafe extern "C" fn TIFFReadRawTile(
 /// `tif` must point to a valid [`TiffHandle`] (or null) and `data` must be readable for `cc` (or
 /// `TIFFTileSize(tif)`) bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFWriteEncodedTile(
+pub unsafe extern "C-unwind" fn TIFFWriteEncodedTile(
     tif: *mut TiffHandle,
     tile: u32,
     data: *mut c_void,
     cc: TmsizeT,
 ) -> TmsizeT {
-    ffi_guard_val(-1, || {
-        // SAFETY: Null check precedes dereference.
-        let Some(handle) = (unsafe { handle_ref(tif) }) else {
-            return -1;
-        };
-        if data.is_null() || cc < -1 {
-            let err = TiffError::invalid_argument(
-                "TIFFWriteEncodedTile",
-                "Invalid buffer/size argument in %s",
-            );
-            handle.emit_error("TIFFWriteEncodedTile", &err);
-            return -1;
-        }
-        let res = (|| -> TiffResult<usize> {
-            let mut pipe_ref = handle.pipe.borrow_mut();
-            let Some(pipe) = pipe_ref.as_mut() else {
-                return Err(TiffError::InvalidIfd("No active pipeline".into()));
-            };
-            let tile_usize = checked_chunk_usize(pipe.tile_size64(), "TIFFWriteEncodedTile")?;
-            let tile_ssize = tile_usize as TmsizeT;
-            let eff_cc = if cc < 1 || cc > tile_ssize {
-                tile_usize
-            } else {
-                cc as usize
-            };
-            // SAFETY: Caller guarantees `data` readable for `eff_cc` bytes.
-            let slice = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), eff_cc) };
-            pipe.write_encoded_tile(tile, slice)?;
-            Ok(eff_cc)
-        })();
-        match res {
-            Ok(written) => {
-                handle.cur_tile.set(tile);
-                TmsizeT::try_from(written).unwrap_or(-1)
+    // SAFETY: Null/validity contract upheld by caller; `ffi_guard_result` checks `tif.is_null()`.
+    unsafe {
+        ffi_guard_result(tif, "TIFFWriteEncodedTile", -1, |handle| {
+            if data.is_null() || cc < -1 {
+                return Err(TiffError::invalid_argument(
+                    "TIFFWriteEncodedTile",
+                    "Invalid buffer/size argument in %s",
+                ));
             }
-            Err(err) => {
-                handle.emit_error("TIFFWriteEncodedTile", &err);
-                -1
-            }
-        }
-    })
+            let written = {
+                let mut pipe_ref = handle.borrow_pipe_mut("TIFFWriteEncodedTile")?;
+                let Some(pipe) = pipe_ref.as_mut() else {
+                    return Err(TiffError::InvalidIfd("No active pipeline".into()));
+                };
+                let tile_usize = checked_chunk_usize(pipe.tile_size64(), "TIFFWriteEncodedTile")?;
+                let tile_ssize = tile_usize as TmsizeT;
+                let eff_cc = if cc < 0 || cc > tile_ssize {
+                    tile_usize
+                } else {
+                    cc as usize
+                };
+                // SAFETY: Caller guarantees `data` readable for `eff_cc` bytes (`<= isize::MAX`).
+                let slice = if eff_cc == 0 {
+                    &[]
+                } else {
+                    std::slice::from_raw_parts(data.cast::<u8>(), eff_cc)
+                };
+                pipe.write_encoded_tile(tile, slice)?;
+                eff_cc
+            };
+            handle.cur_tile.set(tile);
+            handle.been_writing.set(true);
+            handle.invalidate_strile_caches();
+            Ok(TmsizeT::try_from(written).unwrap_or(-1))
+        })
+    }
 }
 
 /// C ABI `TIFFWriteRawTile`: writes `cc` raw bytes from `data` to `tile`.
@@ -2311,7 +2356,7 @@ pub unsafe extern "C" fn TIFFWriteEncodedTile(
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null) and `data` must be readable for `cc` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFWriteRawTile(
+pub unsafe extern "C-unwind" fn TIFFWriteRawTile(
     tif: *mut TiffHandle,
     tile: u32,
     data: *mut c_void,
@@ -2338,7 +2383,7 @@ pub unsafe extern "C" fn TIFFWriteRawTile(
 /// `tif` must point to a valid [`TiffHandle`] (or null) and `buf` must be writable for at least
 /// `TIFFTileSize(tif)` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFReadTile(
+pub unsafe extern "C-unwind" fn TIFFReadTile(
     tif: *mut TiffHandle,
     buf: *mut c_void,
     x: u32,
@@ -2346,36 +2391,27 @@ pub unsafe extern "C" fn TIFFReadTile(
     z: u32,
     s: u16,
 ) -> TmsizeT {
-    ffi_guard_val(-1, || {
-        // SAFETY: Null check precedes dereference.
-        let Some(handle) = (unsafe { handle_ref(tif) }) else {
-            return -1;
-        };
-        if buf.is_null() {
-            let err = TiffError::invalid_argument("TIFFReadTile", "NULL buffer pointer in %s");
-            handle.emit_error("TIFFReadTile", &err);
-            return -1;
-        }
-        let res = (|| -> TiffResult<usize> {
-            let mut pipe_ref = handle.pipe.borrow_mut();
+    // SAFETY: Null/validity contract upheld by caller; `ffi_guard_result` checks `tif.is_null()`.
+    unsafe {
+        ffi_guard_result(tif, "TIFFReadTile", -1, |handle| {
+            if buf.is_null() {
+                return Err(TiffError::invalid_argument(
+                    "TIFFReadTile",
+                    "NULL buffer pointer in %s",
+                ));
+            }
+            let mut pipe_ref = handle.borrow_pipe_mut("TIFFReadTile")?;
             let Some(pipe) = pipe_ref.as_mut() else {
                 return Err(TiffError::InvalidIfd("No active pipeline".into()));
             };
             let tile_len = checked_chunk_usize(pipe.tile_size64(), "TIFFReadTile")?;
             // SAFETY: Caller guarantees `buf` is writable for `tile_len` bytes.
-            let out = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), tile_len) };
+            let out = std::slice::from_raw_parts_mut(buf.cast::<u8>(), tile_len);
             let n = pipe.read_tile(x, y, z, s, out)?;
             update_tile_cursors(handle, pipe, (x, y, z, s));
-            Ok(n)
-        })();
-        match res {
-            Ok(n) => TmsizeT::try_from(n).unwrap_or(-1),
-            Err(err) => {
-                handle.emit_error("TIFFReadTile", &err);
-                -1
-            }
-        }
-    })
+            Ok(TmsizeT::try_from(n).unwrap_or(-1))
+        })
+    }
 }
 
 /// C ABI `TIFFWriteTile`: encodes and writes the tile covering spatial coordinate `(x, y, z, s)`.
@@ -2385,7 +2421,7 @@ pub unsafe extern "C" fn TIFFReadTile(
 /// `tif` must point to a valid [`TiffHandle`] (or null) and `buf` must be readable for at least
 /// `TIFFTileSize(tif)` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFWriteTile(
+pub unsafe extern "C-unwind" fn TIFFWriteTile(
     tif: *mut TiffHandle,
     buf: *mut c_void,
     x: u32,
@@ -2393,36 +2429,32 @@ pub unsafe extern "C" fn TIFFWriteTile(
     z: u32,
     s: u16,
 ) -> TmsizeT {
-    ffi_guard_val(-1, || {
-        // SAFETY: Null check precedes dereference.
-        let Some(handle) = (unsafe { handle_ref(tif) }) else {
-            return -1;
-        };
-        if buf.is_null() {
-            let err = TiffError::invalid_argument("TIFFWriteTile", "NULL buffer pointer in %s");
-            handle.emit_error("TIFFWriteTile", &err);
-            return -1;
-        }
-        let res = (|| -> TiffResult<usize> {
-            let mut pipe_ref = handle.pipe.borrow_mut();
-            let Some(pipe) = pipe_ref.as_mut() else {
-                return Err(TiffError::InvalidIfd("No active pipeline".into()));
-            };
-            let tile_len = checked_chunk_usize(pipe.tile_size64(), "TIFFWriteTile")?;
-            // SAFETY: Caller guarantees `buf` is readable for `tile_len` bytes.
-            let slice = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), tile_len) };
-            pipe.write_tile(x, y, z, s, slice)?;
-            update_tile_cursors(handle, pipe, (x, y, z, s));
-            Ok(tile_len)
-        })();
-        match res {
-            Ok(written) => TmsizeT::try_from(written).unwrap_or(-1),
-            Err(err) => {
-                handle.emit_error("TIFFWriteTile", &err);
-                -1
+    // SAFETY: Null/validity contract upheld by caller; `ffi_guard_result` checks `tif.is_null()`.
+    unsafe {
+        ffi_guard_result(tif, "TIFFWriteTile", -1, |handle| {
+            if buf.is_null() {
+                return Err(TiffError::invalid_argument(
+                    "TIFFWriteTile",
+                    "NULL buffer pointer in %s",
+                ));
             }
-        }
-    })
+            let tile_len = {
+                let mut pipe_ref = handle.borrow_pipe_mut("TIFFWriteTile")?;
+                let Some(pipe) = pipe_ref.as_mut() else {
+                    return Err(TiffError::InvalidIfd("No active pipeline".into()));
+                };
+                let tile_len = checked_chunk_usize(pipe.tile_size64(), "TIFFWriteTile")?;
+                // SAFETY: Caller guarantees `buf` is readable for `tile_len` bytes.
+                let slice = std::slice::from_raw_parts(buf.cast::<u8>(), tile_len);
+                pipe.write_tile(x, y, z, s, slice)?;
+                update_tile_cursors(handle, pipe, (x, y, z, s));
+                tile_len
+            };
+            handle.been_writing.set(true);
+            handle.invalidate_strile_caches();
+            Ok(TmsizeT::try_from(tile_len).unwrap_or(-1))
+        })
+    }
 }
 
 /// C ABI `TIFFReadFromUserBuffer`: decodes caller-supplied raw `inbuf` for `strile` into
@@ -2433,7 +2465,7 @@ pub unsafe extern "C" fn TIFFWriteTile(
 /// `tif` must point to a valid [`TiffHandle`], `inbuf` must be mutable/readable for `insize`
 /// bytes, and `outbuf` must be writable for `outsize` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFReadFromUserBuffer(
+pub unsafe extern "C-unwind" fn TIFFReadFromUserBuffer(
     tif: *mut TiffHandle,
     strile: u32,
     inbuf: *mut c_void,
@@ -2441,48 +2473,89 @@ pub unsafe extern "C" fn TIFFReadFromUserBuffer(
     outbuf: *mut c_void,
     outsize: TmsizeT,
 ) -> c_int {
-    ffi_guard_int(|| {
-        // SAFETY: Null check precedes dereference.
-        let Some(handle) = (unsafe { handle_ref(tif) }) else {
-            return 0;
-        };
-        if inbuf.is_null() || outbuf.is_null() || insize < 0 || outsize < 0 {
-            let err = TiffError::invalid_argument(
-                "TIFFReadFromUserBuffer",
-                "Invalid buffer/size argument in %s",
-            );
-            handle.emit_error("TIFFReadFromUserBuffer", &err);
-            return 0;
-        }
-        // SAFETY: Caller guarantees `inbuf[..insize]` and `outbuf[..outsize]` are valid.
-        let in_slice = unsafe { std::slice::from_raw_parts_mut(inbuf.cast::<u8>(), insize as usize) };
-        // SAFETY: Same non-overlapping/writable caller guarantees on `outbuf`.
-        let out_slice =
-            unsafe { std::slice::from_raw_parts_mut(outbuf.cast::<u8>(), outsize as usize) };
-        let res = {
-            let mut pipe_ref = handle.pipe.borrow_mut();
-            let Some(pipe) = pipe_ref.as_mut() else {
-                return 0;
+    // SAFETY: Null/validity contract upheld by caller; `ffi_guard_result` checks `tif.is_null()`.
+    unsafe {
+        ffi_guard_result(tif, "TIFFReadFromUserBuffer", 0, |handle| {
+            if inbuf.is_null() || outbuf.is_null() || insize < 0 || outsize < 0 {
+                return Err(TiffError::invalid_argument(
+                    "TIFFReadFromUserBuffer",
+                    "Invalid buffer/size argument in %s",
+                ));
+            }
+            let in_len = insize as usize;
+            let out_len = outsize as usize;
+            let overlaps = if in_len > 0 && out_len > 0 {
+                let in_start = inbuf as usize;
+                let out_start = outbuf as usize;
+                let (Some(in_end), Some(out_end)) =
+                    (in_start.checked_add(in_len), out_start.checked_add(out_len))
+                else {
+                    return Err(TiffError::invalid_argument(
+                        "TIFFReadFromUserBuffer",
+                        "Buffer range overflows address space in %s",
+                    ));
+                };
+                (in_start < out_end) && (out_start < in_end)
+            } else {
+                false
             };
-            let tiled = pipe.doc().is_tiled();
-            pipe.read_from_user_buffer(strile, in_slice, out_slice)
-                .map(|_| tiled)
-        };
-        match res {
-            Ok(tiled) => {
-                if tiled {
-                    handle.cur_tile.set(strile);
-                } else {
-                    handle.cur_strip.set(strile);
+
+            let mut scratch = if overlaps {
+                // SAFETY: Caller guarantees `inbuf[..in_len]` is readable (`in_len <= isize::MAX`).
+                std::slice::from_raw_parts(inbuf.cast::<u8>(), in_len).to_vec()
+            } else {
+                Vec::new()
+            };
+
+            let tiled = {
+                let mut pipe_ref = handle.borrow_pipe_mut("TIFFReadFromUserBuffer")?;
+                let Some(pipe) = pipe_ref.as_mut() else {
+                    return Ok(0);
+                };
+                let tiled = pipe.doc().is_tiled();
+                let call_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let in_slice: &mut [u8] = if in_len == 0 {
+                        &mut []
+                    } else if overlaps {
+                        &mut scratch
+                    } else {
+                        // SAFETY: Verified `inbuf[..in_len]` does not overlap `outbuf[..out_len]`
+                        // and `in_len <= isize::MAX`.
+                        std::slice::from_raw_parts_mut(inbuf.cast::<u8>(), in_len)
+                    };
+                    let out_slice: &mut [u8] = if out_len == 0 {
+                        &mut []
+                    } else {
+                        // SAFETY: Caller guarantees `outbuf[..out_len]` is writable and verified
+                        // disjoint from `in_slice` (`out_len <= isize::MAX`).
+                        std::slice::from_raw_parts_mut(outbuf.cast::<u8>(), out_len)
+                    };
+                    pipe.read_from_user_buffer(strile, in_slice, out_slice)
+                }));
+                match call_res {
+                    Ok(res) => {
+                        res?;
+                    }
+                    Err(panic_payload) => {
+                        if out_len > 0 {
+                            // SAFETY: Inner `out_slice` borrow has ended; `outbuf[..out_len]` is
+                            // zero-scrubbed before resuming unwind to `ffi_guard_result`.
+                            std::ptr::write_bytes(outbuf.cast::<u8>(), 0, out_len);
+                        }
+                        std::panic::resume_unwind(panic_payload);
+                    }
                 }
-                1
+                tiled
+            };
+
+            if tiled {
+                handle.cur_tile.set(strile);
+            } else {
+                handle.cur_strip.set(strile);
             }
-            Err(err) => {
-                handle.emit_error("TIFFReadFromUserBuffer", &err);
-                0
-            }
-        }
-    })
+            Ok(1)
+        })
+    }
 }
 
 /// C ABI `TIFFGetMaxCompressionRatio`: returns the upper-bound compression expansion ratio for
@@ -2492,13 +2565,15 @@ pub unsafe extern "C" fn TIFFReadFromUserBuffer(
 ///
 /// `tif` must point to a valid [`TiffHandle`] (or null).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFGetMaxCompressionRatio(tif: *mut TiffHandle) -> u64 {
+pub unsafe extern "C-unwind" fn TIFFGetMaxCompressionRatio(tif: *mut TiffHandle) -> u64 {
     ffi_guard_val(0, || {
         // SAFETY: Null check precedes dereference.
         let Some(handle) = (unsafe { handle_ref(tif) }) else {
             return 0;
         };
-        let pipe_ref = handle.pipe.borrow();
+        let Ok(pipe_ref) = handle.pipe.try_borrow() else {
+            return 0;
+        };
         let Some(pipe) = pipe_ref.as_ref() else {
             return 0;
         };

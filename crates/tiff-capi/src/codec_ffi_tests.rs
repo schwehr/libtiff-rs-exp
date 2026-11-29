@@ -47,7 +47,7 @@ static CODEC_TEST_LOCK: Mutex<()> = Mutex::new(());
 static LAST_CODEC_ERR: Mutex<Option<String>> = Mutex::new(None);
 static CUSTOM_INIT_CALLED: AtomicI32 = AtomicI32::new(0);
 
-unsafe extern "C" fn capture_err_ext(
+unsafe extern "C-unwind" fn capture_err_ext(
     _fd: crate::handle::ThandleT,
     module: *const c_char,
     fmt: *const c_char,
@@ -75,7 +75,7 @@ unsafe extern "C" fn capture_err_ext(
     *slot = Some(format!("{mod_s}: {fmt_s}"));
 }
 
-unsafe extern "C" fn custom_codec_init(_tif: *mut TiffHandle, scheme: c_int) -> c_int {
+unsafe extern "C-unwind" fn custom_codec_init(_tif: *mut TiffHandle, scheme: c_int) -> c_int {
     CUSTOM_INIT_CALLED.store(scheme, Ordering::SeqCst);
     1
 }
@@ -197,7 +197,7 @@ fn test_jbig_feature_gate_configured_status() {
     assert_eq!(unsafe { c_not_configured_init(null_mut(), 0) }, 1);
     assert!(std::ptr::fn_addr_eq(
         builtin_init_fn(false, COMPRESSION_JBIG),
-        c_not_configured_init as unsafe extern "C" fn(*mut TiffHandle, c_int) -> c_int
+        c_not_configured_init as unsafe extern "C-unwind" fn(*mut TiffHandle, c_int) -> c_int
     ));
     let fallback_name = leak_c_name("bad\0name");
     // SAFETY: `leak_c_name` returns a `'static` NUL-terminated C string.
@@ -404,18 +404,59 @@ fn test_set_compression_scheme_builtin_custom_and_errors() {
         1
     );
 
-    // Calling `TIFFSetCompressionScheme` inside an EXIF custom dir errors cleanly (`Compression`
-    // tag absent from EXIF field registry).
-    assert_eq!(
-        // SAFETY: Valid `tif`.
-        unsafe { crate::dir_ffi::TIFFCreateEXIFDirectory(tif) },
+    // `TIFFSetCompressionScheme` does NOT mutate `TIFFTAG_COMPRESSION` (F22), so calling it inside
+    // an EXIF custom dir only runs the codec init hook and succeeds cleanly; conversely,
+    // `TIFFSetField(TIFFTAG_COMPRESSION, custom)` invokes `custom_codec_init` and rolls back if it returns 0.
+    unsafe extern "C-unwind" fn failing_codec_init(_tif: *mut TiffHandle, _scheme: c_int) -> c_int {
         0
-    );
-    assert_eq!(
-        // SAFETY: Valid `tif`.
-        unsafe { TIFFSetCompressionScheme(tif, 1) },
-        0
-    );
+    }
+    // SAFETY: Valid `tif`.
+    unsafe {
+        // `TIFFSetCompressionScheme` (even for LZW / custom schemes above) never mutated `TIFFTAG_COMPRESSION`.
+        let mut av = crate::tag_ffi::LibtiffRsArgValue::default();
+        assert_eq!(crate::tag_ffi::libtiff_rs_exec_get_field(tif, TIFFTAG_COMPRESSION, 0, &mut av), 1);
+        assert_eq!(av.u64_val, u64::from(COMPRESSION_NONE));
+
+        let reg_ok = TIFFRegisterCODEC(65102, c"SetFieldOk".as_ptr(), Some(custom_codec_init));
+        let reg_fail = TIFFRegisterCODEC(65103, c"SetFieldFail".as_ptr(), Some(failing_codec_init));
+        CUSTOM_INIT_CALLED.store(0, Ordering::SeqCst);
+        let tif_w = make_mem_handle("w");
+        assert_eq!(
+            crate::tag_ffi::libtiff_rs_exec_set_field(
+                tif_w,
+                TIFFTAG_COMPRESSION,
+                &crate::tag_ffi::LibtiffRsArgValue {
+                    kind: 3, // LRS_ARG_U16
+                    u64_val: 65102,
+                    ..Default::default()
+                },
+            ),
+            1
+        );
+        assert_eq!(CUSTOM_INIT_CALLED.load(Ordering::SeqCst), 65102);
+        assert_eq!(
+            crate::tag_ffi::libtiff_rs_exec_set_field(
+                tif_w,
+                TIFFTAG_COMPRESSION,
+                &crate::tag_ffi::LibtiffRsArgValue {
+                    kind: 3,
+                    u64_val: 65103,
+                    ..Default::default()
+                },
+            ),
+            0
+        );
+        // Verify previous value `65102` was restored on `failing_codec_init` returning 0.
+        let mut av_w = crate::tag_ffi::LibtiffRsArgValue::default();
+        assert_eq!(crate::tag_ffi::libtiff_rs_exec_get_field(tif_w, TIFFTAG_COMPRESSION, 0, &mut av_w), 1);
+        assert_eq!(av_w.u64_val, 65102);
+        TIFFUnRegisterCODEC(reg_ok);
+        TIFFUnRegisterCODEC(reg_fail);
+        drop(Box::from_raw(tif_w));
+
+        assert_eq!(crate::dir_ffi::TIFFCreateEXIFDirectory(tif), 0);
+        assert_eq!(TIFFSetCompressionScheme(tif, 1), 1);
+    }
 
     // Handle with `pipe == None` returns 0.
     {

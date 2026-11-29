@@ -87,7 +87,7 @@ unsafe fn opt_cstr(ptr: *const c_char) -> String {
     }
 }
 
-unsafe extern "C" fn rec_glob_err(module: *const c_char, fmt: *const c_char, ap: *mut c_void) {
+unsafe extern "C-unwind" fn rec_glob_err(module: *const c_char, fmt: *const c_char, ap: *mut c_void) {
     // SAFETY: `module`/`fmt`/`ap` come from C varargs shim for the duration of dispatch.
     unsafe {
         let mod_s = opt_cstr(module);
@@ -96,7 +96,7 @@ unsafe extern "C" fn rec_glob_err(module: *const c_char, fmt: *const c_char, ap:
     }
 }
 
-unsafe extern "C" fn rec_ext_err(
+unsafe extern "C-unwind" fn rec_ext_err(
     cd: ThandleT,
     module: *const c_char,
     fmt: *const c_char,
@@ -110,7 +110,7 @@ unsafe extern "C" fn rec_ext_err(
     }
 }
 
-unsafe extern "C" fn rec_glob_warn(module: *const c_char, fmt: *const c_char, ap: *mut c_void) {
+unsafe extern "C-unwind" fn rec_glob_warn(module: *const c_char, fmt: *const c_char, ap: *mut c_void) {
     // SAFETY: `module`/`fmt`/`ap` come from C varargs shim for the duration of dispatch.
     unsafe {
         let mod_s = opt_cstr(module);
@@ -119,7 +119,7 @@ unsafe extern "C" fn rec_glob_warn(module: *const c_char, fmt: *const c_char, ap
     }
 }
 
-unsafe extern "C" fn rec_ext_warn(
+unsafe extern "C-unwind" fn rec_ext_warn(
     cd: ThandleT,
     module: *const c_char,
     fmt: *const c_char,
@@ -133,7 +133,7 @@ unsafe extern "C" fn rec_ext_warn(
     }
 }
 
-unsafe extern "C" fn rec_extr(
+unsafe extern "C-unwind" fn rec_extr(
     _tif: *mut TiffHandle,
     ud: *mut c_void,
     module: *const c_char,
@@ -258,6 +258,10 @@ fn test_global_handlers_va_copy_and_extr_stop_semantics() {
         let _ = TIFFSetWarningHandlerExt(prev_ew);
         TIFFError(null(), c"default-err-null-mod".as_ptr());
         TIFFWarning(c"Mod".as_ptr(), c"default-warn".as_ptr());
+        // NULL module and NULL fmt must safely return without crashing (`#15`).
+        TIFFWarning(null(), c"warn-null-mod".as_ptr());
+        TIFFError(c"NullFmtErr".as_ptr(), null());
+        TIFFWarning(c"NullFmtWarn".as_ptr(), null());
 
         drop(Box::from_raw(tif));
         drop(_log_guard);

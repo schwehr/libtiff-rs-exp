@@ -33,14 +33,20 @@ fn test_tiff_get_version() {
         .expect("valid UTF-8");
     let first_line = ver.lines().next().expect("line 1 present");
     assert_eq!(first_line, "LIBTIFF, Version 4.7.2");
-    assert!(ver.contains("Implementation: libtiff-rs"));
+    assert_eq!(
+        ver,
+        "LIBTIFF, Version 4.7.2\nCopyright (c) 1988-1996 Sam Leffler\nCopyright (c) 1991-1996 Silicon Graphics, Inc."
+    );
 }
 
 #[test]
 fn test_c_shims_ready() {
+    let _dg = DIAG_HANDLER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     assert!(variadic_shim_ready());
     assert!(tiff_codecs::jpeg_bridge_ready());
-    // SAFETY: Test placeholder returns null with valid C string names and null callbacks.
+    // SAFETY: Null client callbacks fail open cleanly under test lock.
     let handle = unsafe {
         TIFFClientOpen(
             c"mem".as_ptr(),

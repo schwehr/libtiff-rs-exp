@@ -65,11 +65,11 @@ use crate::handle::{
     make_c_doc_tag_extender, ClientProcs, HandleOpenOpts, CTiffFieldInfo, CTiffTagMethods,
 };
 
-type VGetSetFn = Option<unsafe extern "C" fn(*mut TiffHandle, u32, *mut c_void) -> c_int>;
-type PrintDirFn = Option<unsafe extern "C" fn(*mut TiffHandle, *mut c_void, c_long)>;
+type VGetSetFn = Option<unsafe extern "C-unwind" fn(*mut TiffHandle, u32, *mut c_void) -> c_int>;
+type PrintDirFn = Option<unsafe extern "C-unwind" fn(*mut TiffHandle, *mut c_void, c_long)>;
 
 #[allow(improper_ctypes)]
-unsafe extern "C" {
+unsafe extern "C-unwind" {
     fn TIFFSetField(tif: *mut TiffHandle, tag: u32, ...) -> c_int;
     fn TIFFVSetField(tif: *mut TiffHandle, tag: u32, ap: *mut c_void) -> c_int;
     fn TIFFGetField(tif: *mut TiffHandle, tag: u32, ...) -> c_int;
@@ -80,7 +80,9 @@ unsafe extern "C" {
     fn libtiff_rs_default_vsetfield(tif: *mut TiffHandle, tag: u32, ap: *mut c_void) -> c_int;
     fn libtiff_rs_default_vgetfield(tif: *mut TiffHandle, tag: u32, ap: *mut c_void) -> c_int;
     fn libtiff_rs_default_printdir(tif: *mut TiffHandle, fd: *mut c_void, flags: c_long);
+}
 
+unsafe extern "C" {
     fn tmpfile() -> *mut c_void;
     fn rewind(stream: *mut c_void);
     fn fread(ptr: *mut c_void, size: usize, nmemb: usize, stream: *mut c_void) -> usize;
@@ -175,7 +177,6 @@ impl HandleBox {
 impl Drop for HandleBox {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            set_persample(self.ptr, false);
             // SAFETY: `self.ptr` was uniquely allocated with `Box::into_raw`.
             unsafe { drop(Box::from_raw(self.ptr)) };
         }
@@ -315,7 +316,7 @@ fn test_null_guards_and_empty_handle() {
         assert_eq!(TIFFFieldIsAnonymous(null()), 0);
 
         assert_eq!(TIFFDataWidth(-1), 0);
-        assert_eq!(TIFFDataWidth(0), 0);
+        assert_eq!(TIFFDataWidth(0), 1);
         assert_eq!(TIFFDataWidth(999), 0);
 
         let n_bad = c_str_lit("BadEmptyMerge");
@@ -397,7 +398,7 @@ fn test_null_guards_and_empty_handle() {
 #[test]
 fn test_scalar_tags_c_variadic_promotions_and_custom_scalars() {
     let _dg = diag_handler_lock();
-    let h = HandleBox::open_write("w");
+    let h = HandleBox::open_write("w8");
     let tif = h.as_ptr();
 
     let n_u8 = c_str_lit("CustomU8");
@@ -496,7 +497,7 @@ fn test_scalar_tags_c_variadic_promotions_and_custom_scalars() {
         assert_eq!(TIFFSetField(tif, 65106, 3.25_f64), 1);
         assert_eq!(TIFFSetField(tif, 65107, -9.875_f64), 1);
         assert_eq!(TIFFSetField(tif, 65108, -2.5_f64), 1);
-        assert_eq!(TIFFSetField(tif, 65109, 4096_u32), 1);
+        assert_eq!(TIFFSetField(tif, 65109, 4096_u64), 1);
         assert_eq!(TIFFSetField(tif, 65110, 8192_u64), 1);
 
         let mut u8v = 0_u8;
@@ -508,7 +509,7 @@ fn test_scalar_tags_c_variadic_promotions_and_custom_scalars() {
         let mut f32v = 0.0_f32;
         let mut f64v = 0.0_f64;
         let mut sratv = 0.0_f32;
-        let mut ifdv = 0_u32;
+        let mut ifdv = 0_u64;
         let mut ifd8v = 0_u64;
         assert_eq!(TIFFGetField(tif, 65100, &mut u8v), 1);
         assert_eq!(TIFFGetField(tif, 65101, &mut i8v), 1);
@@ -694,8 +695,8 @@ fn test_multi_arg_and_special_tags() {
 
         let mut ps_val = 99_i32;
         assert_eq!(TIFFSetField(tif, TIFFTAG_PERSAMPLE, 1_i32), 1);
-        assert_eq!(TIFFGetField(tif, TIFFTAG_PERSAMPLE, &mut ps_val), 1);
-        assert_eq!(ps_val, 1);
+        assert_eq!(TIFFGetField(tif, TIFFTAG_PERSAMPLE, &mut ps_val), 0);
+        assert_eq!(ps_val, 99);
         let mins = [1.0_f64, 2.0, 3.0];
         let maxs = [200.0_f64, 255.0, 210.0];
         assert_eq!(TIFFSetField(tif, TIFFTAG_SMINSAMPLEVALUE, mins.as_ptr()), 1);
@@ -778,15 +779,10 @@ fn test_multi_arg_and_special_tags() {
 
         let tf16: Vec<u16> = (0..16_u16).map(|i| i * 4096).collect();
         assert_eq!(TIFFSetField(t1, TIFFTAG_TRANSFERFUNCTION, tf16.as_ptr()), 1);
-        let sentinel = 0xDEAD_usize as *const u16;
-        let (mut r0, mut r1, mut r2) = (null::<u16>(), sentinel, sentinel);
-        assert_eq!(
-            TIFFGetField(t1, TIFFTAG_TRANSFERFUNCTION, &mut r0, &mut r1, &mut r2),
-            1
-        );
+        let mut r0: *const u16 = null();
+        // Grayscale (spp - extra == 1) takes ONLY 1 out-pointer in upstream/variadic shim (P0 #1).
+        assert_eq!(TIFFGetField(t1, TIFFTAG_TRANSFERFUNCTION, &mut r0), 1);
         assert_eq!(std::slice::from_raw_parts(r0, 16), &tf16[..]);
-        assert!(r1.is_null());
-        assert!(r2.is_null());
 
         let h_rgb = HandleBox::open_write("w");
         let trgb = h_rgb.as_ptr();
@@ -811,7 +807,7 @@ fn test_multi_arg_and_special_tags() {
         assert_eq!(TIFFGetFieldDefaulted(trgb, TIFFTAG_YCBCRCOEFFICIENTS, &mut ycc_def), 1);
         assert_eq!(TIFFGetFieldDefaulted(trgb, TIFFTAG_REFERENCEBLACKWHITE, &mut rbw_def), 1);
         assert_eq!(TIFFGetFieldDefaulted(trgb, TIFFTAG_DATATYPE, &mut dt_def), 1);
-        assert_eq!(dt_def, 2);
+        assert_eq!(dt_def, 0);
 
         assert_eq!(TIFFSetField(trgb, TIFFTAG_BITSPERSAMPLE, 32_i32), 1);
         assert_eq!(TIFFSetField(trgb, TIFFTAG_COLORMAP, d0, d1, d2), 0);
@@ -826,7 +822,7 @@ fn test_custom_merge_extender_and_field_accessors() {
     static EXTENDER_CALLED: AtomicBool = AtomicBool::new(false);
     static EXTENDER_MERGE_RC: AtomicBool = AtomicBool::new(false);
 
-    unsafe extern "C" fn custom_extender(tif: *mut TiffHandle) {
+    unsafe extern "C-unwind" fn custom_extender(tif: *mut TiffHandle) {
         EXTENDER_CALLED.store(true, Ordering::SeqCst);
         let name = c_str_lit("ExtenderMergedTag");
         let info = make_field_info(65200, 1, 1, TiffDataType::Long, 1, 0, &name);
@@ -845,7 +841,7 @@ fn test_custom_merge_extender_and_field_accessors() {
     // SAFETY: Serialized by `extender_lock()` across tests.
     let prev = unsafe { TIFFSetTagExtender(Some(custom_extender)) };
 
-    let h = HandleBox::open_write("w");
+    let h = HandleBox::open_write("w8");
     let tif = h.as_ptr();
     let tif_slot = Arc::new(AtomicUsize::new(tif as usize));
     {
@@ -994,7 +990,7 @@ fn test_custom_merge_extender_and_field_accessors() {
         assert_eq!(TIFFGetTagListEntry(tif, cnt + 100), u32::MAX);
         assert_eq!(TIFFUnsetField(tif, 65201), 1);
         assert_eq!(TIFFGetField(tif, 65201, &mut g_u16p), 0);
-        assert_eq!(TIFFUnsetField(tif, 65201), 0);
+        assert_eq!(TIFFUnsetField(tif, 65201), 1);
         assert_eq!(TIFFUnsetField(tif, TIFFTAG_PERSAMPLE), 1);
 
         let f_w = TIFFFindField(tif, TIFFTAG_IMAGEWIDTH, 0);
@@ -1027,7 +1023,7 @@ fn test_custom_merge_extender_and_field_accessors() {
         assert_eq!(TIFFFieldSetGetCountSize(f_c16), 2);
         assert_eq!(TIFFFieldSetGetSize(f_c32), 4);
         assert_eq!(TIFFFieldSetGetCountSize(f_c32), 4);
-        assert_eq!(TIFFFieldSetGetSize(f_tf), 0);
+        assert_eq!(TIFFFieldSetGetSize(f_tf), 1);
 
         assert!(TIFFFieldWithTag(tif, 65999).is_null());
         assert!(TIFFFieldWithName(tif, c_str_lit("NoSuchTagXYZ").as_ptr()).is_null());
@@ -1061,30 +1057,30 @@ fn test_tag_methods_chaining_and_printdir() {
     static SAVED_VGET: OnceLock<VGetSetFn> = OnceLock::new();
     static SAVED_PRINT: OnceLock<PrintDirFn> = OnceLock::new();
 
-    unsafe extern "C" fn custom_vset(tif: *mut TiffHandle, tag: u32, ap: *mut c_void) -> c_int {
+    unsafe extern "C-unwind" fn custom_vset(tif: *mut TiffHandle, tag: u32, ap: *mut c_void) -> c_int {
         HOOK_CALLED.fetch_add(1, Ordering::SeqCst);
         let orig = SAVED_VSET.get().copied().flatten().unwrap();
         // SAFETY: Forwards intact `TIFFVSetField` arguments to original hook.
         unsafe { orig(tif, tag, ap) }
     }
 
-    unsafe extern "C" fn custom_vget(tif: *mut TiffHandle, tag: u32, ap: *mut c_void) -> c_int {
+    unsafe extern "C-unwind" fn custom_vget(tif: *mut TiffHandle, tag: u32, ap: *mut c_void) -> c_int {
         HOOK_CALLED.fetch_add(1, Ordering::SeqCst);
         let orig = SAVED_VGET.get().copied().flatten().unwrap();
         // SAFETY: Forwards intact `TIFFVGetField` arguments to original hook.
         unsafe { orig(tif, tag, ap) }
     }
 
-    unsafe extern "C" fn custom_print(tif: *mut TiffHandle, fd: *mut c_void, flags: c_long) {
+    unsafe extern "C-unwind" fn custom_print(tif: *mut TiffHandle, fd: *mut c_void, flags: c_long) {
         PRINT_HOOK_CALLED.store(true, Ordering::SeqCst);
-        let orig = SAVED_PRINT.get().copied().flatten().unwrap();
-        // SAFETY: Forwards intact `TIFFPrintDirectory` arguments to original hook.
-        unsafe { orig(tif, fd, flags) };
+        if let Some(orig) = SAVED_PRINT.get().copied().flatten() {
+            // SAFETY: Forwards intact `TIFFPrintDirectory` arguments to optional original hook.
+            unsafe { orig(tif, fd, flags) };
+        }
     }
 
     let _ = SAVED_VSET.set(Some(libtiff_rs_default_vsetfield));
     let _ = SAVED_VGET.set(Some(libtiff_rs_default_vgetfield));
-    let _ = SAVED_PRINT.set(Some(libtiff_rs_default_printdir));
 
     let bytes = build_written_tiff(false, false, 2);
     let h = HandleBox::open_mem(bytes, "r");
@@ -1094,6 +1090,8 @@ fn test_tag_methods_chaining_and_printdir() {
     unsafe {
         let tm: *mut CTiffTagMethods = TIFFAccessTagMethods(tif);
         assert!(!tm.is_null());
+        assert!((*tm).printdir.is_none());
+        let _ = SAVED_PRINT.set((*tm).printdir);
 
         (*tm).vsetfield = Some(custom_vset);
         (*tm).vgetfield = Some(custom_vget);
@@ -1110,7 +1108,7 @@ fn test_tag_methods_chaining_and_printdir() {
         let mut fill = 0_u16;
         assert_eq!(TIFFGetFieldDefaulted(tif, TIFFTAG_FILLORDER, &mut fill), 1);
         assert_eq!(fill, 1);
-        assert!(HOOK_CALLED.load(Ordering::SeqCst) >= 3);
+        assert_eq!(HOOK_CALLED.load(Ordering::SeqCst), 2);
 
         let fp = tmpfile();
         assert!(!fp.is_null());
@@ -1444,10 +1442,10 @@ fn test_codec_pseudo_tags() {
         );
         assert_eq!(TIFFSetField(ts, TIFFTAG_SGILOGDATAFMT, 2_i32), 1);
         assert_eq!(TIFFSetField(ts, TIFFTAG_SGILOGENCODE, 1_i32), 1);
-        let (mut sfmt, mut senc) = (0_i32, 0_i32);
+        let (mut sfmt, mut senc) = (0_i32, 99_i32);
         assert_eq!(TIFFGetField(ts, TIFFTAG_SGILOGDATAFMT, &mut sfmt), 1);
-        assert_eq!(TIFFGetField(ts, TIFFTAG_SGILOGENCODE, &mut senc), 1);
-        assert_eq!((sfmt, senc), (2, 1));
+        assert_eq!(TIFFGetField(ts, TIFFTAG_SGILOGENCODE, &mut senc), 0);
+        assert_eq!((sfmt, senc), (2, 99));
     }
 }
 
@@ -1456,7 +1454,7 @@ fn test_additional_edge_cases_and_gps_fields() {
     let _dg = diag_handler_lock();
     // 1. Extender failure inside active extender callback.
     {
-        unsafe extern "C" fn failing_extender(tif: *mut TiffHandle) {
+        unsafe extern "C-unwind" fn failing_extender(tif: *mut TiffHandle) {
             let empty_name = c_str_lit("");
             let bad_fi = CTiffFieldInfo {
                 field_tag: 65350,
@@ -1527,9 +1525,9 @@ fn test_additional_edge_cases_and_gps_fields() {
     // SAFETY: `tif` is a live writable handle with valid descriptors and stack buffers.
     unsafe {
         assert_eq!(TIFFMergeFieldInfo(tif, infos.as_ptr(), infos.len() as u32), 0);
-        // SetGetSize/CountSize for Other/Notype returns 0.
+        // SetGetSize/CountSize for Other/Notype returns 1 / 0 matching upstream `TIFFFieldSetGetSize`.
         let f_other = TIFFFindField(tif, 65314, 0);
-        assert_eq!(TIFFFieldSetGetSize(f_other), 0);
+        assert_eq!(TIFFFieldSetGetSize(f_other), 1);
         assert_eq!(TIFFFieldSetGetCountSize(f_other), 0);
         assert_eq!(TIFFSetField(tif, 65314, 1_i32), 0);
 
@@ -1539,11 +1537,11 @@ fn test_additional_edge_cases_and_gps_fields() {
         let first_gps_tag = (*(*gps_arr).fields).field_tag;
         assert!(first_gps_tag < 65000);
 
-        // Rational/SRational edge values (`0.0`, `<0.0`, `> u32::MAX`, `NaN`) + codec set_field Err.
+        // Rational/SRational edge values (`0.0`, `<0.0`, `> u32::MAX`, `NaN`) + deferred JPEGQUALITY.
         assert_eq!(TIFFSetField(tif, TIFFTAG_COMPRESSION, c_int::from(COMPRESSION_JPEG)), 1);
-        assert_eq!(TIFFSetField(tif, TIFFTAG_JPEGQUALITY, 200_i32), 0);
+        assert_eq!(TIFFSetField(tif, TIFFTAG_JPEGQUALITY, 200_i32), 1);
         assert_eq!(TIFFSetField(tif, TIFFTAG_COMPRESSION, c_int::from(COMPRESSION_NONE)), 1);
-        assert_eq!(TIFFSetField(tif, TIFFTAG_XRESOLUTION, -1.0_f64), 1);
+        assert_eq!(TIFFSetField(tif, TIFFTAG_XRESOLUTION, -1.0_f64), 0);
         assert_eq!(TIFFSetField(tif, TIFFTAG_XPOSITION, 0.0_f64), 1);
         let rat_ok = [0.25_f32, 1.5_f32];
         let srat_ok = [-0.5_f32, 3.25_f32];
@@ -1577,27 +1575,31 @@ fn test_additional_edge_cases_and_gps_fields() {
         assert_eq!(TIFFGetField(tif, 65313, &mut c32, &mut pvoid), 1);
         assert_eq!(c32, 1);
 
-        // Non-zero C32 Ifd & Float & Double & U64 coercion.
-        let ifd_vals = [1024_u32, 2048];
+        // Non-zero C32 Ifd & Float & Double & U64 coercion (`TIFF_IFD` uses `TIFF_SETGET_C32_IFD8` -> `u64` array).
+        let ifd_vals = [1024_u64, 2048];
         let f_vals = [1.5_f32, 2.5];
         let d_vals = [10.25_f64, 20.5];
         assert_eq!(TIFFSetField(tif, 65311, 2_u32, ifd_vals.as_ptr()), 1);
         assert_eq!(TIFFSetField(tif, 65304, 2_u32, f_vals.as_ptr()), 1);
         assert_eq!(TIFFSetField(tif, 65305, 2_u32, d_vals.as_ptr()), 1);
-        let (mut p_ifd, mut p_f, mut p_d) = (null::<u32>(), null::<f32>(), null::<f64>());
+        let (mut p_ifd, mut p_f, mut p_d) = (null::<u64>(), null::<f32>(), null::<f64>());
         assert_eq!(TIFFGetField(tif, 65311, &mut c32, &mut p_ifd), 1);
         assert_eq!(TIFFGetField(tif, 65304, &mut c32, &mut p_f), 1);
         assert_eq!(TIFFGetField(tif, 65305, &mut c32, &mut p_d), 1);
         assert_eq!(std::slice::from_raw_parts(p_ifd, 2), &ifd_vals);
 
-        // SMinSampleValue / SMaxSampleValue scalar->persample array expansion on 3-sample image.
+        // SMinSampleValue / SMaxSampleValue canceled on SamplesPerPixel change, then scalar->persample array expansion.
         assert_eq!(TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 8_i32), 1);
         assert_eq!(TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 1_i32), 1);
         assert_eq!(TIFFSetField(tif, TIFFTAG_SMINSAMPLEVALUE, 5.0_f64), 1);
         assert_eq!(TIFFSetField(tif, TIFFTAG_SMAXSAMPLEVALUE, 200.0_f64), 1);
         assert_eq!(TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 3_i32), 1);
-        assert_eq!(TIFFSetField(tif, TIFFTAG_PERSAMPLE, 1_i32), 1);
         let (mut pmin, mut pmax) = (null::<f64>(), null::<f64>());
+        assert_eq!(TIFFGetField(tif, TIFFTAG_SMINSAMPLEVALUE, &mut pmin), 0);
+        assert_eq!(TIFFGetField(tif, TIFFTAG_SMAXSAMPLEVALUE, &mut pmax), 0);
+        assert_eq!(TIFFSetField(tif, TIFFTAG_SMINSAMPLEVALUE, 5.0_f64), 1);
+        assert_eq!(TIFFSetField(tif, TIFFTAG_SMAXSAMPLEVALUE, 200.0_f64), 1);
+        assert_eq!(TIFFSetField(tif, TIFFTAG_PERSAMPLE, 1_i32), 1);
         assert_eq!(TIFFGetField(tif, TIFFTAG_SMINSAMPLEVALUE, &mut pmin), 1);
         assert_eq!(TIFFGetField(tif, TIFFTAG_SMAXSAMPLEVALUE, &mut pmax), 1);
         assert_eq!(std::slice::from_raw_parts(pmin, 3), &[5.0, 5.0, 5.0]);
@@ -1669,7 +1671,7 @@ fn test_stage6b_remaining_branch_coverage() {
 
     // 2. `TIFFMergeFieldInfo` descriptor validation errors inside & outside extender hook.
     {
-        unsafe extern "C" fn bad_desc_extender(tif: *mut TiffHandle) {
+        unsafe extern "C-unwind" fn bad_desc_extender(tif: *mut TiffHandle) {
             let nm = c_str_lit("BadReadCount");
             let bad_fi = CTiffFieldInfo {
                 field_tag: 65351,
@@ -1742,19 +1744,19 @@ fn test_stage6b_remaining_branch_coverage() {
 
     let mut arena = crate::handle::DirScratchArena::new();
     let (cnt_b, ptr_b) =
-        tag_value_into_arena(&mut arena, &TagValue::Byte(b"abc".to_vec()), LRS_ELEM_ASCII)
+        tag_value_into_arena(&mut arena, 65361, &TagValue::Byte(b"abc".to_vec()), LRS_ELEM_ASCII)
             .expect("byte ascii");
     assert_eq!(cnt_b, 4);
     assert!(!ptr_b.is_null());
     let (cnt_u16, ptr_u16) =
-        tag_value_into_arena(&mut arena, &TagValue::Byte(vec![7, 9]), LRS_ELEM_U16)
+        tag_value_into_arena(&mut arena, 65362, &TagValue::Byte(vec![7, 9]), LRS_ELEM_U16)
             .expect("byte to u16");
     assert_eq!(cnt_u16, 2);
     // SAFETY: `ptr_u16` holds 2 `u16` values allocated in `arena`.
     assert_eq!(unsafe { std::slice::from_raw_parts(ptr_u16.cast::<u16>(), 2) }, &[7, 9]);
-    assert!(tag_value_into_arena(&mut arena, &TagValue::Float(vec![1.0]), LRS_ELEM_ASCII).is_none());
-    assert!(tag_value_into_arena(&mut arena, &TagValue::Ascii(vec![0]), LRS_ELEM_FLOAT).is_none());
-    assert!(tag_value_into_arena(&mut arena, &TagValue::Ascii(vec![0]), LRS_ELEM_DOUBLE).is_none());
+    assert!(tag_value_into_arena(&mut arena, 65363, &TagValue::Float(vec![1.0]), LRS_ELEM_ASCII).is_none());
+    assert!(tag_value_into_arena(&mut arena, 65364, &TagValue::Ascii(vec![0]), LRS_ELEM_FLOAT).is_none());
+    assert!(tag_value_into_arena(&mut arena, 65365, &TagValue::Ascii(vec![0]), LRS_ELEM_DOUBLE).is_none());
 
     assert_eq!(tag_value_to_u64s(&TagValue::Long8(vec![11, 22])), Some(vec![11, 22]));
     assert_eq!(tag_value_to_u64s(&TagValue::Short(vec![3, 4])), Some(vec![3, 4]));
@@ -1861,5 +1863,885 @@ fn test_stage6b_remaining_branch_coverage() {
     unsafe {
         let mut offs = null::<u64>();
         assert_eq!(TIFFGetField(h_bad_strile.as_ptr(), TIFFTAG_STRIPOFFSETS, &mut offs), 0);
+    }
+}
+
+#[test]
+fn test_wave6d1_tag_parity_validation_caching_and_isolation() {
+    let _dg = diag_handler_lock();
+
+    // 1. `P0 #1`: 3-sample TransferFunction given 1 table replicates `p0 == p1 == p2`, and
+    //    `#13`: BitsPerSample == 0 or > 16 is rejected safely without shift UB.
+    let h_tf = HandleBox::open_write("w");
+    let t_tf = h_tf.as_ptr();
+    // SAFETY: Valid live handle `t_tf`.
+    unsafe {
+        assert_eq!(TIFFSetField(t_tf, TIFFTAG_BITSPERSAMPLE, 4_i32), 1);
+        assert_eq!(TIFFSetField(t_tf, TIFFTAG_SAMPLESPERPIXEL, 3_i32), 1);
+        let one_tbl = vec![123_u16; 16];
+        {
+            let hr = &*t_tf;
+            let mut pipe_ref = hr.pipe.borrow_mut();
+            pipe_ref
+                .as_mut()
+                .unwrap()
+                .set_field(TIFFTAG_TRANSFERFUNCTION, TagValue::Short(one_tbl.clone()))
+                .unwrap();
+        }
+        let (mut p0, mut p1, mut p2) = (null::<u16>(), null::<u16>(), null::<u16>());
+        assert_eq!(TIFFGetField(t_tf, TIFFTAG_TRANSFERFUNCTION, &mut p0, &mut p1, &mut p2), 1);
+        assert!(!p0.is_null() && p1 == p0 && p2 == p0);
+        assert_eq!(std::slice::from_raw_parts(p0, 16), &one_tbl[..]);
+
+        assert_eq!(TIFFSetField(t_tf, TIFFTAG_BITSPERSAMPLE, 0_i32), 1);
+        assert_eq!(TIFFSetField(t_tf, TIFFTAG_TRANSFERFUNCTION, one_tbl.as_ptr(), one_tbl.as_ptr(), one_tbl.as_ptr()), 0);
+        assert_eq!(TIFFSetField(t_tf, TIFFTAG_BITSPERSAMPLE, 17_i32), 1);
+        assert_eq!(TIFFSetField(t_tf, TIFFTAG_COLORMAP, one_tbl.as_ptr(), one_tbl.as_ptr(), one_tbl.as_ptr()), 0);
+    }
+
+    // 2. `P0 #2` + `#12` + `F1` + `F3` + `F4` + `F20` + `F21`: persample isolation, per-tag arena,
+    //    `OkToChangeTag`, bad scalar validations, `PREDICTOR` missing plugin, `FAXFILLFUNC`, `SGILOGDATAFMT`.
+    let h1 = HandleBox::open_write("w");
+    let h2 = HandleBox::open_write("w");
+    let tif1 = h1.as_ptr();
+    let tif2 = h2.as_ptr();
+    unsafe extern "C-unwind" fn dummy_fax_fill(_buf: *mut u8, _runs: *mut u32, _erun: *mut u32, _lastx: u32) {}
+    // SAFETY: Valid handles `tif1` and `tif2`.
+    unsafe {
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_PERSAMPLE, 1_i32), 1);
+        assert!(!(*tif2).persample.get());
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_COMPRESSION, c_int::from(COMPRESSION_NONE)), 1);
+        let mut pred_def = 99_u16;
+        assert_eq!(TIFFGetFieldDefaulted(tif1, TIFFTAG_PREDICTOR, &mut pred_def), 0);
+        assert_eq!(pred_def, 0);
+
+        // Bad value validations (`F4`).
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_ORIENTATION, 9_i32), 0);
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_FILLORDER, 3_i32), 0);
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_SAMPLESPERPIXEL, 0_i32), 0);
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_PLANARCONFIG, 3_i32), 0);
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_RESOLUTIONUNIT, 9_i32), 0);
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_SAMPLEFORMAT, 9_i32), 0);
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_ROWSPERSTRIP, 0_u32), 0);
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_TILEWIDTH, 10_u32), 0);
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_TILEDEPTH, 0_u32), 0);
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_XRESOLUTION, f64::NAN), 0);
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_SAMPLESPERPIXEL, 1_i32), 1);
+        let xs = [1_u16];
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_EXTRASAMPLES, 1_i32, xs.as_ptr()), 0);
+
+        // Per-tag arena isolation: mutating `Software` does not invalidate `ImageDescription` pointer (`#12`).
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_IMAGEDESCRIPTION, c_str_lit("descA").as_ptr()), 1);
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_SOFTWARE, c_str_lit("swB").as_ptr()), 1);
+        let mut p_desc: *const c_char = null();
+        assert_eq!(TIFFGetField(tif1, TIFFTAG_IMAGEDESCRIPTION, &mut p_desc), 1);
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_SOFTWARE, c_str_lit("swB2").as_ptr()), 1);
+        assert_eq!(CStr::from_ptr(p_desc).to_str().unwrap(), "descA");
+
+        // Pseudo-tag defaults (`-1` for SGILOG/PIXARLOG before explicit set) & `FAXFILLFUNC`.
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_COMPRESSION, c_int::from(COMPRESSION_SGILOG)), 1);
+        let mut sfmt = 0_i32;
+        assert_eq!(TIFFGetField(tif1, TIFFTAG_SGILOGDATAFMT, &mut sfmt), 1);
+        assert_eq!(sfmt, -1);
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_COMPRESSION, c_int::from(COMPRESSION_PIXARLOG)), 1);
+        let mut pfmt = 0_i32;
+        assert_eq!(TIFFGetField(tif1, TIFFTAG_PIXARLOGDATAFMT, &mut pfmt), 1);
+        assert_eq!(pfmt, -1);
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_COMPRESSION, c_int::from(COMPRESSION_CCITTFAX3)), 1);
+        assert_eq!(TIFFSetField(tif1, TIFFTAG_FAXFILLFUNC, dummy_fax_fill as *const c_void), 1);
+        let mut got_ff: *const c_void = null();
+        assert_eq!(TIFFGetField(tif1, TIFFTAG_FAXFILLFUNC, &mut got_ff), 1);
+        assert_eq!(got_ff as usize, dummy_fax_fill as *const c_void as usize);
+
+        // ClassicTIFF `LONG8` > u32::MAX rejected (`F4`).
+        let n_u64 = c_str_lit("ClassicLong8");
+        let fi_u64 = make_field_info(65410, 1, 1, TiffDataType::Long8, 1, 0, &n_u64);
+        assert_eq!(TIFFMergeFieldInfo(tif1, &fi_u64, 1), 0);
+        assert_eq!(TIFFSetField(tif1, 65410, 0x1_0000_0001_u64), 0);
+    }
+
+    // 3. `F3` (`OkToChangeTag` after writing begins) + `#7` (cached strile array reuse & cumulated limit).
+    let bytes = build_written_tiff(false, false, 2);
+    let mut mem = MemoryIo::new("write_lock.tif");
+    mem.write_at(0, &bytes).unwrap();
+    let pipe = TiffPipeline::open(Box::new(SharedMemIo::new("wlock.tif")), "w").unwrap();
+    let h_w = HandleBox::from_pipeline(Some(pipe), "wlock.tif", 2);
+    let tw = h_w.as_ptr();
+    // SAFETY: `tw` is valid.
+    unsafe {
+        assert_eq!(TIFFSetField(tw, TIFFTAG_IMAGEWIDTH, 4_u32), 1);
+        assert_eq!(TIFFSetField(tw, TIFFTAG_IMAGELENGTH, 2_u32), 1);
+        assert_eq!(TIFFSetField(tw, TIFFTAG_BITSPERSAMPLE, 8_i32), 1);
+        assert_eq!(TIFFSetField(tw, TIFFTAG_SAMPLESPERPIXEL, 1_i32), 1);
+        assert_eq!(TIFFSetField(tw, TIFFTAG_ROWSPERSTRIP, 2_u32), 1);
+        assert_eq!(crate::io_ffi::TIFFWriteScanline(tw, [1_u8, 2, 3, 4].as_ptr().cast_mut().cast(), 0, 0), 1);
+        // Once writing starts (`been_writing == true`), `ImageWidth` cannot change, while `ImageLength` can (`F3`).
+        assert_eq!(TIFFSetField(tw, TIFFTAG_IMAGEWIDTH, 8_u32), 0);
+        assert_eq!(TIFFSetField(tw, TIFFTAG_IMAGELENGTH, 4_u32), 1);
+    }
+
+    let h_r1 = HandleBox::open_mem(bytes.clone(), "r");
+    // SAFETY: Repeated `TIFFGetField(TIFFTAG_STRIPOFFSETS)` returns identical cached arena pointer (`F4`).
+    unsafe {
+        let mut p_first = null::<u64>();
+        let mut p_second = null::<u64>();
+        assert_eq!(TIFFGetField(h_r1.as_ptr(), TIFFTAG_STRIPOFFSETS, &mut p_first), 1);
+        assert_eq!(TIFFGetField(h_r1.as_ptr(), TIFFTAG_STRIPOFFSETS, &mut p_second), 1);
+        assert_eq!(p_first, p_second);
+    }
+
+    // Tight `max_cumulated_mem_alloc` rejects caching strile arrays on `TIFFGetField`.
+    let lim_opts = tiff_core::alloc::OpenOptions {
+        max_cumulated_mem_alloc: 8192,
+        ..Default::default()
+    };
+    let mem_lim = SharedMemIo::new("lim.tif");
+    mem_lim.0.lock().unwrap().write_at(0, &bytes).unwrap();
+    let mut p_lim = TiffPipeline::open_with_options(
+        Box::new(mem_lim),
+        "r",
+        lim_opts,
+        Arc::new(crate::handle::CapiDiagnosticHandler::new(
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            HandleOpenOpts::default(),
+        )),
+        tiff_codecs::registry::CodecRegistry::default_registry().clone(),
+    )
+    .expect("open lim");
+    while p_lim.tracker_mut().record_alloc(8, "fill").is_ok() {}
+    let h_lim = HandleBox::from_pipeline(Some(p_lim), "lim.tif", 0);
+    // SAFETY: `h_lim` is valid; strile cache allocation exceeds remaining `max_cumulated_mem_alloc` budget.
+    unsafe {
+        let mut p_offs = null::<u64>();
+        assert_eq!(TIFFGetField(h_lim.as_ptr(), TIFFTAG_STRIPOFFSETS, &mut p_offs), 0);
+    }
+
+    // 4. Re-entrancy guards on `TIFFUnsetField`/`TIFFMergeFieldInfo`/`_TIFFRewriteField`/`TIFFSetField`
+    //    and `TIFFGetTagListCount`/`TIFFGetTagListEntry` during active extender hook (`#10`), plus
+    //    `OkToChangeTag` special `DOTRANGE` while writing (`F3`).
+    unsafe extern "C-unwind" fn tag_list_extender(tif: *mut TiffHandle) {
+        // SAFETY: Active extender hook guarantees valid `tif` without borrowing `pipe`.
+        unsafe {
+            assert_eq!(TIFFGetTagListCount(tif), 0);
+            assert_eq!(TIFFGetTagListEntry(tif, 0), u32::MAX);
+        }
+    }
+    struct ExtenderGuard(crate::handle::TIFFExtendProc);
+    impl Drop for ExtenderGuard {
+        fn drop(&mut self) {
+            // SAFETY: Restores prior global tag extender on scope exit.
+            let _ = unsafe { TIFFSetTagExtender(self.0) };
+        }
+    }
+    // SAFETY: Protected by `diag_handler_lock()`.
+    let _ext_guard = ExtenderGuard(unsafe { TIFFSetTagExtender(Some(tag_list_extender)) });
+    let h_re = HandleBox::open_write("w");
+    let tr = h_re.as_ptr();
+    {
+        let mut reg = tiff_io::field::FieldRegistry::standard();
+        let ident = tiff_io::DocIdentity {
+            name: "ext.tif".into(),
+            mode: tiff_io::OpenMode::parse("w").unwrap(),
+            clientdata_token: 0,
+        };
+        let slot = Arc::new(AtomicUsize::new(tr as usize));
+        let ext_cb = make_c_doc_tag_extender(slot);
+        ext_cb(&mut reg, &ident).unwrap();
+    }
+    drop(_ext_guard);
+
+    // SAFETY: `tr` is a valid live handle.
+    unsafe {
+        assert_eq!(TIFFSetField(tr, TIFFTAG_IMAGEWIDTH, 4_u32), 1);
+        assert_eq!(TIFFSetField(tr, TIFFTAG_IMAGELENGTH, 2_u32), 1);
+        assert_eq!(TIFFSetField(tr, TIFFTAG_BITSPERSAMPLE, 8_i32), 1);
+        assert_eq!(TIFFSetField(tr, TIFFTAG_SAMPLESPERPIXEL, 1_i32), 1);
+        assert_eq!(TIFFSetField(tr, TIFFTAG_ROWSPERSTRIP, 2_u32), 1);
+        assert_eq!(crate::io_ffi::TIFFWriteScanline(tr, [1_u8, 2, 3, 4].as_ptr().cast_mut().cast(), 0, 0), 1);
+        assert_eq!(TIFFSetField(tr, TIFFTAG_DOTRANGE, 0_i32, 255_i32), 0);
+        assert_eq!(TIFFSetField(tr, TIFFTAG_MATTEING, 1_i32), 0);
+
+        let _held = (*tr).pipe.borrow_mut();
+        assert_eq!(TIFFUnsetField(tr, TIFFTAG_SOFTWARE), 0);
+        let nm = c_str_lit("ReentTag");
+        let fi = make_field_info(65411, 1, 1, TiffDataType::Long, 1, 0, &nm);
+        assert_eq!(TIFFMergeFieldInfo(tr, &fi, 1), -1);
+        let mut one = 1_u32;
+        assert_eq!(_TIFFRewriteField(tr, 256, 4, 1, (&raw mut one).cast()), 0);
+        assert_eq!(TIFFSetField(tr, TIFFTAG_ORIENTATION, 1_i32), 0);
+        assert_eq!(TIFFSetField(tr, TIFFTAG_MATTEING, 1_i32), 0);
+        assert_eq!(TIFFGetTagListCount(tr), 0);
+        assert_eq!(TIFFGetTagListEntry(tr, 0), u32::MAX);
+        assert_eq!(libtiff_rs_vget_field_precheck(tr, TIFFTAG_ORIENTATION), 0);
+        let (mut pout, mut plen) = (null_mut::<c_char>(), 0_usize);
+        assert_eq!(libtiff_rs_format_printdir(tr, 0, &mut pout, &mut plen), 0);
+    }
+}
+
+#[test]
+fn test_wave6d1_tag_coverage_edges() {
+    use tiff_core::tags::{EXTRASAMPLE_ASSOCALPHA, SAMPLEFORMAT_INT, SAMPLEFORMAT_VOID};
+    let _dg = diag_handler_lock();
+
+    // 1. Read-only `TileWidth % 16 != 0` warning, wrong strile tag (`TILEOFFSETS` on stripped),
+    //    `TIFFGetField(DATATYPE)` non-defaulted, `MATTEING == 0` / unset, and `ZSTD_LEVEL` warning.
+    let bytes = build_written_tiff(false, false, 1);
+    let h_r = HandleBox::open_mem(bytes.clone(), "r");
+    let rtif = h_r.as_ptr();
+    // SAFETY: `rtif` is valid.
+    unsafe {
+        let mut offs_bad: *const u64 = null();
+        assert_eq!(TIFFGetField(rtif, TIFFTAG_TILEOFFSETS, &mut offs_bad), 0);
+        assert_eq!(libtiff_rs_vget_field_precheck(null_mut(), TIFFTAG_IMAGEWIDTH), 0);
+        assert_eq!(libtiff_rs_vget_field_precheck(rtif, TIFFTAG_STRIPOFFSETS), 1);
+        assert_eq!(libtiff_rs_vget_field_precheck(rtif, TIFFTAG_STRIPBYTECOUNTS), 1);
+        assert_eq!(TIFFSetField(rtif, TIFFTAG_TILEWIDTH, 10_u32), 1);
+        assert_eq!(TIFFSetField(rtif, TIFFTAG_TILEWIDTH, 0_u32), 0);
+        assert_eq!(TIFFUnsetField(rtif, TIFFTAG_TILEWIDTH), 1);
+
+        let mut dt = 99_u16;
+        assert_eq!(TIFFGetField(rtif, TIFFTAG_DATATYPE, &mut dt), 0);
+        assert_eq!(TIFFSetField(rtif, TIFFTAG_SAMPLEFORMAT, c_int::from(SAMPLEFORMAT_UINT)), 1);
+        assert_eq!(TIFFGetField(rtif, TIFFTAG_DATATYPE, &mut dt), 1);
+        assert_eq!(dt, DATATYPE_UINT);
+        assert_eq!(TIFFSetField(rtif, TIFFTAG_SAMPLEFORMAT, c_int::from(SAMPLEFORMAT_INT)), 1);
+        assert_eq!(TIFFGetField(rtif, TIFFTAG_DATATYPE, &mut dt), 1);
+        assert_eq!(dt, DATATYPE_INT);
+        assert_eq!(TIFFSetField(rtif, TIFFTAG_SAMPLEFORMAT, c_int::from(SAMPLEFORMAT_IEEEFP)), 1);
+        assert_eq!(TIFFGetField(rtif, TIFFTAG_DATATYPE, &mut dt), 1);
+        assert_eq!(dt, DATATYPE_IEEEFP);
+        assert_eq!(TIFFSetField(rtif, TIFFTAG_SAMPLEFORMAT, c_int::from(SAMPLEFORMAT_VOID)), 1);
+        assert_eq!(TIFFGetField(rtif, TIFFTAG_DATATYPE, &mut dt), 1);
+        assert_eq!(dt, DATATYPE_VOID);
+
+        assert_eq!(TIFFUnsetField(rtif, 999_999), 0);
+        let mut m = 0_u16;
+        assert_eq!(TIFFGetField(rtif, TIFFTAG_MATTEING, &mut m), 0);
+        assert_eq!(TIFFSetField(rtif, TIFFTAG_MATTEING, 0_i32), 1);
+        assert_eq!(TIFFSetField(rtif, TIFFTAG_MATTEING, 1_i32), 1);
+        assert_eq!(TIFFGetField(rtif, TIFFTAG_MATTEING, &mut m), 1);
+        assert_eq!(m, 1);
+
+        // Cache `STRIPOFFSETS`, then test `_TIFFRewriteField` / `TIFFUnsetField` invalidation + `NOTYPE`.
+        let mut p_so: *const u64 = null();
+        assert_eq!(TIFFGetField(rtif, TIFFTAG_STRIPOFFSETS, &mut p_so), 1);
+        assert!(!p_so.is_null());
+        let mut one = 1_u32;
+        assert_eq!(_TIFFRewriteField(rtif, TIFFTAG_IMAGEWIDTH as u16, 0, 1, (&raw mut one).cast()), 0);
+        assert_eq!(
+            _TIFFRewriteField(rtif, TIFFTAG_ROWSPERSTRIP as u16, 4, 1, (&raw mut one).cast()),
+            0
+        );
+        let h_rp = HandleBox::open_mem(bytes.clone(), "r+");
+        let rptif = h_rp.as_ptr();
+        let mut p_rp: *const u64 = null();
+        assert_eq!(TIFFGetField(rptif, TIFFTAG_STRIPOFFSETS, &mut p_rp), 1);
+        assert_eq!(
+            _TIFFRewriteField(rptif, TIFFTAG_ROWSPERSTRIP as u16, 4, 1, (&raw mut one).cast()),
+            1
+        );
+    }
+
+    // 2. Write handle: `TransferFunction` cancellation on `SamplesPerPixel` / `ExtraSamples` change,
+    //    `999` coercion, bad `ExtraSamples` item, `SLONG8` range, deferred pseudo tags, `SMinSampleValue` 1->N,
+    //    and direct `libtiff_rs_exec_set_field` edge branches.
+    let hw = HandleBox::open_write("w");
+    let wt = hw.as_ptr();
+    // SAFETY: `wt` is valid.
+    unsafe {
+        assert_eq!(TIFFSetField(wt, TIFFTAG_BITSPERSAMPLE, 8_i32), 1);
+        assert_eq!(TIFFSetField(wt, TIFFTAG_SAMPLESPERPIXEL, 1_i32), 1);
+        let tf_one = [0_u16; 256];
+        assert_eq!(TIFFSetField(wt, TIFFTAG_TRANSFERFUNCTION, tf_one.as_ptr()), 1);
+        assert_eq!(TIFFSetField(wt, TIFFTAG_SAMPLESPERPIXEL, 3_i32), 1);
+
+        let ex2 = [EXTRASAMPLE_ASSOCALPHA, EXTRASAMPLE_UNASSALPHA];
+        assert_eq!(TIFFSetField(wt, TIFFTAG_EXTRASAMPLES, 2_i32, ex2.as_ptr()), 1);
+        assert_eq!(TIFFSetField(wt, TIFFTAG_TRANSFERFUNCTION, tf_one.as_ptr()), 1);
+        let ex999 = [999_u16];
+        assert_eq!(TIFFSetField(wt, TIFFTAG_EXTRASAMPLES, 1_i32, ex999.as_ptr()), 1);
+        let ex_bad = [50_u16];
+        assert_eq!(TIFFSetField(wt, TIFFTAG_EXTRASAMPLES, 1_i32, ex_bad.as_ptr()), 0);
+
+        // `SMinSampleValue` scalar expansion from 1 -> `SamplesPerPixel` when `PERSAMPLE == 1`.
+        assert_eq!(TIFFSetField(wt, TIFFTAG_PERSAMPLE, 1_i32), 1);
+        (*wt).pipe
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .set_field(TIFFTAG_SMINSAMPLEVALUE, tiff_io::tag_value::TagValue::Double(vec![1.25]))
+            .unwrap();
+        let mut smin_ptr = null::<f64>();
+        assert_eq!(TIFFGetField(wt, TIFFTAG_SMINSAMPLEVALUE, &mut smin_ptr), 1);
+        assert_eq!(*smin_ptr.add(2), 1.25);
+        assert_eq!(TIFFSetField(wt, TIFFTAG_PERSAMPLE, 0_i32), 1);
+
+        // Custom `SLONG8` tag > i32::MAX in ClassicTIFF.
+        let s64_name = c_str_lit("BadSLong8");
+        let fi_s64 = make_field_info(65412, 1, 1, TiffDataType::Slong8, 1, 0, &s64_name);
+        assert_eq!(TIFFMergeFieldInfo(wt, &fi_s64, 1), 0);
+        assert_eq!(TIFFSetField(wt, 65412, i64::MAX), 0);
+
+        // Deferred range pseudo tags + explicit unsets for fax/sgilog/pixarlog/width.
+        assert_eq!(TIFFSetField(wt, TIFFTAG_COMPRESSION, c_int::from(COMPRESSION_ZSTD)), 1);
+        assert_eq!(TIFFSetField(wt, TIFFTAG_ZSTD_LEVEL, 99_i32), 1);
+        let mut zlev = 0_i32;
+        assert_eq!(libtiff_rs_vget_field_precheck(wt, TIFFTAG_ZSTD_LEVEL), 1);
+        assert_eq!(TIFFGetField(wt, TIFFTAG_ZSTD_LEVEL, &mut zlev), 1);
+        assert_eq!(zlev, 99);
+        assert_eq!(TIFFSetField(wt, TIFFTAG_COMPRESSION, c_int::from(COMPRESSION_JPEG)), 1);
+        assert_eq!(TIFFSetField(wt, TIFFTAG_JPEGQUALITY, -5_i32), 1);
+        assert_eq!(TIFFSetField(wt, TIFFTAG_JPEGCOLORMODE, 999_i32), 0);
+
+        let dummy_fn: *const c_void = libtiff_rs_default_vgetfield as *const c_void;
+        assert_eq!(TIFFSetField(wt, TIFFTAG_COMPRESSION, c_int::from(COMPRESSION_CCITTFAX3)), 1);
+        assert_eq!(TIFFSetField(wt, TIFFTAG_FAXFILLFUNC, dummy_fn), 1);
+        assert_eq!(TIFFUnsetField(wt, TIFFTAG_FAXFILLFUNC), 1);
+        assert_eq!(TIFFSetField(wt, TIFFTAG_COMPRESSION, c_int::from(COMPRESSION_SGILOG)), 1);
+        assert_eq!(TIFFUnsetField(wt, TIFFTAG_SGILOGDATAFMT), 1);
+        assert_eq!(TIFFSetField(wt, TIFFTAG_COMPRESSION, c_int::from(COMPRESSION_PIXARLOG)), 1);
+        assert_eq!(TIFFUnsetField(wt, TIFFTAG_PIXARLOGDATAFMT), 1);
+        assert_eq!(TIFFSetField(wt, TIFFTAG_COMPRESSION, c_int::from(COMPRESSION_NONE)), 1);
+        assert_eq!(TIFFUnsetField(wt, TIFFTAG_IMAGEWIDTH), 1);
+        let (mut sg_none, mut px_none, mut ff_none) = (0_i32, 0_i32, null::<c_void>());
+        assert_eq!(TIFFGetField(wt, TIFFTAG_SGILOGDATAFMT, &mut sg_none), 0);
+        assert_eq!(TIFFGetField(wt, TIFFTAG_PIXARLOGDATAFMT, &mut px_none), 0);
+        assert_eq!(TIFFGetField(wt, TIFFTAG_FAXFILLFUNC, &mut ff_none), 0);
+        let fax_none_arg = LibtiffRsArgValue {
+            kind: LRS_ARG_FAXFILLFUNC,
+            ..Default::default()
+        };
+        assert_eq!(libtiff_rs_exec_set_field(wt, TIFFTAG_FAXFILLFUNC, &fax_none_arg), 0);
+        assert_eq!(TIFFSetField(wt, TIFFTAG_COMPRESSION, c_int::from(COMPRESSION_ADOBE_DEFLATE)), 1);
+        let _ = TIFFSetField(wt, TIFFTAG_PREDICTOR, 99_i32);
+        let _ = libtiff_rs_vget_field_precheck(wt, TIFFTAG_PREDICTOR);
+        assert_eq!(TIFFSetField(wt, TIFFTAG_COMPRESSION, c_int::from(COMPRESSION_NONE)), 1);
+
+        // Direct `libtiff_rs_exec_set_field` edge branches for `COMPRESSION`, unknown tag, wrong ExtraSamples.
+        let bad_comp = LibtiffRsArgValue {
+            kind: LRS_ARG_ASCII,
+            ..Default::default()
+        };
+        assert_eq!(libtiff_rs_exec_set_field(wt, TIFFTAG_COMPRESSION, &bad_comp), 0);
+        let i64_comp = LibtiffRsArgValue {
+            kind: LRS_ARG_I64,
+            i64_val: c_int::from(tiff_core::tags::COMPRESSION_LZW) as i64,
+            ..Default::default()
+        };
+        assert_eq!(libtiff_rs_exec_set_field(wt, TIFFTAG_COMPRESSION, &i64_comp), 1);
+        assert_eq!(libtiff_rs_exec_set_field(wt, TIFFTAG_COMPRESSION, &i64_comp), 1);
+        let i64_neg_comp = LibtiffRsArgValue {
+            kind: LRS_ARG_I64,
+            i64_val: -1,
+            ..Default::default()
+        };
+        assert_eq!(libtiff_rs_exec_set_field(wt, TIFFTAG_COMPRESSION, &i64_neg_comp), 0);
+        assert_eq!(libtiff_rs_exec_set_field(wt, 999_999, &i64_comp), 0);
+        let mut dummy_u32 = 1_u32;
+        let bad_xs_arg = LibtiffRsArgValue {
+            kind: LRS_ARG_C16_ARRAY,
+            elem_kind: LRS_ELEM_U32,
+            count: 1,
+            p0: (&raw mut dummy_u32).cast(),
+            ..Default::default()
+        };
+        assert_eq!(libtiff_rs_exec_set_field(wt, TIFFTAG_EXTRASAMPLES, &bad_xs_arg), 0);
+
+        // Custom codec init failure rolling back an UNSET `COMPRESSION` (`unset_field`).
+        unsafe extern "C-unwind" fn fail_init(_tif: *mut TiffHandle, _scheme: c_int) -> c_int {
+            0
+        }
+        assert_eq!(TIFFUnsetField(wt, TIFFTAG_COMPRESSION), 1);
+        let cname = c_str_lit("RollbackCustom");
+        let reg = crate::codec_ffi::TIFFRegisterCODEC(65123, cname.as_ptr(), Some(fail_init));
+        assert!(!reg.is_null());
+        assert_eq!(TIFFSetField(wt, TIFFTAG_COMPRESSION, 65123_i32), 0);
+        crate::codec_ffi::TIFFUnRegisterCODEC(reg);
+
+        // Closed-handle branches (`pipe == None`) and direct edge calls.
+        let mut matte0 = LibtiffRsArgValue {
+            kind: LRS_ARG_MATTEING,
+            u64_val: 1,
+            ..Default::default()
+        };
+        assert_eq!(TIFFSetField(wt, TIFFTAG_SOFTWARE, null::<c_char>()), 1);
+        let _taken = (*wt).pipe.borrow_mut().take();
+        assert_eq!(libtiff_rs_exec_set_field(wt, TIFFTAG_MATTEING, &matte0), 0);
+        matte0.kind = LRS_ARG_FAXFILLFUNC;
+        assert_eq!(libtiff_rs_exec_set_field(wt, TIFFTAG_FAXFILLFUNC, &matte0), 0);
+        assert_eq!(TIFFUnsetField(wt, TIFFTAG_IMAGEWIDTH), 0);
+        assert_eq!(TIFFGetTagListCount(wt), 0);
+        assert_eq!(TIFFGetTagListEntry(wt, 0), u32::MAX);
+        assert_eq!(libtiff_rs_vget_field_precheck(wt, TIFFTAG_IMAGEWIDTH), 0);
+        assert_eq!(TIFFSetField(wt, TIFFTAG_IMAGEWIDTH, 4_u32), 0);
+        let mut r_out = LibtiffRsArgValue::default();
+        assert_eq!(libtiff_rs_exec_get_field(wt, TIFFTAG_IMAGEWIDTH, 0, &mut r_out), 0);
+        let (mut pout, mut plen) = (null_mut::<c_char>(), 0_usize);
+        assert_eq!(libtiff_rs_format_printdir(wt, 0, &mut pout, &mut plen), 0);
+        libtiff_rs_free_printdir_buf(null_mut(), 0);
+    }
+
+    // 3. Extender hook re-entrancy (`lookup_descriptor`/`lookup_descriptor_by_name`, `TIFFUnsetField`,
+    //    `TIFFSetField` error inside extender), `field_cache`/`dir_arena` borrow contention,
+    //    `TIFF_IFD`/`Undefined`/`Byte`/`Rational`/`SRational` variants, and `TIFFPrintDirectory` buffer helper.
+    unsafe extern "C-unwind" fn nested_ext_ops(tif: *mut TiffHandle) {
+        // SAFETY: Active extender hook provides valid `tif`.
+        unsafe {
+            assert!(TIFFFieldWithTag(null_mut(), TIFFTAG_IMAGEWIDTH).is_null());
+            assert!(TIFFFieldWithName(null_mut(), c"ImageWidth".as_ptr()).is_null());
+            assert_eq!(_TIFFRewriteField(null_mut(), 256, 4, 1, null_mut()), 0);
+            assert_eq!(TIFFMergeFieldInfo(null_mut(), null(), 0), -1);
+            assert!(!TIFFFieldWithTag(tif, TIFFTAG_IMAGEWIDTH).is_null());
+            assert!(!TIFFFieldWithName(tif, c"ImageWidth".as_ptr()).is_null());
+            assert_eq!(libtiff_rs_vget_field_precheck(tif, TIFFTAG_ORIENTATION), 0);
+            assert_eq!(TIFFUnsetField(tif, TIFFTAG_SOFTWARE), 0);
+            assert_eq!(TIFFSetField(tif, TIFFTAG_ORIENTATION, 1_i32), 0);
+            let _fc_ext = (*tif).field_cache.borrow_mut();
+            let nm_ec = c_str_lit("ExtFcContend");
+            let fi_ec = make_field_info(65425, 1, 1, TiffDataType::Long, 65, 0, &nm_ec);
+            assert_eq!(TIFFMergeFieldInfo(tif, &fi_ec, 1), 0);
+        }
+    }
+    struct ExtGuard(crate::handle::TIFFExtendProc);
+    impl Drop for ExtGuard {
+        fn drop(&mut self) {
+            // SAFETY: Restores prior tag extender on exit.
+            let _ = unsafe { TIFFSetTagExtender(self.0) };
+        }
+    }
+    // SAFETY: Global extender serialized by `diag_handler_lock()`.
+    let _ext_guard = ExtGuard(unsafe { TIFFSetTagExtender(Some(nested_ext_ops)) });
+    let h_ext = HandleBox::open_write("w");
+    let te = h_ext.as_ptr();
+    {
+        // SAFETY: Valid `TiffHandle`.
+        let hr = unsafe { &*te };
+        let slot = Arc::new(AtomicUsize::new(te as usize));
+        let mut p = hr.pipe.borrow_mut();
+        let d = p.as_mut().unwrap().doc_mut().unwrap();
+        d.set_doc_tag_extender(Some(make_c_doc_tag_extender(slot)));
+        d.default_directory().unwrap();
+    }
+    drop(_ext_guard);
+
+    // SAFETY: `te` is valid; cover `IFD`/`Undefined`/`Byte`/zero-denom rational, printdir, and `dir_arena` contention.
+    unsafe {
+        let ifd_nm = c_str_lit("CustomIfdPair");
+        let fi_ifd = make_field_info(65420, 2, 2, TiffDataType::Ifd, 65, 0, &ifd_nm);
+        let und_nm = c_str_lit("CustomUndefVar");
+        let fi_und = make_field_info(65421, -1, -1, TiffDataType::Undefined, 65, 1, &und_nm);
+        let rat_nm = c_str_lit("ZeroDenRat");
+        let fi_rat = make_field_info(65422, 1, 1, TiffDataType::Rational, 65, 0, &rat_nm);
+        let srat_nm = c_str_lit("ZeroDenSRat");
+        let fi_srat = make_field_info(65423, 1, 1, TiffDataType::Srational, 65, 0, &srat_nm);
+        assert_eq!(TIFFMergeFieldInfo(te, &fi_ifd, 1), 0);
+        assert_eq!(TIFFMergeFieldInfo(te, &fi_und, 1), 0);
+        assert_eq!(TIFFMergeFieldInfo(te, &fi_rat, 1), 0);
+        assert_eq!(TIFFMergeFieldInfo(te, &fi_srat, 1), 0);
+
+        let ifd_pair = [16_u64, 32_u64];
+        assert_eq!(TIFFSetField(te, 65420, ifd_pair.as_ptr()), 1);
+        let mut got_ifd_ptr = null::<u64>();
+        assert_eq!(TIFFGetField(te, 65420, &mut got_ifd_ptr), 1);
+        assert_eq!(std::slice::from_raw_parts(got_ifd_ptr, 2), &ifd_pair);
+        // `TagValue::Ifd` coerced to `LRS_ELEM_U32`/`LRS_ELEM_U64` + `c_array_to_tag_value` `Ifd`.
+        let ifd_desc = (*te).pipe.borrow().as_ref().unwrap().doc().find_field(65420, TiffDataType::Notype).cloned().unwrap();
+        let ifd_u32 = [16_u32, 32_u32];
+        assert!(matches!(c_array_to_tag_value(&ifd_desc, LRS_ELEM_U32, 2, ifd_u32.as_ptr().cast()), Ok(tiff_io::tag_value::TagValue::Ifd(_))));
+        if let Ok(mut arena) = (*te).dir_arena.try_borrow_mut() {
+            let tv_ifd = tiff_io::tag_value::TagValue::Ifd(vec![64, 128]);
+            assert!(tag_value_into_arena(&mut arena, 65420, &tv_ifd, LRS_ELEM_U32).is_some());
+            assert!(tag_value_into_arena(&mut arena, 65420, &tv_ifd, LRS_ELEM_U64).is_some());
+            assert!(tag_value_into_arena(&mut arena, 65421, &tiff_io::tag_value::TagValue::Undefined(b"abc".to_vec()), LRS_ELEM_ASCII).is_some());
+            assert!(tag_value_into_arena(&mut arena, 65421, &tiff_io::tag_value::TagValue::Ascii(b"abc\0".to_vec()), LRS_ELEM_U8).is_some());
+            for (elem, empty_tv) in [
+                (LRS_ELEM_U8, tiff_io::tag_value::TagValue::Byte(vec![])),
+                (LRS_ELEM_I8, tiff_io::tag_value::TagValue::SByte(vec![])),
+                (LRS_ELEM_U16, tiff_io::tag_value::TagValue::Short(vec![])),
+                (LRS_ELEM_I16, tiff_io::tag_value::TagValue::SShort(vec![])),
+                (LRS_ELEM_U32, tiff_io::tag_value::TagValue::Long(vec![])),
+                (LRS_ELEM_I32, tiff_io::tag_value::TagValue::SLong(vec![])),
+                (LRS_ELEM_U64, tiff_io::tag_value::TagValue::Long8(vec![])),
+                (LRS_ELEM_I64, tiff_io::tag_value::TagValue::SLong8(vec![])),
+                (LRS_ELEM_FLOAT, tiff_io::tag_value::TagValue::Float(vec![])),
+                (LRS_ELEM_DOUBLE, tiff_io::tag_value::TagValue::Double(vec![])),
+            ] {
+                let res = tag_value_into_arena(&mut arena, 65421, &empty_tv, elem);
+                assert_eq!(res, Some((0, null())));
+            }
+        }
+        assert!(tag_value_to_u64s(&tiff_io::tag_value::TagValue::Ifd(vec![9])).is_some());
+        assert_eq!(extract_first_u64(&tiff_io::tag_value::TagValue::Byte(vec![7])), Some(7));
+
+        let raw_undef = [b'x', b'y'];
+        assert_eq!(TIFFSetField(te, 65421, 2_i32, raw_undef.as_ptr()), 1);
+        let (mut uc, mut up) = (0_u16, null::<u8>());
+        assert_eq!(TIFFGetField(te, 65421, &mut uc, &mut up), 1);
+        assert_eq!((uc, *up, *up.add(1)), (2, b'x', b'y'));
+
+        {
+            let mut p = (*te).pipe.borrow_mut();
+            let pipe = p.as_mut().unwrap();
+            pipe.set_field(65422, tiff_io::tag_value::TagValue::Rational(vec![(5, 0)]))
+                .unwrap();
+            pipe.set_field(65423, tiff_io::tag_value::TagValue::SRational(vec![(-5, 0)]))
+                .unwrap();
+        }
+        let (mut rval, mut srval) = (9.0_f32, 9.0_f32);
+        assert_eq!(TIFFGetField(te, 65422, &mut rval), 1);
+        assert_eq!(TIFFGetField(te, 65423, &mut srval), 1);
+        assert_eq!((rval, srval), (0.0, 0.0));
+
+        assert_eq!(TIFFSetField(te, TIFFTAG_BITSPERSAMPLE, 8_i32), 1);
+        assert_eq!(TIFFSetField(te, TIFFTAG_SAMPLESPERPIXEL, 3_i32), 1);
+        assert_eq!(TIFFSetField(te, TIFFTAG_SOFTWARE, c_str_lit("abc").as_ptr()), 1);
+        let cmap = [0_u16; 256];
+        assert_eq!(TIFFSetField(te, TIFFTAG_COLORMAP, cmap.as_ptr(), cmap.as_ptr(), cmap.as_ptr()), 1);
+        let tf = [0_u16; 256];
+        assert_eq!(TIFFSetField(te, TIFFTAG_TRANSFERFUNCTION, tf.as_ptr(), tf.as_ptr(), tf.as_ptr()), 1);
+        assert_eq!(TIFFSetField(te, TIFFTAG_PERSAMPLE, 1_i32), 1);
+        let sm = [1.0_f64, 2.0, 3.0];
+        assert_eq!(TIFFSetField(te, TIFFTAG_SMINSAMPLEVALUE, sm.as_ptr()), 1);
+        let inks = [b'a', 0_u8, b'b', 0_u8];
+        assert_eq!(TIFFSetField(te, TIFFTAG_INKNAMES, 4_i32, inks.as_ptr()), 1);
+
+        let (mut pout, mut plen) = (null_mut::<c_char>(), 0_usize);
+        assert_eq!(libtiff_rs_format_printdir(te, 0, &mut pout, &mut plen), 1);
+        assert!(!pout.is_null() && plen > 0);
+        libtiff_rs_free_printdir_buf(pout, plen);
+
+        // `field_cache` contention + `dir_arena` contention while calling `TIFFGetField`.
+        {
+            let _fc = (*te).field_cache.borrow_mut();
+            assert!(TIFFFieldWithTag(te, TIFFTAG_IMAGEWIDTH).is_null());
+        }
+        {
+            let _arena_held = (*te).dir_arena.borrow_mut();
+            let mut s: *const c_char = null();
+            assert_eq!(TIFFGetField(te, TIFFTAG_SOFTWARE, &mut s), 0);
+            let (mut c0, mut c1, mut c2) = (null::<u16>(), null::<u16>(), null::<u16>());
+            assert_eq!(TIFFGetField(te, TIFFTAG_COLORMAP, &mut c0, &mut c1, &mut c2), 0);
+            assert_eq!(TIFFGetField(te, TIFFTAG_TRANSFERFUNCTION, &mut c0, &mut c1, &mut c2), 0);
+            let mut smp = null::<f64>();
+            assert_eq!(TIFFGetField(te, TIFFTAG_SMINSAMPLEVALUE, &mut smp), 0);
+            assert_eq!(TIFFGetField(te, 65420, &mut got_ifd_ptr), 0);
+        }
+        // Hold `pipe` mutable borrow while calling `TIFFGetField` on active handle.
+        {
+            let _held_p = (*te).pipe.borrow_mut();
+            let mut w = 0_u32;
+            assert_eq!(TIFFGetField(te, TIFFTAG_IMAGEWIDTH, &mut w), 0);
+        }
+        // Short `TransferFunction` array (< 2^bps) rejected safely in `populate_get_res`.
+        (*te)
+            .pipe
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .set_field(TIFFTAG_TRANSFERFUNCTION, tiff_io::tag_value::TagValue::Short(vec![1, 2]))
+            .unwrap();
+        let (mut s0, mut s1, mut s2) = (null::<u16>(), null::<u16>(), null::<u16>());
+        assert_eq!(TIFFGetField(te, TIFFTAG_TRANSFERFUNCTION, &mut s0, &mut s1, &mut s2), 0);
+        // `BitsPerSample = 0` triggers `table_len` `flatten()?` and `classify_descriptor` `Err` in `exec_get_field`.
+        assert_eq!(TIFFSetField(te, TIFFTAG_BITSPERSAMPLE, 0_i32), 1);
+        assert_eq!(TIFFGetField(te, TIFFTAG_TRANSFERFUNCTION, &mut s0, &mut s1, &mut s2), 0);
+        let mut out_exec = LibtiffRsArgValue::default();
+        (*te)
+            .pipe
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .set_field(TIFFTAG_COLORMAP, tiff_io::tag_value::TagValue::Short(vec![1]))
+            .unwrap();
+        assert_eq!(libtiff_rs_exec_get_field(te, TIFFTAG_COLORMAP, 0, &mut out_exec), 0);
+
+        // Unconfigured pseudo-tag branches in `exec_get_field`, missing descriptor on deferred tag,
+        // `build_u64_tag_value` overflows, `field_cache`/`dir_arena` contention, and null `tag_guard_outcome`.
+        assert_eq!(TIFFSetField(te, TIFFTAG_COMPRESSION, c_int::from(COMPRESSION_NONE)), 1);
+        assert_eq!(libtiff_rs_exec_get_field(te, TIFFTAG_SGILOGDATAFMT, 0, &mut out_exec), 0);
+        assert_eq!(libtiff_rs_exec_get_field(te, TIFFTAG_PIXARLOGDATAFMT, 0, &mut out_exec), 0);
+        assert_eq!(libtiff_rs_exec_get_field(te, TIFFTAG_FAXFILLFUNC, 0, &mut out_exec), 0);
+        (*te)
+            .dir_arena
+            .borrow_mut()
+            .deferred_pseudo_tags
+            .insert(999_998, tiff_io::tag_value::TagValue::Short(vec![]));
+        assert_eq!(libtiff_rs_exec_get_field(te, 999_998, 0, &mut out_exec), 0);
+
+        let u64_over_s = LibtiffRsArgValue {
+            kind: LRS_ARG_U64,
+            u64_val: 70_000,
+            ..Default::default()
+        };
+        assert_eq!(libtiff_rs_exec_set_field(te, TIFFTAG_SAMPLEFORMAT, &u64_over_s), 0);
+        let u64_over_l = LibtiffRsArgValue {
+            kind: LRS_ARG_U64,
+            u64_val: u64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(libtiff_rs_exec_set_field(te, TIFFTAG_IMAGEWIDTH, &u64_over_l), 0);
+
+        assert_eq!(TIFFSetField(te, TIFFTAG_COMPRESSION, c_int::from(COMPRESSION_ZSTD)), 1);
+        {
+            let _arena_lock = (*te).dir_arena.borrow_mut();
+            assert_eq!(TIFFSetField(te, TIFFTAG_ZSTD_LEVEL, 99_i32), 1);
+        }
+        {
+            let _fc_lock = (*te).field_cache.borrow_mut();
+            let nm_fc = c_str_lit("FcContend");
+            let fi_fc = make_field_info(65424, 1, 1, TiffDataType::Long, 65, 0, &nm_fc);
+            assert_eq!(TIFFMergeFieldInfo(te, &fi_fc, 1), 0);
+        }
+        {
+            let _pipe_lock = (*te).pipe.borrow_mut();
+            assert_eq!(libtiff_rs_exec_get_field(te, TIFFTAG_IMAGEWIDTH, 0, &mut out_exec), 0);
+            let _ = dir_bps_spp_extra(&*te);
+        }
+        assert_eq!(extract_first_u64(&tiff_io::tag_value::TagValue::Undefined(vec![5])), Some(5));
+        assert_eq!(extract_first_u64(&tiff_io::tag_value::TagValue::Ifd(vec![9])), Some(9));
+        assert_eq!(extract_first_u64(&tiff_io::tag_value::TagValue::Short(vec![])), None);
+        assert_eq!(TIFFUnsetField(null_mut(), 256), 0);
+        assert_eq!(libtiff_rs_plan_set_field(null_mut(), 256, null_mut()), 0);
+        assert_eq!(libtiff_rs_exec_set_field(null_mut(), 256, null()), 0);
+        assert_eq!(libtiff_rs_exec_get_field(null_mut(), 256, 0, null_mut()), 0);
+        libtiff_rs_free_printdir_buf(c"x".as_ptr().cast_mut(), 0);
+        let _closed_te = (*te).pipe.borrow_mut().take();
+        let _ = dir_bps_spp_extra(&*te);
+    }
+
+    // 4. Tiled image strile cache & prechecks (`TILEOFFSETS` / `TILEBYTECOUNTS`), plus re-entrant & truncated strile errors.
+    let tile_bytes = build_written_tiff(true, false, 1);
+    let h_tile = HandleBox::open_mem(tile_bytes, "r");
+    let tt = h_tile.as_ptr();
+    // SAFETY: `tt` is valid live tiled TIFF handle.
+    unsafe {
+        assert_eq!(libtiff_rs_vget_field_precheck(tt, TIFFTAG_TILEOFFSETS), 1);
+        assert_eq!(libtiff_rs_vget_field_precheck(tt, TIFFTAG_TILEBYTECOUNTS), 1);
+        let (mut toffs, mut tbcs, mut soffs) = (null::<u64>(), null::<u64>(), null::<u64>());
+        let mut r_def = LibtiffRsArgValue::default();
+        assert_eq!(libtiff_rs_exec_get_field(tt, TIFFTAG_TILEOFFSETS, 1, &mut r_def), 0);
+        assert_eq!(TIFFGetField(tt, TIFFTAG_TILEOFFSETS, &mut toffs), 1);
+        assert_eq!(TIFFGetField(tt, TIFFTAG_TILEBYTECOUNTS, &mut tbcs), 1);
+        assert!(!toffs.is_null() && !tbcs.is_null());
+        assert_eq!(TIFFGetField(tt, TIFFTAG_STRIPOFFSETS, &mut soffs), 0);
+        // Repeat with `dir_arena` locked when loading fresh tiled strile fails cleanly.
+        (*tt).invalidate_strile_caches();
+        {
+            let _arena_held = (*tt).dir_arena.borrow_mut();
+            assert_eq!(TIFFGetField(tt, TIFFTAG_TILEOFFSETS, &mut toffs), 0);
+        }
+        // Hold `pipe` lock on `tt` so `load_strile_vec` returns reentrant error cleanly.
+        {
+            let _pipe_held = (*tt).pipe.borrow_mut();
+            assert_eq!(TIFFGetField(tt, TIFFTAG_TILEOFFSETS, &mut toffs), 0);
+        }
+    }
+
+    // Minimal ClassicTIFF with `StripOffsets` count=0 (empty) and count=2 past-EOF (truncated) to cover `load_strile_vec` edges.
+    let build_raw_ifd = |strip_cnt: u32, strip_val: u32| -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"II*\0");
+        raw.extend_from_slice(&8_u32.to_le_bytes());
+        raw.extend_from_slice(&4_u16.to_le_bytes()); // 4 entries
+        // 256 ImageWidth = 8
+        raw.extend_from_slice(&256_u16.to_le_bytes());
+        raw.extend_from_slice(&4_u16.to_le_bytes());
+        raw.extend_from_slice(&1_u32.to_le_bytes());
+        raw.extend_from_slice(&8_u32.to_le_bytes());
+        // 257 ImageLength = 8
+        raw.extend_from_slice(&257_u16.to_le_bytes());
+        raw.extend_from_slice(&4_u16.to_le_bytes());
+        raw.extend_from_slice(&1_u32.to_le_bytes());
+        raw.extend_from_slice(&8_u32.to_le_bytes());
+        // 273 StripOffsets (LONG, strip_cnt, strip_val)
+        raw.extend_from_slice(&273_u16.to_le_bytes());
+        raw.extend_from_slice(&4_u16.to_le_bytes());
+        raw.extend_from_slice(&strip_cnt.to_le_bytes());
+        raw.extend_from_slice(&strip_val.to_le_bytes());
+        // 279 StripByteCounts (LONG, strip_cnt, strip_val)
+        raw.extend_from_slice(&279_u16.to_le_bytes());
+        raw.extend_from_slice(&4_u16.to_le_bytes());
+        raw.extend_from_slice(&strip_cnt.to_le_bytes());
+        raw.extend_from_slice(&strip_val.to_le_bytes());
+        raw.extend_from_slice(&0_u32.to_le_bytes());
+        raw
+    };
+    let h_zero_str = HandleBox::open_mem(build_raw_ifd(0, 0), "rD");
+    // SAFETY: `h_zero_str` is live.
+    unsafe {
+        let mut p_z = null::<u64>();
+        let _ = TIFFGetField(h_zero_str.as_ptr(), TIFFTAG_STRIPOFFSETS, &mut p_z);
+    }
+    let h_trunc_str = HandleBox::open_mem(build_raw_ifd(2, 999_999), "rD");
+    // SAFETY: `h_trunc_str` is live; reading past EOF covers `get_strile_*_with_err(0)?` error paths.
+    unsafe {
+        let mut p_t = null::<u64>();
+        assert_eq!(TIFFGetField(h_trunc_str.as_ptr(), TIFFTAG_STRIPOFFSETS, &mut p_t), 0);
+        assert_eq!(TIFFGetField(h_trunc_str.as_ptr(), TIFFTAG_STRIPBYTECOUNTS, &mut p_t), 0);
+
+        // Direct internal edge checks (`c_array_to_tag_value` overflows, `load_strile_vec` closed/mismatch,
+        // `read_tag_value` closed/arena contention, `populate_get_res` empty scalar, `lookup_descriptor_by_name`).
+        let dummy_desc = FieldDescriptor {
+            tag: 65430,
+            read_count: FieldCount::Variable16,
+            write_count: FieldCount::Variable16,
+            field_type: TiffDataType::Float,
+            field_bit: 65,
+            ok_to_change: true,
+            pass_count: true,
+            name: std::borrow::Cow::Borrowed("OvTest"),
+            set_get_type: tiff_io::field::SetGetFieldType::C16Float,
+            is_anonymous: false,
+            sub_fields: None,
+        };
+        let dummy_byte = 0_u8;
+        assert!(c_array_to_tag_value(&dummy_desc, LRS_ELEM_ASCII, usize::MAX, (&raw const dummy_byte).cast()).is_err());
+        assert!(c_array_to_tag_value(&dummy_desc, LRS_ELEM_FLOAT, usize::MAX, (&raw const dummy_byte).cast()).is_err());
+        assert!(c_array_to_tag_value(&dummy_desc, LRS_ELEM_DOUBLE, usize::MAX, (&raw const dummy_byte).cast()).is_err());
+
+        assert!(tag_value_to_u64s(&tiff_io::tag_value::TagValue::Long8(vec![8])).is_some());
+        assert!(tag_value_to_u64s(&tiff_io::tag_value::TagValue::Short(vec![8])).is_some());
+        assert!(tag_value_to_u64s(&tiff_io::tag_value::TagValue::Ascii(vec![0])).is_none());
+        assert_eq!(extract_first_u64(&tiff_io::tag_value::TagValue::Long(vec![5])), Some(5));
+        assert!(load_strile_vec(&*tt, TIFFTAG_STRIPOFFSETS).unwrap().is_none());
+        {
+            let _held_tt = (*tt).pipe.borrow_mut();
+            assert!(TIFFFieldWithName(tt, c"ImageWidth".as_ptr()).is_null());
+            assert!(TIFFFieldWithTag(tt, TIFFTAG_IMAGEWIDTH).is_null());
+            let m0 = LibtiffRsArgValue {
+                kind: LRS_ARG_MATTEING,
+                u64_val: 0,
+                ..Default::default()
+            };
+            assert_eq!(libtiff_rs_exec_set_field(tt, TIFFTAG_MATTEING, &m0), 1);
+            let a0 = LibtiffRsArgValue {
+                kind: LRS_ARG_ASCII,
+                p0: null(),
+                ..Default::default()
+            };
+            assert_eq!(libtiff_rs_exec_set_field(tt, TIFFTAG_SOFTWARE, &a0), 1);
+        }
+        {
+            let _a_tt = (*tt).dir_arena.borrow_mut();
+            assert_eq!(TIFFSetField(tt, TIFFTAG_COMPRESSION, c_int::from(tiff_core::tags::COMPRESSION_LZW)), 1);
+        }
+        let mut plan_s = LibtiffRsFieldPlan {
+            kind: LRS_ARG_U16,
+            expected_count: 1,
+            elem_kind: LRS_ELEM_U16,
+        };
+        assert!(populate_get_res(&*tt, TIFFTAG_SAMPLEFORMAT, false, plan_s, tiff_io::tag_value::TagValue::Short(vec![])).is_none());
+        plan_s.kind = LRS_ARG_I32;
+        assert!(populate_get_res(&*tt, TIFFTAG_BADFAXLINES, false, plan_s, tiff_io::tag_value::TagValue::SLong(vec![])).is_none());
+        plan_s.kind = LRS_ARG_FLOAT;
+        assert!(populate_get_res(&*tt, TIFFTAG_XPOSITION, false, plan_s, tiff_io::tag_value::TagValue::Float(vec![])).is_none());
+        plan_s.kind = LRS_ARG_U16_PAIR;
+        assert!(populate_get_res(&*tt, TIFFTAG_PAGENUMBER, false, plan_s, tiff_io::tag_value::TagValue::Short(vec![1])).is_none());
+        assert!(populate_get_res(&*tt, TIFFTAG_PAGENUMBER, false, plan_s, tiff_io::tag_value::TagValue::Byte(vec![1, 2])).is_some());
+        plan_s.kind = LRS_ARG_COLORMAP;
+        assert!(populate_get_res(&*tt, TIFFTAG_COLORMAP, false, plan_s, tiff_io::tag_value::TagValue::Short(vec![1, 2])).is_none());
+        plan_s.kind = LRS_ARG_ASCII;
+        assert!(populate_get_res(&*tt, TIFFTAG_SOFTWARE, false, plan_s, tiff_io::tag_value::TagValue::Byte(vec![])).is_none());
+        let _closed_tt = (*tt).pipe.borrow_mut().take();
+        assert!(load_strile_vec(&*tt, TIFFTAG_STRIPOFFSETS).is_err());
+        assert!(read_tag_value(&*tt, TIFFTAG_IMAGEWIDTH, false).is_none());
+        {
+            let _a = (*tt).dir_arena.borrow_mut();
+            assert!(read_tag_value(&*tt, TIFFTAG_IMAGEWIDTH, false).is_none());
+        }
+        // `populate_get_res` TransferFunction when `BitsPerSample == 0` -> `flatten()?` None.
+        let h_tf0 = HandleBox::open_write("w");
+        assert_eq!(TIFFSetField(h_tf0.as_ptr(), TIFFTAG_BITSPERSAMPLE, 0_i32), 1);
+        let tf_plan = LibtiffRsFieldPlan {
+            kind: LRS_ARG_TRANSFERFUNC,
+            expected_count: 256,
+            elem_kind: 1,
+        };
+        assert!(populate_get_res(
+            &*h_tf0.as_ptr(),
+            TIFFTAG_TRANSFERFUNCTION,
+            false,
+            tf_plan,
+            tiff_io::tag_value::TagValue::Short(vec![1; 256]),
+        )
+        .is_none());
+    }
+
+    // Half-truncated 2-strip ClassicTIFF (`get_strile_*_with_err(0)` Ok, index 1 fails EOF in loop).
+    let mut half_trunc = Vec::new();
+    half_trunc.extend_from_slice(b"II*\0");
+    half_trunc.extend_from_slice(&8_u32.to_le_bytes());
+    half_trunc.extend_from_slice(&4_u16.to_le_bytes());
+    half_trunc.extend_from_slice(&256_u16.to_le_bytes());
+    half_trunc.extend_from_slice(&4_u16.to_le_bytes());
+    half_trunc.extend_from_slice(&1_u32.to_le_bytes());
+    half_trunc.extend_from_slice(&8_u32.to_le_bytes());
+    half_trunc.extend_from_slice(&257_u16.to_le_bytes());
+    half_trunc.extend_from_slice(&4_u16.to_le_bytes());
+    half_trunc.extend_from_slice(&1_u32.to_le_bytes());
+    half_trunc.extend_from_slice(&8_u32.to_le_bytes());
+    // Tag 273 count=2 at offset 62 (only 4 bytes available at 62..66!)
+    half_trunc.extend_from_slice(&273_u16.to_le_bytes());
+    half_trunc.extend_from_slice(&4_u16.to_le_bytes());
+    half_trunc.extend_from_slice(&2_u32.to_le_bytes());
+    half_trunc.extend_from_slice(&62_u32.to_le_bytes());
+    // Tag 279 count=2 at offset 62
+    half_trunc.extend_from_slice(&279_u16.to_le_bytes());
+    half_trunc.extend_from_slice(&4_u16.to_le_bytes());
+    half_trunc.extend_from_slice(&2_u32.to_le_bytes());
+    half_trunc.extend_from_slice(&62_u32.to_le_bytes());
+    half_trunc.extend_from_slice(&0_u32.to_le_bytes());
+    half_trunc.extend_from_slice(&100_u32.to_le_bytes()); // offset 62..66 (missing 2nd u32!)
+    let h_half = HandleBox::open_mem(half_trunc, "rD");
+    // SAFETY: `h_half` is live.
+    unsafe {
+        let mut p_h = null::<u64>();
+        assert_eq!(TIFFGetField(h_half.as_ptr(), TIFFTAG_STRIPOFFSETS, &mut p_h), 0);
+        assert_eq!(TIFFGetField(h_half.as_ptr(), TIFFTAG_STRIPBYTECOUNTS, &mut p_h), 0);
+    }
+
+    // BigTIFF raw IFD with `StripOffsets` count > u32::MAX (`load_strile_vec` overflow closure).
+    let mut big_ov = Vec::new();
+    big_ov.extend_from_slice(b"II+\0");
+    big_ov.extend_from_slice(&8_u16.to_le_bytes());
+    big_ov.extend_from_slice(&0_u16.to_le_bytes());
+    big_ov.extend_from_slice(&16_u64.to_le_bytes());
+    big_ov.extend_from_slice(&3_u64.to_le_bytes()); // 3 entries at offset 16 (3*20 + 8 = 68)
+    // 256 ImageWidth = 8
+    big_ov.extend_from_slice(&256_u16.to_le_bytes());
+    big_ov.extend_from_slice(&4_u16.to_le_bytes());
+    big_ov.extend_from_slice(&1_u64.to_le_bytes());
+    big_ov.extend_from_slice(&8_u64.to_le_bytes());
+    // 257 ImageLength = 8
+    big_ov.extend_from_slice(&257_u16.to_le_bytes());
+    big_ov.extend_from_slice(&4_u16.to_le_bytes());
+    big_ov.extend_from_slice(&1_u64.to_le_bytes());
+    big_ov.extend_from_slice(&8_u64.to_le_bytes());
+    // 273 StripOffsets count = 0x1_0000_0000
+    big_ov.extend_from_slice(&273_u16.to_le_bytes());
+    big_ov.extend_from_slice(&16_u16.to_le_bytes());
+    big_ov.extend_from_slice(&0x1_0000_0000_u64.to_le_bytes());
+    big_ov.extend_from_slice(&128_u64.to_le_bytes());
+    big_ov.extend_from_slice(&0_u64.to_le_bytes());
+    let h_big_ov = HandleBox::open_mem(big_ov, "rD");
+    // SAFETY: `h_big_ov` is live.
+    unsafe {
+        let mut p_bo = null::<u64>();
+        assert_eq!(TIFFGetField(h_big_ov.as_ptr(), TIFFTAG_STRIPOFFSETS, &mut p_bo), 0);
+    }
+
+    assert!(tag_value_to_u64s(&tiff_io::tag_value::TagValue::Ifd8(vec![8])).is_some());
+    assert!(checked_c_byte_len(usize::MAX, 2, "TestOv").is_err());
+    assert_eq!(setget_sizes(-1), (0, 0));
+
+    let h_w8 = HandleBox::open_write("w8");
+    let w8 = h_w8.as_ptr();
+    // SAFETY: `w8` is live writable BigTIFF handle.
+    unsafe {
+        let nm_b8 = c_str_lit("BigLong8Tag");
+        let fi_b8 = make_field_info(65426, 1, 1, TiffDataType::Long8, 65, 0, &nm_b8);
+        assert_eq!(TIFFMergeFieldInfo(w8, &fi_b8, 1), 0);
+        assert_eq!(TIFFSetField(w8, 65426, u64::MAX), 1);
     }
 }

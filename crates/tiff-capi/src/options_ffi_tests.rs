@@ -29,7 +29,7 @@ use crate::handle::TiffHandle;
 
 use super::*;
 
-unsafe extern "C" fn dummy_extr(
+unsafe extern "C-unwind" fn dummy_extr(
     _tif: *mut TiffHandle,
     _ud: *mut c_void,
     _module: *const c_char,

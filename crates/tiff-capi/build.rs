@@ -43,16 +43,36 @@ fn main() {
         "cargo:rerun-if-changed={}",
         c_shim_dir.join("tiffiop_abi.h").display()
     );
+    let target = env::var("TARGET").unwrap_or_default();
+    let target_under = target.replace('-', "_");
+    let cc_target_under = format!("CC_{target_under}");
+    let cc_target_dash = format!("CC_{target}");
+    let ar_target_under = format!("AR_{target_under}");
+    let ar_target_dash = format!("AR_{target}");
+    let cflags_target_under = format!("CFLAGS_{target_under}");
+    let cflags_target_dash = format!("CFLAGS_{target}");
+
     println!("cargo:rerun-if-env-changed=LIBTIFF_RS_C_COVERAGE");
     println!("cargo:rerun-if-env-changed=LIBTIFF_RS_CC");
+    println!("cargo:rerun-if-env-changed={cc_target_under}");
+    println!("cargo:rerun-if-env-changed={cc_target_dash}");
     println!("cargo:rerun-if-env-changed=CC");
+    println!("cargo:rerun-if-env-changed={ar_target_under}");
+    println!("cargo:rerun-if-env-changed={ar_target_dash}");
     println!("cargo:rerun-if-env-changed=AR");
+    println!("cargo:rerun-if-env-changed={cflags_target_under}");
+    println!("cargo:rerun-if-env-changed={cflags_target_dash}");
     println!("cargo:rerun-if-env-changed=CFLAGS");
 
     let cc = env::var("LIBTIFF_RS_CC")
+        .or_else(|_| env::var(&cc_target_under))
+        .or_else(|_| env::var(&cc_target_dash))
         .or_else(|_| env::var("CC"))
         .unwrap_or_else(|_| "clang".to_string());
-    let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());
+    let ar = env::var(&ar_target_under)
+        .or_else(|_| env::var(&ar_target_dash))
+        .or_else(|_| env::var("AR"))
+        .unwrap_or_else(|_| "ar".to_string());
     let c_coverage = env::var("LIBTIFF_RS_C_COVERAGE").ok().as_deref() == Some("1");
     let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
 
@@ -66,6 +86,7 @@ fn main() {
         .arg("-Wformat=2")
         .arg("-Werror=format-security")
         .arg("-Werror=implicit-function-declaration")
+        .arg("-fexceptions")
         .arg("-fstack-protector-strong")
         .arg("-fvisibility=hidden")
         .arg("-ffunction-sections")
@@ -75,22 +96,42 @@ fn main() {
         .arg("-I")
         .arg(&c_shim_dir);
 
+    let extra_cflags = env::var(&cflags_target_under)
+        .or_else(|_| env::var(&cflags_target_dash))
+        .or_else(|_| env::var("CFLAGS"))
+        .ok();
+    let mut has_o0 = false;
+    if let Some(ref flags) = extra_cflags {
+        for flag in flags.split_whitespace() {
+            if flag == "-O0" {
+                has_o0 = true;
+            }
+        }
+    }
+
     if c_coverage {
         cmd.arg("-O0")
             .arg("-g")
             .arg("-fprofile-instr-generate")
             .arg("-fcoverage-mapping");
     } else if profile == "release" {
-        cmd.arg("-O3").arg("-D_FORTIFY_SOURCE=2");
+        cmd.arg("-O3");
     } else {
-        cmd.arg("-O2").arg("-D_FORTIFY_SOURCE=2");
+        cmd.arg("-O2");
     }
 
-    if let Ok(extra_cflags) = env::var("CFLAGS") {
-        for flag in extra_cflags.split_whitespace() {
+    if let Some(flags) = extra_cflags {
+        for flag in flags.split_whitespace() {
+            if flag == "-flto" || flag.starts_with("-flto=") {
+                continue;
+            }
             cmd.arg(flag);
         }
     }
+    if !c_coverage && !has_o0 {
+        cmd.arg("-U_FORTIFY_SOURCE").arg("-D_FORTIFY_SOURCE=2");
+    }
+    cmd.arg("-fno-lto");
 
     cmd.arg(&variadic_c).arg("-o").arg(&obj_path);
     let status = cmd

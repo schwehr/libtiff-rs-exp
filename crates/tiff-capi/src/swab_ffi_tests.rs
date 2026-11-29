@@ -78,12 +78,26 @@ fn test_all_13_swab_and_bitrev_c_exports_including_unaligned() {
         assert_eq!(l8_arr, [0x0807_0605_0403_0201]);
 
         let mut f_arr = [1.0_f32, -2.0];
+        let mut f_swapped_expect: [[u8; 4]; 2] = [f_arr[0].to_ne_bytes(), f_arr[1].to_ne_bytes()];
+        f_swapped_expect[0].reverse();
+        f_swapped_expect[1].reverse();
         TIFFSwabArrayOfFloat(f_arr.as_mut_ptr(), 2);
+        assert_eq!(
+            [f_arr[0].to_ne_bytes(), f_arr[1].to_ne_bytes()],
+            f_swapped_expect
+        );
         TIFFSwabArrayOfFloat(f_arr.as_mut_ptr(), 2);
         assert_eq!(f_arr, [1.0_f32, -2.0]);
 
         let mut d_arr = [3.5_f64, -4.25];
+        let mut d_swapped_expect: [[u8; 8]; 2] = [d_arr[0].to_ne_bytes(), d_arr[1].to_ne_bytes()];
+        d_swapped_expect[0].reverse();
+        d_swapped_expect[1].reverse();
         TIFFSwabArrayOfDouble(d_arr.as_mut_ptr(), 2);
+        assert_eq!(
+            [d_arr[0].to_ne_bytes(), d_arr[1].to_ne_bytes()],
+            d_swapped_expect
+        );
         TIFFSwabArrayOfDouble(d_arr.as_mut_ptr(), 2);
         assert_eq!(d_arr, [3.5_f64, -4.25]);
 

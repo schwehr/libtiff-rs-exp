@@ -32,7 +32,7 @@ use crate::handle::{ClientProcs, HandleOpenOpts, TiffHandle};
 
 use super::*;
 
-unsafe extern "C" fn capture_alloc_err(
+unsafe extern "C-unwind" fn capture_alloc_err(
     _tif: *mut TiffHandle,
     ud: *mut c_void,
     module: *const c_char,
@@ -92,6 +92,8 @@ fn test_raw_alloc_and_buffer_ops() {
 
         let grown = _TIFFrealloc(p, 32);
         assert!(!grown.is_null());
+        // `_TIFFrealloc` must preserve original `[0xAB; 16]` prefix bytes after growing.
+        assert_eq!(std::slice::from_raw_parts(grown as *const u8, 16), &[0xAB; 16]);
         assert!(_TIFFrealloc(grown, -1).is_null());
         assert!(_TIFFrealloc(grown, 0).is_null());
         _TIFFfree(cz);
@@ -101,7 +103,9 @@ fn test_raw_alloc_and_buffer_ops() {
 
 #[test]
 fn test_checked_alloc_and_checked_math_ffi() {
-    let _lock = DIAG_HANDLER_TEST_LOCK.lock().unwrap();
+    let _lock = DIAG_HANDLER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut errors: Vec<String> = Vec::new();
     let opts = HandleOpenOpts {
         max_single_mem_alloc: 64,
@@ -124,8 +128,13 @@ fn test_checked_alloc_and_checked_math_ffi() {
         (*tif).bind_self_ptr(tif);
         let m = _TIFFCheckMalloc(tif, 4, 8, c"strip_buf".as_ptr());
         assert!(!m.is_null());
+        _TIFFmemset(m, 0x5C, 32);
+        // Oversized `_TIFFCheckRealloc` returns NULL without freeing `m`, preserving original bytes.
+        assert!(_TIFFCheckRealloc(tif, m, 9, 8, c"strip_buf".as_ptr()).is_null());
+        assert_eq!(std::slice::from_raw_parts(m as *const u8, 32), &[0x5C; 32]);
         let r = _TIFFCheckRealloc(tif, m, 8, 8, c"strip_buf".as_ptr());
         assert!(!r.is_null());
+        assert_eq!(std::slice::from_raw_parts(r as *const u8, 32), &[0x5C; 32]);
         _TIFFfree(r);
 
         // Single-alloc limit triggers both single-alloc diagnostic and Failed to allocate diagnostic.
@@ -173,7 +182,17 @@ fn test_checked_alloc_and_checked_math_ffi() {
         assert_eq!(_TIFFComputeRowOffset(tif, -1, 5, c"rowoff".as_ptr()), 0);
 
         assert_eq!(_TIFFComputeBitOffset(tif, 10, 3, 8, c"bitoff".as_ptr()), 240);
+        assert_eq!(_TIFFComputeBitOffset(tif, 5, 3, 12, c"bitoff12".as_ptr()), 180);
         assert_eq!(_TIFFComputeRowSize64(tif, 10, 3, 8, c"rowsize".as_ptr()), 30);
+        assert_eq!(_TIFFComputeRowSize64(tif, 3, 3, 12, c"rowsize12".as_ptr()), 14);
+        assert_eq!(
+            _TIFFComputeBitOffset(tif, u32::MAX, u16::MAX, 16, c"bitmax".as_ptr()),
+            u64::from(u32::MAX) * u64::from(u16::MAX) * 16
+        );
+        assert_eq!(
+            _TIFFComputeRowSize64(tif, u32::MAX, u16::MAX, 16, c"rowmax".as_ptr()),
+            (u64::from(u32::MAX) * u64::from(u16::MAX) * 16).div_ceil(8)
+        );
 
         assert_eq!(_TIFFClampDoubleToUInt32(-5.0), 0);
         assert_eq!(_TIFFClampDoubleToUInt32(f64::NAN), u32::MAX);

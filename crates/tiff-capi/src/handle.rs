@@ -56,46 +56,54 @@ pub type TmsizeT = isize;
 pub type ToffT = u64;
 
 /// C `TIFFReadWriteProc` callback signature.
-pub type TIFFReadWriteProc = Option<unsafe extern "C" fn(ThandleT, *mut c_void, TmsizeT) -> TmsizeT>;
+pub type TIFFReadWriteProc =
+    Option<unsafe extern "C-unwind" fn(ThandleT, *mut c_void, TmsizeT) -> TmsizeT>;
 /// C `TIFFSeekProc` callback signature.
-pub type TIFFSeekProc = Option<unsafe extern "C" fn(ThandleT, ToffT, c_int) -> ToffT>;
+pub type TIFFSeekProc = Option<unsafe extern "C-unwind" fn(ThandleT, ToffT, c_int) -> ToffT>;
 /// C `TIFFCloseProc` callback signature.
-pub type TIFFCloseProc = Option<unsafe extern "C" fn(ThandleT) -> c_int>;
+pub type TIFFCloseProc = Option<unsafe extern "C-unwind" fn(ThandleT) -> c_int>;
 /// C `TIFFSizeProc` callback signature.
-pub type TIFFSizeProc = Option<unsafe extern "C" fn(ThandleT) -> ToffT>;
+pub type TIFFSizeProc = Option<unsafe extern "C-unwind" fn(ThandleT) -> ToffT>;
 /// C `TIFFMapFileProc` callback signature.
 pub type TIFFMapFileProc =
-    Option<unsafe extern "C" fn(ThandleT, *mut *mut c_void, *mut ToffT) -> c_int>;
+    Option<unsafe extern "C-unwind" fn(ThandleT, *mut *mut c_void, *mut ToffT) -> c_int>;
 /// C `TIFFUnmapFileProc` callback signature.
-pub type TIFFUnmapFileProc = Option<unsafe extern "C" fn(ThandleT, *mut c_void, ToffT)>;
+pub type TIFFUnmapFileProc = Option<unsafe extern "C-unwind" fn(ThandleT, *mut c_void, ToffT)>;
 /// C `TIFFExtendProc` callback signature.
-pub type TIFFExtendProc = Option<unsafe extern "C" fn(*mut TiffHandle)>;
+pub type TIFFExtendProc = Option<unsafe extern "C-unwind" fn(*mut TiffHandle)>;
 
 /// C `TIFFErrorHandler` callback signature (opaque `va_list` pointer forwarded from C).
 pub type TIFFErrorHandler =
-    Option<unsafe extern "C" fn(*const c_char, *const c_char, *mut c_void)>;
+    Option<unsafe extern "C-unwind" fn(*const c_char, *const c_char, *mut c_void)>;
 /// C `TIFFErrorHandlerExt` callback signature.
 pub type TIFFErrorHandlerExt =
-    Option<unsafe extern "C" fn(ThandleT, *const c_char, *const c_char, *mut c_void)>;
+    Option<unsafe extern "C-unwind" fn(ThandleT, *const c_char, *const c_char, *mut c_void)>;
 /// C `TIFFErrorHandlerExtR` callback signature.
 pub type TIFFErrorHandlerExtR = Option<
-    unsafe extern "C" fn(*mut TiffHandle, *mut c_void, *const c_char, *const c_char, *mut c_void) -> c_int,
+    unsafe extern "C-unwind" fn(
+        *mut TiffHandle,
+        *mut c_void,
+        *const c_char,
+        *const c_char,
+        *mut c_void,
+    ) -> c_int,
 >;
 
 /// C `TIFFVSetMethod` callback signature.
 pub type TIFFVSetMethod =
-    Option<unsafe extern "C" fn(*mut TiffHandle, u32, *mut c_void) -> c_int>;
+    Option<unsafe extern "C-unwind" fn(*mut TiffHandle, u32, *mut c_void) -> c_int>;
 /// C `TIFFVGetMethod` callback signature.
 pub type TIFFVGetMethod =
-    Option<unsafe extern "C" fn(*mut TiffHandle, u32, *mut c_void) -> c_int>;
+    Option<unsafe extern "C-unwind" fn(*mut TiffHandle, u32, *mut c_void) -> c_int>;
 /// C `TIFFPrintMethod` callback signature (`FILE *` represented opaquely).
-pub type TIFFPrintMethod = Option<unsafe extern "C" fn(*mut TiffHandle, *mut c_void, c_long)>;
+pub type TIFFPrintMethod =
+    Option<unsafe extern "C-unwind" fn(*mut TiffHandle, *mut c_void, c_long)>;
 /// C `TIFFInitMethod` codec initialization callback signature.
-pub type TIFFInitMethod = Option<unsafe extern "C" fn(*mut TiffHandle, c_int) -> c_int>;
+pub type TIFFInitMethod = Option<unsafe extern "C-unwind" fn(*mut TiffHandle, c_int) -> c_int>;
 
 /// C `tileContigRoutine` RGBA put callback signature.
 pub type TileContigRoutine = Option<
-    unsafe extern "C" fn(
+    unsafe extern "C-unwind" fn(
         *mut CTiffRgbaImage,
         *mut u32,
         u32,
@@ -109,7 +117,7 @@ pub type TileContigRoutine = Option<
 >;
 /// C `tileSeparateRoutine` RGBA put callback signature.
 pub type TileSeparateRoutine = Option<
-    unsafe extern "C" fn(
+    unsafe extern "C-unwind" fn(
         *mut CTiffRgbaImage,
         *mut u32,
         u32,
@@ -126,7 +134,7 @@ pub type TileSeparateRoutine = Option<
 >;
 /// C `TIFFRGBAImage::get` callback signature.
 pub type RgbaGetRoutine =
-    Option<unsafe extern "C" fn(*mut CTiffRgbaImage, *mut u32, u32, u32) -> c_int>;
+    Option<unsafe extern "C-unwind" fn(*mut CTiffRgbaImage, *mut u32, u32, u32) -> c_int>;
 
 /// Display characteristics struct (`TIFFDisplay`).
 pub type CTiffDisplay = TiffDisplay;
@@ -156,7 +164,7 @@ pub struct CTiffYCbCrToRgb {
 #[derive(Clone, Copy)]
 pub union CTiffRgbaPutUnion {
     /// Generic opaque put pointer.
-    pub any: Option<unsafe extern "C" fn(*mut CTiffRgbaImage)>,
+    pub any: Option<unsafe extern "C-unwind" fn(*mut CTiffRgbaImage)>,
     /// Packed/contiguous strip/tile put routine.
     pub contig: TileContigRoutine,
     /// Separate-plane strip/tile put routine.
@@ -243,10 +251,9 @@ pub struct CTiffTagMethods {
 }
 
 #[allow(improper_ctypes)]
-extern "C" {
+extern "C-unwind" {
     fn libtiff_rs_default_vsetfield(tif: *mut TiffHandle, tag: u32, ap: *mut c_void) -> c_int;
     fn libtiff_rs_default_vgetfield(tif: *mut TiffHandle, tag: u32, ap: *mut c_void) -> c_int;
-    fn libtiff_rs_default_printdir(tif: *mut TiffHandle, fd: *mut c_void, flags: c_long);
     fn libtiff_rs_dispatch_diag(
         is_error: c_int,
         tif: *mut TiffHandle,
@@ -268,7 +275,7 @@ impl Default for CTiffTagMethods {
         Self {
             vsetfield: Some(libtiff_rs_default_vsetfield),
             vgetfield: Some(libtiff_rs_default_vgetfield),
-            printdir: Some(libtiff_rs_default_printdir),
+            printdir: None,
         }
     }
 }
@@ -414,24 +421,129 @@ impl Default for CTiffOpenOptions {
 const _: () = {
     assert!(size_of::<CTiffDisplay>() == 84);
     assert!(align_of::<CTiffDisplay>() == 4);
+    assert!(offset_of!(CTiffDisplay, d_mat) == 0);
+    assert!(offset_of!(CTiffDisplay, d_ycr) == 36);
+    assert!(offset_of!(CTiffDisplay, d_ycg) == 40);
+    assert!(offset_of!(CTiffDisplay, d_ycb) == 44);
+    assert!(offset_of!(CTiffDisplay, d_vrwr) == 48);
+    assert!(offset_of!(CTiffDisplay, d_vrwg) == 52);
+    assert!(offset_of!(CTiffDisplay, d_vrwb) == 56);
+    assert!(offset_of!(CTiffDisplay, d_y0r) == 60);
+    assert!(offset_of!(CTiffDisplay, d_y0g) == 64);
+    assert!(offset_of!(CTiffDisplay, d_y0b) == 68);
+    assert!(offset_of!(CTiffDisplay, d_gamma_r) == 72);
+    assert!(offset_of!(CTiffDisplay, d_gamma_g) == 76);
+    assert!(offset_of!(CTiffDisplay, d_gamma_b) == 80);
+
     assert!(size_of::<CTiffCieLabToRgb>() == 18124);
     assert!(align_of::<CTiffCieLabToRgb>() == 4);
+    assert!(offset_of!(CTiffCieLabToRgb, range) == 0);
+    assert!(offset_of!(CTiffCieLabToRgb, rstep) == 4);
+    assert!(offset_of!(CTiffCieLabToRgb, gstep) == 8);
+    assert!(offset_of!(CTiffCieLabToRgb, bstep) == 12);
+    assert!(offset_of!(CTiffCieLabToRgb, x0) == 16);
+    assert!(offset_of!(CTiffCieLabToRgb, y0) == 20);
+    assert!(offset_of!(CTiffCieLabToRgb, z0) == 24);
+    assert!(offset_of!(CTiffCieLabToRgb, display) == 28);
+    assert!(offset_of!(CTiffCieLabToRgb, yr2r) == 112);
+    assert!(offset_of!(CTiffCieLabToRgb, yg2g) == 6116);
+    assert!(offset_of!(CTiffCieLabToRgb, yb2b) == 12120);
+
     assert!(size_of::<CTiffYCbCrToRgb>() == 48);
     assert!(align_of::<CTiffYCbCrToRgb>() == 8);
+    assert!(offset_of!(CTiffYCbCrToRgb, clamptab) == 0);
+    assert!(offset_of!(CTiffYCbCrToRgb, cr_r_tab) == 8);
+    assert!(offset_of!(CTiffYCbCrToRgb, cb_b_tab) == 16);
+    assert!(offset_of!(CTiffYCbCrToRgb, cr_g_tab) == 24);
+    assert!(offset_of!(CTiffYCbCrToRgb, cb_g_tab) == 32);
+    assert!(offset_of!(CTiffYCbCrToRgb, y_tab) == 40);
+
     assert!(size_of::<CTiffRgbaPutUnion>() == 8);
+    assert!(offset_of!(CTiffRgbaPutUnion, any) == 0);
+    assert!(offset_of!(CTiffRgbaPutUnion, contig) == 0);
+    assert!(offset_of!(CTiffRgbaPutUnion, separate) == 0);
+
     assert!(size_of::<CTiffRgbaImage>() == 144);
     assert!(align_of::<CTiffRgbaImage>() == 8);
+    assert!(offset_of!(CTiffRgbaImage, tif) == 0);
+    assert!(offset_of!(CTiffRgbaImage, stoponerr) == 8);
+    assert!(offset_of!(CTiffRgbaImage, is_contig) == 12);
+    assert!(offset_of!(CTiffRgbaImage, alpha) == 16);
+    assert!(offset_of!(CTiffRgbaImage, width) == 20);
+    assert!(offset_of!(CTiffRgbaImage, height) == 24);
+    assert!(offset_of!(CTiffRgbaImage, bitspersample) == 28);
+    assert!(offset_of!(CTiffRgbaImage, samplesperpixel) == 30);
+    assert!(offset_of!(CTiffRgbaImage, orientation) == 32);
+    assert!(offset_of!(CTiffRgbaImage, req_orientation) == 34);
+    assert!(offset_of!(CTiffRgbaImage, photometric) == 36);
     assert!(offset_of!(CTiffRgbaImage, redcmap) == 40);
+    assert!(offset_of!(CTiffRgbaImage, greencmap) == 48);
+    assert!(offset_of!(CTiffRgbaImage, bluecmap) == 56);
+    assert!(offset_of!(CTiffRgbaImage, get) == 64);
     assert!(offset_of!(CTiffRgbaImage, put) == 72);
+    assert!(offset_of!(CTiffRgbaImage, map) == 80);
+    assert!(offset_of!(CTiffRgbaImage, bwmap) == 88);
+    assert!(offset_of!(CTiffRgbaImage, palmap) == 96);
+    assert!(offset_of!(CTiffRgbaImage, ycbcr) == 104);
+    assert!(offset_of!(CTiffRgbaImage, cielab) == 112);
+    assert!(offset_of!(CTiffRgbaImage, ua_to_aa) == 120);
+    assert!(offset_of!(CTiffRgbaImage, bitdepth16_to_8) == 128);
     assert!(offset_of!(CTiffRgbaImage, row_offset) == 136);
+    assert!(offset_of!(CTiffRgbaImage, col_offset) == 140);
+
     assert!(size_of::<CTiffCodec>() == 24);
+    assert!(align_of::<CTiffCodec>() == 8);
+    assert!(offset_of!(CTiffCodec, name) == 0);
+    assert!(offset_of!(CTiffCodec, scheme) == 8);
+    assert!(offset_of!(CTiffCodec, init) == 16);
+
     assert!(size_of::<CTiffTagMethods>() == 24);
+    assert!(align_of::<CTiffTagMethods>() == 8);
+    assert!(offset_of!(CTiffTagMethods, vsetfield) == 0);
+    assert!(offset_of!(CTiffTagMethods, vgetfield) == 8);
+    assert!(offset_of!(CTiffTagMethods, printdir) == 16);
+
     assert!(size_of::<CTiffFieldInfo>() == 24);
+    assert!(align_of::<CTiffFieldInfo>() == 8);
+    assert!(offset_of!(CTiffFieldInfo, field_tag) == 0);
+    assert!(offset_of!(CTiffFieldInfo, field_readcount) == 4);
+    assert!(offset_of!(CTiffFieldInfo, field_writecount) == 6);
+    assert!(offset_of!(CTiffFieldInfo, field_type) == 8);
+    assert!(offset_of!(CTiffFieldInfo, field_bit) == 12);
+    assert!(offset_of!(CTiffFieldInfo, field_oktochange) == 14);
+    assert!(offset_of!(CTiffFieldInfo, field_passcount) == 15);
+    assert!(offset_of!(CTiffFieldInfo, field_name) == 16);
+
     assert!(size_of::<CTiffField>() == 40);
+    assert!(align_of::<CTiffField>() == 8);
+    assert!(offset_of!(CTiffField, field_tag) == 0);
+    assert!(offset_of!(CTiffField, field_readcount) == 4);
+    assert!(offset_of!(CTiffField, field_writecount) == 6);
+    assert!(offset_of!(CTiffField, field_type) == 8);
+    assert!(offset_of!(CTiffField, field_anonymous) == 12);
+    assert!(offset_of!(CTiffField, set_get_field_type) == 16);
+    assert!(offset_of!(CTiffField, field_bit) == 20);
+    assert!(offset_of!(CTiffField, field_oktochange) == 22);
+    assert!(offset_of!(CTiffField, field_passcount) == 23);
     assert!(offset_of!(CTiffField, field_name) == 24);
+    assert!(offset_of!(CTiffField, field_subfields) == 32);
+
     assert!(size_of::<CTiffFieldArray>() == 24);
+    assert!(align_of::<CTiffFieldArray>() == 8);
+    assert!(offset_of!(CTiffFieldArray, array_type) == 0);
+    assert!(offset_of!(CTiffFieldArray, allocated_size) == 4);
+    assert!(offset_of!(CTiffFieldArray, count) == 8);
+    assert!(offset_of!(CTiffFieldArray, fields) == 16);
+
     assert!(size_of::<CTiffOpenOptions>() == 56);
     assert!(align_of::<CTiffOpenOptions>() == 8);
+    assert!(offset_of!(CTiffOpenOptions, errorhandler) == 0);
+    assert!(offset_of!(CTiffOpenOptions, errorhandler_user_data) == 8);
+    assert!(offset_of!(CTiffOpenOptions, warnhandler) == 16);
+    assert!(offset_of!(CTiffOpenOptions, warnhandler_user_data) == 24);
+    assert!(offset_of!(CTiffOpenOptions, max_single_mem_alloc) == 32);
+    assert!(offset_of!(CTiffOpenOptions, max_cumulated_mem_alloc) == 40);
+    assert!(offset_of!(CTiffOpenOptions, warn_about_unknown_tags) == 48);
 };
 
 /// Client I/O callback pointers stored on [`TiffHandle`].
@@ -500,10 +612,23 @@ struct ArenaWord([u8; 16]);
 
 const DEFAULT_ARENA_WORDS: usize = 256; // 4 KiB per chunk
 
-/// Append-only aligned chunk arena keeping borrowed `TIFFGetField` pointers simultaneously
-/// valid until directory changes, frees, or closes.
+#[derive(Debug, Clone, Copy)]
+struct StrileCacheEntry {
+    dir_gen: u64,
+    ptr: *const u64,
+    len: usize,
+    tracked_bytes: usize,
+}
+
+/// Per-directory scratch arena with isolated per-tag allocation slots so mutating or unsetting
+/// one tag only frees that tag's buffers and preserves all unrelated `TIFFGetField` pointers
+/// until directory changes, frees, or closes.
 pub struct DirScratchArena {
     chunks: Vec<(*mut ArenaWord, usize, usize)>,
+    tag_chunks: BTreeMap<u32, Vec<(*mut ArenaWord, usize)>>,
+    strile_cache: BTreeMap<u32, StrileCacheEntry>,
+    /// Fallback storage for out-of-range pseudo/predictor values accepted for C ABI parity (`F21`).
+    pub deferred_pseudo_tags: BTreeMap<u32, tiff_io::tag_value::TagValue>,
 }
 
 impl Default for DirScratchArena {
@@ -515,7 +640,12 @@ impl Default for DirScratchArena {
 impl DirScratchArena {
     /// Creates an empty [`DirScratchArena`] with no heap allocation until first use.
     pub const fn new() -> Self {
-        Self { chunks: Vec::new() }
+        Self {
+            chunks: Vec::new(),
+            tag_chunks: BTreeMap::new(),
+            strile_cache: BTreeMap::new(),
+            deferred_pseudo_tags: BTreeMap::new(),
+        }
     }
 
     /// Allocates `size.max(1)` bytes aligned to `align.clamp(1, 16)` inside owned chunks.
@@ -543,12 +673,34 @@ impl DirScratchArena {
         raw_elem as *mut u8
     }
 
+    fn alloc_raw_for_tag(&mut self, tag: u32, size: usize) -> *mut u8 {
+        let sz = size.max(1);
+        let words_needed = sz.div_ceil(size_of::<ArenaWord>()).max(1);
+        let boxed: Box<[ArenaWord]> = vec![ArenaWord([0_u8; 16]); words_needed].into_boxed_slice();
+        let raw_elem = Box::into_raw(boxed) as *mut ArenaWord;
+        self.tag_chunks.entry(tag).or_default().push((raw_elem, words_needed));
+        raw_elem as *mut u8
+    }
+
     /// Copies a `Copy` slice into stable arena memory and returns its starting pointer.
     pub fn alloc_copy_slice<T: Copy>(&mut self, items: &[T]) -> *mut T {
         let bytes = size_of_val(items);
         let raw = self.alloc_raw(bytes, align_of::<T>()) as *mut T;
         if !items.is_empty() {
             // SAFETY: `raw` is aligned to `align_of::<T>().min(16)` with room for `items.len()` elements.
+            unsafe {
+                std::ptr::copy_nonoverlapping(items.as_ptr(), raw, items.len());
+            }
+        }
+        raw
+    }
+
+    /// Copies a `Copy` slice into an isolated allocation slot owned by `tag`.
+    pub fn alloc_copy_slice_for_tag<T: Copy>(&mut self, tag: u32, items: &[T]) -> *mut T {
+        let bytes = size_of_val(items);
+        let raw = self.alloc_raw_for_tag(tag, bytes) as *mut T;
+        if !items.is_empty() {
+            // SAFETY: `raw` is 16-byte aligned (matching `ArenaWord`) with room for `items.len()` elements.
             unsafe {
                 std::ptr::copy_nonoverlapping(items.as_ptr(), raw, items.len());
             }
@@ -570,13 +722,74 @@ impl DirScratchArena {
         raw as *const c_char
     }
 
-    /// Returns the number of allocated backing chunks (primarily for diagnostics/testing).
-    pub fn chunk_count(&self) -> usize {
-        self.chunks.len()
+    /// Frees only the allocation slot owned by `tag`, returning any tracked strile cache bytes.
+    pub fn free_tag(&mut self, tag: u32) -> usize {
+        self.deferred_pseudo_tags.remove(&tag);
+        if let Some(slots) = self.tag_chunks.remove(&tag) {
+            for (ptr, cap_words) in slots {
+                // SAFETY: Each pointer/len pair came from `Box::<[ArenaWord]>::into_raw`.
+                unsafe {
+                    let slice_ptr = std::ptr::slice_from_raw_parts_mut(ptr, cap_words);
+                    drop(Box::from_raw(slice_ptr));
+                }
+            }
+        }
+        self.strile_cache
+            .remove(&tag)
+            .map_or(0, |entry| entry.tracked_bytes)
     }
 
-    /// Frees all allocated chunks, invalidating all pointers previously handed out.
-    pub fn clear(&mut self) {
+    /// Returns a cached strile array pointer/length for `(tag, dir_gen)` if valid.
+    pub fn cached_strile(&self, tag: u32, dir_gen: u64) -> Option<(*const u64, usize)> {
+        self.strile_cache
+            .get(&tag)
+            .filter(|e| e.dir_gen == dir_gen)
+            .map(|e| (e.ptr, e.len))
+    }
+
+    /// Stores a copied strile array in `tag`'s slot and records its `tracked_bytes` for
+    /// generation `dir_gen`.
+    pub fn store_strile_cache(
+        &mut self,
+        tag: u32,
+        dir_gen: u64,
+        vals: &[u64],
+        tracked_bytes: usize,
+    ) -> *const u64 {
+        let ptr: *const u64 = if vals.is_empty() {
+            null()
+        } else {
+            self.alloc_copy_slice_for_tag(tag, vals).cast_const()
+        };
+        self.strile_cache.insert(
+            tag,
+            StrileCacheEntry {
+                dir_gen,
+                ptr,
+                len: vals.len(),
+                tracked_bytes,
+            },
+        );
+        ptr
+    }
+
+    /// Frees all cached strile array slots (`Strip*`/`Tile*`) and returns total tracked bytes freed.
+    pub fn invalidate_strile_caches(&mut self) -> usize {
+        let strile_tags: Vec<u32> = self.strile_cache.keys().copied().collect();
+        let mut freed = 0_usize;
+        for tag in strile_tags {
+            freed = freed.saturating_add(self.free_tag(tag));
+        }
+        freed
+    }
+
+    /// Returns the number of allocated backing chunks across untagged and per-tag slots.
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len() + self.tag_chunks.values().map(Vec::len).sum::<usize>()
+    }
+
+    /// Frees all allocated chunks and per-tag slots, returning total tracked strile bytes freed.
+    pub fn clear_and_take_tracked(&mut self) -> usize {
         for (ptr, cap_words, _) in self.chunks.drain(..) {
             // SAFETY: Each pointer/len pair came from `Box::<[ArenaWord]>::into_raw` and has not been freed.
             unsafe {
@@ -584,6 +797,27 @@ impl DirScratchArena {
                 drop(Box::from_raw(slice_ptr));
             }
         }
+        let tags = std::mem::take(&mut self.tag_chunks);
+        for (_, slots) in tags {
+            for (ptr, cap_words) in slots {
+                // SAFETY: Each pointer/len pair came from `Box::<[ArenaWord]>::into_raw`.
+                unsafe {
+                    let slice_ptr = std::ptr::slice_from_raw_parts_mut(ptr, cap_words);
+                    drop(Box::from_raw(slice_ptr));
+                }
+            }
+        }
+        self.deferred_pseudo_tags.clear();
+        let mut tracked = 0_usize;
+        for (_, entry) in std::mem::take(&mut self.strile_cache) {
+            tracked = tracked.saturating_add(entry.tracked_bytes);
+        }
+        tracked
+    }
+
+    /// Frees all allocated chunks and per-tag slots, invalidating all pointers previously handed out.
+    pub fn clear(&mut self) {
+        let _ = self.clear_and_take_tracked();
     }
 }
 
@@ -595,17 +829,34 @@ impl Drop for DirScratchArena {
 
 struct CachedFieldStorage {
     c_field: CTiffField,
-    _name: CString,
-    _subfields_arr: Option<Box<CTiffFieldArray>>,
+    _name: *mut c_char,
+    _subfields_arr: *mut CTiffFieldArray,
     _subfields_storage: Vec<*mut CachedFieldStorage>,
 }
 
 impl Drop for CachedFieldStorage {
     fn drop(&mut self) {
+        let arr_ptr = std::mem::replace(&mut self._subfields_arr, null_mut());
+        if !arr_ptr.is_null() {
+            // SAFETY: `arr_ptr` came from `Box::into_raw` in `alloc_cached_field`.
+            let arr = unsafe { Box::from_raw(arr_ptr) };
+            if !arr.fields.is_null() && arr.count > 0 {
+                // SAFETY: `arr.fields` came from `Box<[CTiffField]>::into_boxed_slice` of length `arr.count`.
+                unsafe {
+                    let slice_ptr =
+                        std::ptr::slice_from_raw_parts_mut(arr.fields, arr.count as usize);
+                    drop(Box::from_raw(slice_ptr));
+                }
+            }
+        }
         for sub_ptr in self._subfields_storage.drain(..) {
-            // SAFETY: Each sub-field pointer was allocated with `Box::into_raw`.
+            free_cached_storage(sub_ptr);
+        }
+        let name_ptr = std::mem::replace(&mut self._name, null_mut());
+        if !name_ptr.is_null() {
+            // SAFETY: `name_ptr` came from `CString::into_raw` in `alloc_cached_field`.
             unsafe {
-                drop(Box::from_raw(sub_ptr));
+                drop(CString::from_raw(name_ptr));
             }
         }
     }
@@ -618,12 +869,10 @@ fn build_c_str_sanitized(s: &str) -> CString {
 }
 
 fn alloc_cached_field(desc: &FieldDescriptor) -> *mut CachedFieldStorage {
-    let cname = build_c_str_sanitized(desc.name.as_ref());
-    let name_ptr = cname.as_ptr();
+    let name_raw = build_c_str_sanitized(desc.name.as_ref()).into_raw();
 
     let mut sub_ptrs = Vec::new();
     let mut sub_c_fields = Vec::new();
-    let mut sub_array_box: Option<Box<CTiffFieldArray>> = None;
     let mut sub_array_ptr: *mut CTiffFieldArray = null_mut();
 
     if let Some(sub_descs) = &desc.sub_fields {
@@ -637,17 +886,13 @@ fn alloc_cached_field(desc: &FieldDescriptor) -> *mut CachedFieldStorage {
         let fields_ptr = fields_slice.as_mut_ptr();
         let count = fields_slice.len() as u32;
         std::mem::forget(fields_slice);
-        // Stored via raw allocation? Track via Drop cleanly using a wrapper? No, keep vector cleanly!
         let arr = Box::new(CTiffFieldArray {
             array_type: 3, // tfiatOther
             allocated_size: 0,
             count,
             fields: fields_ptr,
         });
-        let arr_raw = Box::into_raw(arr);
-        sub_array_ptr = arr_raw;
-        // SAFETY: Reconstructed immediately into `Option<Box<CTiffFieldArray>>`; pointer stays stable on heap.
-        sub_array_box = Some(unsafe { Box::from_raw(arr_raw) });
+        sub_array_ptr = Box::into_raw(arr);
     }
 
     let c_field = CTiffField {
@@ -660,25 +905,30 @@ fn alloc_cached_field(desc: &FieldDescriptor) -> *mut CachedFieldStorage {
         field_bit: desc.field_bit,
         field_oktochange: u8::from(desc.ok_to_change),
         field_passcount: u8::from(desc.pass_count),
-        field_name: name_ptr,
+        field_name: name_raw.cast_const(),
         field_subfields: sub_array_ptr,
     };
 
     Box::into_raw(Box::new(CachedFieldStorage {
         c_field,
-        _name: cname,
-        _subfields_arr: sub_array_box,
+        _name: name_raw,
+        _subfields_arr: sub_array_ptr,
         _subfields_storage: sub_ptrs,
     }))
 }
 
-/// Stable heap cache mapping numeric tag codes to `*const CTiffField` (`TIFFField *`).
+struct FieldCacheEntry {
+    ptr: *mut CachedFieldStorage,
+    desc: FieldDescriptor,
+}
+
+/// Stable heap cache mapping `(tag, field_type)` to `*const CTiffField` (`TIFFField *`).
 ///
-/// Invalidated entries are retired rather than freed until handle destruction so previously
-/// returned `const TIFFField *` pointers remain valid across `TIFFMergeFieldInfo` or
-/// directory switches.
+/// Unchanged descriptors are reused across directories and `TIFFMergeFieldInfo` calls so memory
+/// stays bounded across multi-page files; entries are moved to `retired` only when replaced by a
+/// changed descriptor so previously returned pointers stay valid until handle destruction.
 pub struct FieldCache {
-    active: BTreeMap<u32, *mut CachedFieldStorage>,
+    active: BTreeMap<(u32, u16), FieldCacheEntry>,
     retired: Vec<*mut CachedFieldStorage>,
 }
 
@@ -697,31 +947,44 @@ impl FieldCache {
         }
     }
 
-    /// Returns a stable `*const CTiffField` pointer for `desc`.
+    /// Returns a stable `*const CTiffField` pointer for `desc`, reusing an identical existing
+    /// entry when present and retiring any replaced descriptor.
     pub fn get_or_insert(&mut self, desc: &FieldDescriptor) -> *const CTiffField {
-        if let Some(&ptr) = self.active.get(&desc.tag) {
-            // SAFETY: `ptr` lives in `self.active` until retired and dropped with `FieldCache`.
-            return unsafe { &(*ptr).c_field as *const CTiffField };
+        let key = (desc.tag, desc.field_type as u16);
+        if let Some(entry) = self.active.get(&key) {
+            if &entry.desc == desc {
+                // SAFETY: `entry.ptr` stays valid in `self.active` or `self.retired` until `Drop`.
+                return unsafe { &(*entry.ptr).c_field as *const CTiffField };
+            }
         }
         let ptr = alloc_cached_field(desc);
-        self.active.insert(desc.tag, ptr);
+        if let Some(old) = self.active.insert(
+            key,
+            FieldCacheEntry {
+                ptr,
+                desc: desc.clone(),
+            },
+        ) {
+            self.retired.push(old.ptr);
+        }
         // SAFETY: `ptr` was just allocated via `Box::into_raw`.
         unsafe { &(*ptr).c_field as *const CTiffField }
     }
 
-    /// Retires active entries so subsequent lookups reflect an updated [`FieldRegistry`].
-    pub fn invalidate(&mut self) {
-        let old = std::mem::take(&mut self.active);
-        for (_, ptr) in old {
-            self.retired.push(ptr);
-        }
+    /// Returns the number of retired descriptors currently kept alive until close.
+    pub fn retired_count(&self) -> usize {
+        self.retired.len()
     }
+
+    /// Compatibility hook on registry mutations; unchanged active entries remain reusable on
+    /// subsequent lookups while changed descriptors are retired on replacement.
+    pub fn invalidate(&mut self) {}
 
     /// Frees all cached and retired `CTiffField` allocations.
     pub fn clear_all(&mut self) {
         let old = std::mem::take(&mut self.active);
-        for (_, ptr) in old {
-            free_cached_storage(ptr);
+        for (_, entry) in old {
+            free_cached_storage(entry.ptr);
         }
         for ptr in self.retired.drain(..) {
             free_cached_storage(ptr);
@@ -730,19 +993,12 @@ impl FieldCache {
 }
 
 fn free_cached_storage(ptr: *mut CachedFieldStorage) {
-    // SAFETY: `ptr` came from `Box::into_raw` in `alloc_cached_field`.
-    let mut boxed = unsafe { Box::from_raw(ptr) };
-    if let Some(arr) = boxed._subfields_arr.take() {
-        if !arr.fields.is_null() && arr.count > 0 {
-            // SAFETY: `arr.fields` was leaked from `Box<[CTiffField]>::into_boxed_slice` of length `arr.count`.
-            unsafe {
-                let slice_ptr =
-                    std::ptr::slice_from_raw_parts_mut(arr.fields, arr.count as usize);
-                drop(Box::from_raw(slice_ptr));
-            }
+    if !ptr.is_null() {
+        // SAFETY: `ptr` came from `Box::into_raw` in `alloc_cached_field`; `Drop` handles subfields.
+        unsafe {
+            drop(Box::from_raw(ptr));
         }
     }
-    drop(boxed);
 }
 
 impl Drop for FieldCache {
@@ -818,7 +1074,9 @@ pub fn set_c_tag_extender(extender: TIFFExtendProc) -> TIFFExtendProc {
         None
     } else {
         // SAFETY: Pointer came from a valid `TIFFExtendProc` function pointer of identical size.
-        Some(unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut TiffHandle)>(prev) })
+        Some(unsafe {
+            std::mem::transmute::<*mut c_void, unsafe extern "C-unwind" fn(*mut TiffHandle)>(prev)
+        })
     }
 }
 
@@ -829,7 +1087,9 @@ pub fn get_c_tag_extender() -> TIFFExtendProc {
         None
     } else {
         // SAFETY: Pointer came from a valid `TIFFExtendProc` function pointer of identical size.
-        Some(unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut TiffHandle)>(ptr) })
+        Some(unsafe {
+            std::mem::transmute::<*mut c_void, unsafe extern "C-unwind" fn(*mut TiffHandle)>(ptr)
+        })
     }
 }
 
@@ -843,6 +1103,11 @@ pub fn make_c_doc_tag_extender(tif_ptr_slot: Arc<AtomicUsize>) -> DocTagExtender
         let tif_ptr = tif_ptr_slot.load(Ordering::Acquire) as *mut TiffHandle;
         if tif_ptr.is_null() {
             return Ok(());
+        }
+        // SAFETY: Reset tag methods to defaults before each extender invocation so
+        // chaining clients (which save `*TIFFAccessTagMethods(tif)`) never self-loop.
+        unsafe {
+            *(*tif_ptr).tag_methods.get() = CTiffTagMethods::default();
         }
         // SAFETY: `reg` stays uniquely borrowed across `ext(tif_ptr)` until `_guard` drops.
         let _guard = unsafe { push_active_extender(tif_ptr, reg as *mut FieldRegistry) };
@@ -1090,8 +1355,12 @@ impl CapiDiagnosticHandler {
             }
         }
 
-        // Preserve exact upstream `fmt` up to 6 non-float args or 3 mixed args; fallback only beyond.
-        let use_formatted_fallback = kinds.len() > 6 || (has_f64 && kinds.len() > 3);
+        // Preserve exact upstream `fmt` up to 6 non-float args or 3 mixed args; fallback only beyond,
+        // or on 32-bit targets when 64-bit integers are present (avoiding `uintptr_t` truncation).
+        let has_64 = kinds.iter().any(|&k| k == 2 || k == 3);
+        let use_formatted_fallback = kinds.len() > 6
+            || (has_f64 && kinds.len() > 3)
+            || (cfg!(target_pointer_width = "32") && has_64);
         if use_formatted_fallback {
             let formatted = build_c_str_sanitized(&diag.format_message());
             let pct_s = c"%s";
@@ -1144,14 +1413,15 @@ impl DiagnosticHandler for CapiDiagnosticHandler {
     }
 }
 
-/// Top-level opaque C `TIFF` handle with non-aliasing interior-mutable slots so `&mut TiffHandle`
-/// or `&mut TiffPipeline` borrows are never held across C callbacks.
+/// Top-level opaque C `TIFF` handle with interior-mutable slots so C callbacks invoked across
+/// FFI boundaries (`CClientIoOps`, diagnostics, tag extenders, and RGBA hooks) can safely query
+/// mirrored handle metadata via `Cell`s without encountering `RefCell` borrow conflicts on `pipe`.
 #[repr(C)]
 pub struct TiffHandle {
-    /// Active NUL-terminated file name returned by `TIFFFileName`.
-    pub filename: RefCell<CString>,
-    /// Historical file names kept alive so pointers returned by `TIFFSetFileName` remain valid.
-    pub retired_filenames: RefCell<Vec<CString>>,
+    /// Active NUL-terminated file name returned by `TIFFFileName` (owned raw `CString` pointer).
+    pub filename: Cell<*mut c_char>,
+    /// Historical file names kept alive as raw `CString` pointers so `TIFFSetFileName` returns stay stable.
+    pub retired_filenames: RefCell<Vec<*mut c_char>>,
     /// Raw POSIX open-mode integer returned by `TIFFGetMode` / `TIFFSetMode`.
     pub raw_mode_int: Cell<c_int>,
     /// Associated POSIX file descriptor returned by `TIFFFileno` / `TIFFSetFileno`.
@@ -1174,6 +1444,30 @@ pub struct TiffHandle {
     pub cur_strip: Cell<u32>,
     /// Current tile cursor (`tif_curtile`).
     pub cur_tile: Cell<u32>,
+    /// Per-handle `TIFFTAG_PERSAMPLE` mode for `SMinSampleValue`/`SMaxSampleValue`.
+    pub persample: Cell<bool>,
+    /// Mirrored `TIFF_BIGTIFF` flag readable without borrowing `pipe`.
+    pub is_big_tiff: Cell<bool>,
+    /// Mirrored file endianness (`TIFFIsBigEndian`) readable without borrowing `pipe`.
+    pub is_big_endian: Cell<bool>,
+    /// Mirrored byte-swap (`TIFFIsByteSwapped`) readable without borrowing `pipe`.
+    pub is_byte_swapped: Cell<bool>,
+    /// Mirrored `TIFFIsTiled` flag readable without borrowing `pipe`.
+    pub is_tiled: Cell<bool>,
+    /// Mirrored active directory index (`TIFFCurrentDirectory`).
+    pub current_directory: Cell<u32>,
+    /// Mirrored active directory byte offset (`TIFFCurrentDirOffset`).
+    pub current_dir_offset: Cell<u64>,
+    /// Whether pixel writing has started in the active directory (enforces `OkToChangeTag`).
+    pub been_writing: Cell<bool>,
+    /// Monotonically incremented per directory reset for cached strile array reuse.
+    pub dir_gen: Cell<u64>,
+    /// Whether `TIFFTAG_SGILOGDATAFMT` was explicitly configured on the active directory/codec.
+    pub sgilog_datafmt_explicit: Cell<bool>,
+    /// Whether `TIFFTAG_PIXARLOGDATAFMT` was explicitly configured on the active directory/codec.
+    pub pixarlog_datafmt_explicit: Cell<bool>,
+    /// Per-directory `TIFFTAG_FAXFILLFUNC` function pointer pseudo-tag.
+    pub fax_fill_func: Cell<*const c_void>,
     /// Underlying codec/I/O pipeline (`None` only transiently if taken on close/cleanup).
     pub pipe: RefCell<Option<TiffPipeline>>,
     /// Per-directory arena keeping borrowed tag values valid across `TIFFGetField` calls.
@@ -1195,8 +1489,22 @@ impl TiffHandle {
         open_opts: HandleOpenOpts,
         pipe: Option<TiffPipeline>,
     ) -> Self {
+        let (is_big_tiff, is_big_endian, is_byte_swapped, is_tiled, current_directory, current_dir_offset) =
+            if let Some(ref p) = pipe {
+                let d = p.doc();
+                (
+                    d.is_big_tiff(),
+                    d.is_big_endian(),
+                    d.is_byte_swapped(),
+                    d.is_tiled(),
+                    d.current_directory(),
+                    d.current_dir_offset(),
+                )
+            } else {
+                (false, false, false, false, u32::MAX, 0)
+            };
         Self {
-            filename: RefCell::new(build_c_str_sanitized(filename)),
+            filename: Cell::new(build_c_str_sanitized(filename).into_raw()),
             retired_filenames: RefCell::new(Vec::new()),
             raw_mode_int: Cell::new(raw_mode_int),
             fileno: Cell::new(fileno),
@@ -1209,10 +1517,55 @@ impl TiffHandle {
             cur_row: Cell::new(u32::MAX),
             cur_strip: Cell::new(u32::MAX),
             cur_tile: Cell::new(u32::MAX),
+            persample: Cell::new(false),
+            is_big_tiff: Cell::new(is_big_tiff),
+            is_big_endian: Cell::new(is_big_endian),
+            is_byte_swapped: Cell::new(is_byte_swapped),
+            is_tiled: Cell::new(is_tiled),
+            current_directory: Cell::new(current_directory),
+            current_dir_offset: Cell::new(current_dir_offset),
+            been_writing: Cell::new(false),
+            dir_gen: Cell::new(0),
+            sgilog_datafmt_explicit: Cell::new(false),
+            pixarlog_datafmt_explicit: Cell::new(false),
+            fax_fill_func: Cell::new(null()),
             pipe: RefCell::new(pipe),
             dir_arena: RefCell::new(DirScratchArena::new()),
             field_cache: RefCell::new(FieldCache::new()),
         }
+    }
+
+    /// Refreshes mirrored read-only flags from `doc`. When `preserve_cur_dir` is `true`
+    /// (for EXIF/GPS/custom directory reads matching upstream), `current_directory` stays unchanged.
+    pub fn sync_doc_flags_from_doc(&self, doc: &TiffDocument, preserve_cur_dir: bool) {
+        self.is_big_tiff.set(doc.is_big_tiff());
+        self.is_big_endian.set(doc.is_big_endian());
+        self.is_byte_swapped.set(doc.is_byte_swapped());
+        self.is_tiled.set(doc.is_tiled());
+        if !preserve_cur_dir {
+            self.current_directory.set(doc.current_directory());
+        }
+        self.current_dir_offset.set(doc.current_dir_offset());
+    }
+
+    /// Immutably borrows `self.pipe`, returning [`TiffError::InvalidArgument`] on re-entrancy.
+    pub fn borrow_pipe(
+        &self,
+        module: &str,
+    ) -> TiffResult<std::cell::Ref<'_, Option<TiffPipeline>>> {
+        self.pipe.try_borrow().map_err(|_| {
+            TiffError::invalid_argument(module.to_owned(), "Reentrant TIFF handle access in %s")
+        })
+    }
+
+    /// Mutably borrows `self.pipe`, returning [`TiffError::InvalidArgument`] on re-entrancy.
+    pub fn borrow_pipe_mut(
+        &self,
+        module: &str,
+    ) -> TiffResult<std::cell::RefMut<'_, Option<TiffPipeline>>> {
+        self.pipe.try_borrow_mut().map_err(|_| {
+            TiffError::invalid_argument(module.to_owned(), "Reentrant TIFF handle access in %s")
+        })
     }
 
     /// Binds `tif_ptr_slot` once the handle has been moved to its stable heap address.
@@ -1222,17 +1575,16 @@ impl TiffHandle {
 
     /// Returns the NUL-terminated pointer for the current filename (`TIFFFileName`).
     pub fn filename_ptr(&self) -> *const c_char {
-        self.filename.borrow().as_ptr()
+        self.filename.get().cast_const()
     }
 
     /// Replaces the handle filename (`TIFFSetFileName`), retiring the previous string safely and
     /// returning its pointer.
     pub fn set_filename(&self, new_name: &CStr) -> *const c_char {
-        let mut cur = self.filename.borrow_mut();
-        let prev = std::mem::replace(&mut *cur, new_name.to_owned());
-        let prev_ptr = prev.as_ptr();
+        let next = new_name.to_owned().into_raw();
+        let prev = self.filename.replace(next);
         self.retired_filenames.borrow_mut().push(prev);
-        prev_ptr
+        prev.cast_const()
     }
 
     /// Looks up a named client-info entry (`TIFFGetClientInfo`).
@@ -1254,13 +1606,49 @@ impl TiffHandle {
         }
     }
 
+    /// Frees only the arena slot owned by `tag`, reconciling tracked strile bytes if present.
+    pub fn free_tag_cache(&self, tag: u32) {
+        if let Ok(mut arena) = self.dir_arena.try_borrow_mut() {
+            let freed = arena.free_tag(tag);
+            drop(arena);
+            self.release_tracked_bytes(freed);
+        }
+    }
+
+    /// Invalidates cached strile C arrays (e.g., on incremental strip/tile writes), reconciling
+    /// tracked memory with the document's `AllocTracker`.
+    pub fn invalidate_strile_caches(&self) {
+        if let Ok(mut arena) = self.dir_arena.try_borrow_mut() {
+            let freed = arena.invalidate_strile_caches();
+            drop(arena);
+            self.release_tracked_bytes(freed);
+        }
+    }
+
+    pub(crate) fn release_tracked_bytes(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        if let Ok(mut pipe_ref) = self.pipe.try_borrow_mut() {
+            if let Some(pipe) = pipe_ref.as_mut() {
+                pipe.tracker_mut().record_free(bytes);
+            }
+        }
+    }
+
     /// Clears directory scratch arena and active field cache on directory switches/cleanup.
     pub fn reset_dir_caches(&self) {
-        self.dir_arena.borrow_mut().clear();
+        let tracked = self.dir_arena.borrow_mut().clear_and_take_tracked();
+        self.release_tracked_bytes(tracked);
         self.field_cache.borrow_mut().invalidate();
         self.cur_row.set(u32::MAX);
         self.cur_strip.set(u32::MAX);
         self.cur_tile.set(u32::MAX);
+        self.been_writing.set(false);
+        self.dir_gen.set(self.dir_gen.get().wrapping_add(1));
+        self.sgilog_datafmt_explicit.set(false);
+        self.pixarlog_datafmt_explicit.set(false);
+        self.fax_fill_func.set(null());
     }
 
     /// Emits a structured [`Diagnostic`] through `ExtR` and global handlers.
@@ -1285,7 +1673,24 @@ impl TiffHandle {
 
 impl Drop for TiffHandle {
     fn drop(&mut self) {
+        let _ = self.dir_arena.get_mut().clear_and_take_tracked();
         self.tif_ptr_slot.store(0, Ordering::Release);
+        let cur = self.filename.get();
+        if !cur.is_null() {
+            self.filename.set(null_mut());
+            // SAFETY: `cur` came from `CString::into_raw` and is reclaimed once on `Drop`.
+            unsafe {
+                drop(CString::from_raw(cur));
+            }
+        }
+        for raw in self.retired_filenames.get_mut().drain(..) {
+            if !raw.is_null() {
+                // SAFETY: `raw` came from `CString::into_raw` and is reclaimed once on `Drop`.
+                unsafe {
+                    drop(CString::from_raw(raw));
+                }
+            }
+        }
     }
 }
 
@@ -1309,11 +1714,74 @@ pub unsafe fn emit_diagnostic_for_handle(tif: *mut TiffHandle, diag: &Diagnostic
     }
 }
 
-/// Runs `f` inside `catch_unwind`, returning `default` if a Rust panic is caught before exiting
-/// an `extern "C"` boundary.
+#[cold]
+fn emit_panic_diag() {
+    let diag = Diagnostic::error(
+        "libtiff-rs",
+        "internal error: %s",
+        vec![DiagArg::Str("Rust panic caught".to_owned())],
+    );
+    // SAFETY: Null handle safely routes through global handlers only.
+    unsafe { emit_diagnostic_for_handle(null_mut(), &diag) };
+}
+
+/// Runs a fallible operation `f` inside `catch_unwind` over an `extern "C-unwind"` boundary.
+///
+/// Any `Err(err)` returned by `f` is dispatched via `TiffHandle::emit_error` **outside**
+/// `catch_unwind` (and after all `RefCell` borrows inside `f` are dropped), allowing C++ error
+/// handlers that throw exceptions (such as VisionWorkbench's handler) to propagate cleanly across
+/// `extern "C-unwind"` Rust frames without triggering Rust's foreign-exception abort. If a Rust
+/// panic occurs inside `f`, `"internal error: Rust panic caught"` is emitted via the global
+/// handler and `default_err_val` is returned.
+///
+/// Limitation: diagnostics/warnings emitted mid-parse from `TiffDocument` / `TiffPipeline` via
+/// `CapiDiagnosticHandler` still execute inside the active `catch_unwind` frame; a C++ exception
+/// thrown from a mid-parse warning handler will hit Rust 1.96.1 `catch_unwind`'s foreign-exception
+/// abort guard, whereas direct `TIFFError*`/`TIFFWarning*` calls and outer `Err(err)` emissions
+/// propagate unobstructed.
+///
+/// # Safety
+///
+/// `tif` must be null or a valid pointer to a live [`TiffHandle`].
+#[inline]
+pub unsafe fn ffi_guard_result<T, F>(
+    tif: *mut TiffHandle,
+    default_module: &str,
+    default_err_val: T,
+    f: F,
+) -> T
+where
+    F: FnOnce(&TiffHandle) -> TiffResult<T>,
+{
+    if tif.is_null() {
+        return default_err_val;
+    }
+    // SAFETY: Caller guarantees non-null `tif` points to a live `TiffHandle`.
+    let handle = unsafe { &*tif };
+    match catch_unwind(AssertUnwindSafe(|| f(handle))) {
+        Ok(Ok(v)) => v,
+        Ok(Err(err)) => {
+            handle.emit_error(default_module, &err);
+            default_err_val
+        }
+        Err(_) => {
+            emit_panic_diag();
+            default_err_val
+        }
+    }
+}
+
+/// Runs `f` inside `catch_unwind`, emitting a global diagnostic and returning `default` if a
+/// Rust panic is caught before exiting an `extern "C-unwind"` boundary.
 #[inline]
 pub fn ffi_guard_val<T, F: FnOnce() -> T>(default: T, f: F) -> T {
-    catch_unwind(AssertUnwindSafe(f)).unwrap_or(default)
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(v) => v,
+        Err(_) => {
+            emit_panic_diag();
+            default
+        }
+    }
 }
 
 /// `catch_unwind` FFI guard returning `0` on caught panic.
@@ -1343,5 +1811,7 @@ pub fn ffi_guard_const_ptr<T, F: FnOnce() -> *const T>(f: F) -> *const T {
 /// `catch_unwind` FFI guard swallowing panics for `void` C ABI functions.
 #[inline]
 pub fn ffi_guard_void<F: FnOnce()>(f: F) {
-    let _ = catch_unwind(AssertUnwindSafe(f));
+    if catch_unwind(AssertUnwindSafe(f)).is_err() {
+        emit_panic_diag();
+    }
 }

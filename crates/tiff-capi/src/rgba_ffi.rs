@@ -43,8 +43,8 @@ use tiff_rgba::{
 };
 
 use crate::handle::{
-    emit_diagnostic_for_handle, ffi_guard_int, ffi_guard_void, CTiffCieLabToRgb, CTiffRgbaImage,
-    CTiffRgbaPutUnion, CTiffYCbCrToRgb, TiffHandle,
+    emit_diagnostic_for_handle, ffi_guard_int, ffi_guard_val, ffi_guard_void, CTiffCieLabToRgb,
+    CTiffRgbaImage, CTiffRgbaPutUnion, CTiffYCbCrToRgb, TiffHandle,
 };
 
 #[cfg(test)]
@@ -88,9 +88,8 @@ impl RowTableU32 {
             return None;
         }
         let nsamples = flat.len() / 256;
-        let mut data_box = flat.to_vec().into_boxed_slice();
-        let base_ptr = data_box.as_mut_ptr();
-        let data = RawBox::from_box(data_box);
+        let data = RawBox::from_box(flat.to_vec().into_boxed_slice());
+        let base_ptr = data.as_ptr() as *mut u32;
         let mut ptrs_vec = Vec::with_capacity(256);
         for i in 0..256 {
             // SAFETY: `i * nsamples < flat.len()`, strictly inside `data`'s heap allocation.
@@ -281,6 +280,9 @@ impl Drop for StateRestorer {
             }
         }
         finalize_rgba_state(state);
+        // SAFETY: Deferred `TIFFRGBAImageEnd` inside `put` clears `img`'s dangling table pointers
+        // once `rust_img.end(pipe)` completes.
+        unsafe { clear_c_img_buffers(self.key as *mut CTiffRgbaImage) };
     }
 }
 
@@ -427,13 +429,39 @@ fn emit_handle_tiff_err(tif: *mut TiffHandle, module: &'static str, err: &TiffEr
     }
 }
 
-fn finish_rgba_res(handle: &TiffHandle, module: &'static str, res: TiffResult<bool>) -> c_int {
-    match res {
-        Ok(ok) => c_int::from(ok),
-        Err(e) => {
-            handle.emit_error(module, &e);
+enum RgbaDiag {
+    Err(*mut TiffHandle, TiffError),
+    Raw(*mut TiffHandle, &'static str),
+}
+
+enum RgbaOutcome {
+    Bool(bool),
+    Diag(RgbaDiag),
+    Panic,
+}
+
+fn dispatch_rgba_diag(module: &'static str, diag: RgbaDiag) {
+    match diag {
+        RgbaDiag::Err(tif, err) => emit_handle_tiff_err(tif, module, &err),
+        RgbaDiag::Raw(tif, msg) => emit_raw_error(tif, module, msg),
+    }
+}
+
+fn rgba_guard_bool(module: &'static str, f: impl FnOnce() -> RgbaOutcome) -> c_int {
+    match ffi_guard_val(RgbaOutcome::Panic, f) {
+        RgbaOutcome::Bool(ok) => c_int::from(ok),
+        RgbaOutcome::Diag(diag) => {
+            dispatch_rgba_diag(module, diag);
             0
         }
+        RgbaOutcome::Panic => 0,
+    }
+}
+
+fn finish_rgba_outcome(tif: *mut TiffHandle, res: TiffResult<bool>) -> RgbaOutcome {
+    match res {
+        Ok(ok) => RgbaOutcome::Bool(ok),
+        Err(e) => RgbaOutcome::Diag(RgbaDiag::Err(tif, e)),
     }
 }
 
@@ -526,6 +554,9 @@ fn cleanup_existing_img_state(key: usize) {
     };
     if let Some(state) = removed {
         finalize_rgba_state(state);
+        // SAFETY: Deferred `TIFFRGBAImageEnd` inside `put` clears `img`'s dangling table pointers
+        // once `rust_img.end(pipe)` completes.
+        unsafe { clear_c_img_buffers(key as *mut CTiffRgbaImage) };
     }
 }
 
@@ -627,7 +658,7 @@ fn expected_contig_bytes(ctx: &PutContext<'_>, w: u32, h: u32, fromskew: i32) ->
         let active_bytes = (u128::from(ctx.src_bit_offset) + w128 * px_bits).div_ceil(8);
         (h128 - 1) * row_bytes + active_bytes
     };
-    usize::try_from(total).ok()
+    isize::try_from(total).ok().map(|n| n as usize)
 }
 
 fn expected_separate_bytes(
@@ -665,7 +696,7 @@ fn expected_separate_bytes(
         let active_bytes = (u128::from(ctx.src_bit_offset) + w128 * bps).div_ceil(8);
         (h128 - 1) * row_bytes + active_bytes
     };
-    usize::try_from(total).ok()
+    isize::try_from(total).ok().map(|n| n as usize)
 }
 
 fn checked_raster_span(w: u32, h: u32, toskew: i32) -> Option<(usize, usize, isize)> {
@@ -772,15 +803,18 @@ unsafe fn resolve_src_slice<'a>(
         let p_addr = ptr as usize;
         if !k_ptr.is_null() && p_addr >= k_start && p_addr <= k_end {
             let rem = k_len - (p_addr - k_start);
-            // SAFETY: `ptr` lies within `[k_ptr, k_ptr + k_len]`.
+            if rem == 0 || rem > isize::MAX as usize {
+                return &[];
+            }
+            // SAFETY: `ptr` lies within `[k_ptr, k_ptr + k_len]` and `rem <= isize::MAX`.
             return unsafe { std::slice::from_raw_parts(ptr, rem) };
         }
     }
     let len = fallback_len.unwrap_or(0);
-    if len == 0 {
+    if len == 0 || len > isize::MAX as usize {
         return &[];
     }
-    // SAFETY: Caller guarantees `ptr` has at least `len` readable bytes for this external buffer.
+    // SAFETY: Caller guarantees `ptr` has at least `len` readable bytes (`len <= isize::MAX`).
     unsafe { std::slice::from_raw_parts(ptr, len) }
 }
 
@@ -889,13 +923,11 @@ unsafe fn invoke_default_put_separate_from_frame(
     }
 }
 
-fn with_fallback_put_ctx<F>(img_key: usize, y: u32, module: &'static str, f: F)
+fn with_fallback_put_ctx<F>(img_key: usize, y: u32, f: F) -> Option<(*mut TiffHandle, TiffError)>
 where
     F: FnOnce(&PutContext<'_>) -> TiffResult<()>,
 {
-    let Some(state_box) = registry_take_for_get(img_key) else {
-        return;
-    };
+    let state_box = registry_take_for_get(img_key)?;
     let restorer = StateRestorer::new(img_key, state_box);
     let state = restorer.state_ref();
     let tif_ptr = state.tif_ptr_slot.load(Ordering::Acquire) as *mut TiffHandle;
@@ -913,13 +945,11 @@ where
         effective_spp: meta.samplesperpixel,
         flip: OrientFlip::default(),
     };
-    if let Err(e) = f(&ctx) {
-        emit_handle_tiff_err(tif_ptr, module, &e);
-    }
+    f(&ctx).err().map(|e| (tif_ptr, e))
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe extern "C" fn c_default_put_contig(
+unsafe extern "C-unwind" fn c_default_put_contig(
     img: *mut CTiffRgbaImage,
     cp: *mut u32,
     x: u32,
@@ -930,9 +960,9 @@ unsafe extern "C" fn c_default_put_contig(
     toskew: i32,
     pp: *mut u8,
 ) {
-    ffi_guard_void(|| {
+    let pending_err = ffi_guard_val(None, || {
         if img.is_null() {
-            return;
+            return None;
         }
         let img_key = img as usize;
         let handled = ACTIVE_PUT_STACK.with(|stack| {
@@ -948,9 +978,9 @@ unsafe extern "C" fn c_default_put_contig(
             }
         });
         if handled {
-            return;
+            return None;
         }
-        with_fallback_put_ctx(img_key, y, "c_default_put_contig", |ctx| {
+        with_fallback_put_ctx(img_key, y, |ctx| {
             // SAFETY: Direct C caller outside `CustomPutHook` provides valid `cp` and `pp` spans.
             let (raster_slice, rect) =
                 unsafe { resolve_dst_raster(cp, x, y, w, h, fromskew, toskew, None)? };
@@ -958,12 +988,15 @@ unsafe extern "C" fn c_default_put_contig(
             // SAFETY: Direct C caller provides `pp` covering `fallback_len` bytes.
             let src_slice = unsafe { resolve_src_slice(pp, None, fallback_len) };
             put_contig_default(ctx, raster_slice, rect, src_slice)
-        });
+        })
     });
+    if let Some((tif_ptr, err)) = pending_err {
+        emit_handle_tiff_err(tif_ptr, "c_default_put_contig", &err);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe extern "C" fn c_default_put_separate(
+unsafe extern "C-unwind" fn c_default_put_separate(
     img: *mut CTiffRgbaImage,
     cp: *mut u32,
     x: u32,
@@ -977,9 +1010,9 @@ unsafe extern "C" fn c_default_put_separate(
     b: *mut u8,
     a: *mut u8,
 ) {
-    ffi_guard_void(|| {
+    let pending_err = ffi_guard_val(None, || {
         if img.is_null() {
-            return;
+            return None;
         }
         let img_key = img as usize;
         let handled = ACTIVE_PUT_STACK.with(|stack| {
@@ -997,9 +1030,9 @@ unsafe extern "C" fn c_default_put_separate(
             }
         });
         if handled {
-            return;
+            return None;
         }
-        with_fallback_put_ctx(img_key, y, "c_default_put_separate", |ctx| {
+        with_fallback_put_ctx(img_key, y, |ctx| {
             // SAFETY: Direct C caller provides valid `cp` and `r/g/b/a` buffers.
             let (raster_slice, rect) =
                 unsafe { resolve_dst_raster(cp, x, y, w, h, fromskew, toskew, None)? };
@@ -1013,12 +1046,25 @@ unsafe extern "C" fn c_default_put_separate(
                 }
             };
             put_separate_default(ctx, raster_slice, rect, planes)
-        });
+        })
     });
+    if let Some((tif_ptr, err)) = pending_err {
+        emit_handle_tiff_err(tif_ptr, "c_default_put_separate", &err);
+    }
 }
 
-type ContigFn = unsafe extern "C" fn(*mut CTiffRgbaImage, *mut u32, u32, u32, u32, u32, i32, i32, *mut u8);
-type SeparateFn = unsafe extern "C" fn(
+type ContigFn = unsafe extern "C-unwind" fn(
+    *mut CTiffRgbaImage,
+    *mut u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    i32,
+    i32,
+    *mut u8,
+);
+type SeparateFn = unsafe extern "C-unwind" fn(
     *mut CTiffRgbaImage,
     *mut u32,
     u32,
@@ -1177,24 +1223,22 @@ fn dispatch_c_put_hook(
     }
 }
 
-unsafe extern "C" fn c_default_rgba_get(
+unsafe extern "C-unwind" fn c_default_rgba_get(
     img: *mut CTiffRgbaImage,
     raster: *mut u32,
     w: u32,
     h: u32,
 ) -> c_int {
-    ffi_guard_int(|| {
+    rgba_guard_bool("TIFFRGBAImageGet", || {
         if img.is_null() {
-            return 0;
+            return RgbaOutcome::Bool(false);
         }
         let key = img as usize;
         let Some(state_box) = registry_take_for_get(key) else {
-            emit_raw_error(
+            return RgbaOutcome::Diag(RgbaDiag::Raw(
                 null_mut(),
-                "TIFFRGBAImageGet",
                 "TIFFRGBAImage state not initialized",
-            );
-            return 0;
+            ));
         };
         let mut restorer = StateRestorer::new(key, state_box);
 
@@ -1213,22 +1257,17 @@ unsafe extern "C" fn c_default_rgba_get(
 
         let tif_raw = restorer.state_ref().tif_ptr_slot.load(Ordering::Acquire) as *mut TiffHandle;
         if tif_raw.is_null() {
-            emit_raw_error(
+            return RgbaOutcome::Diag(RgbaDiag::Raw(
                 null_mut(),
-                "TIFFRGBAImageGet",
                 "TIFF handle was closed before TIFFRGBAImageGet",
-            );
-            return 0;
+            ));
         }
 
         // SAFETY: `tif_raw` is verified non-null via live `tif_ptr_slot`.
-        let (handle, mut pipe_guard) =
+        let (_handle, mut pipe_guard) =
             match unsafe { borrow_handle_pipe_mut(tif_raw, "TIFFRGBAImageGet") } {
                 Ok(v) => v,
-                Err(e) => {
-                    emit_handle_tiff_err(tif_raw, "TIFFRGBAImageGet", &e);
-                    return 0;
-                }
+                Err(e) => return RgbaOutcome::Diag(RgbaDiag::Err(tif_raw, e)),
             };
         let pipe = pipe_guard
             .as_mut()
@@ -1244,10 +1283,7 @@ unsafe extern "C" fn c_default_rgba_get(
 
         let raster_slice = match checked_raster_slice(raster, w, h, "TIFFRGBAImageGet") {
             Ok(s) => s,
-            Err(e) => {
-                handle.emit_error("TIFFRGBAImageGet", &e);
-                return 0;
-            }
+            Err(e) => return RgbaOutcome::Diag(RgbaDiag::Err(tif_raw, e)),
         };
 
         let custom_put = if rust_img.meta().is_contig {
@@ -1257,12 +1293,10 @@ unsafe extern "C" fn c_default_rgba_get(
                 }
                 Some(_) => None,
                 None => {
-                    emit_raw_error(
+                    return RgbaOutcome::Diag(RgbaDiag::Raw(
                         tif_raw,
-                        "TIFFRGBAImageGet",
                         "No \"put\" routine setup; probably can not handle image format",
-                    );
-                    return 0;
+                    ));
                 }
             }
         } else {
@@ -1272,12 +1306,10 @@ unsafe extern "C" fn c_default_rgba_get(
                 }
                 Some(_) => None,
                 None => {
-                    emit_raw_error(
+                    return RgbaOutcome::Diag(RgbaDiag::Raw(
                         tif_raw,
-                        "TIFFRGBAImageGet",
                         "No \"put\" routine setup; probably can not handle image format",
-                    );
-                    return 0;
+                    ));
                 }
             }
         };
@@ -1292,7 +1324,7 @@ unsafe extern "C" fn c_default_rgba_get(
             }
         };
 
-        finish_rgba_res(handle, "TIFFRGBAImageGet", res)
+        finish_rgba_outcome(tif_raw, res)
     })
 }
 
@@ -1306,7 +1338,7 @@ unsafe extern "C" fn c_default_rgba_get(
 /// Non-null `tif` must point to a valid [`TiffHandle`]. Non-null `emsg` must point to at least
 /// 1024 writable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFRGBAImageOK(tif: *mut TiffHandle, emsg: *mut c_char) -> c_int {
+pub unsafe extern "C-unwind" fn TIFFRGBAImageOK(tif: *mut TiffHandle, emsg: *mut c_char) -> c_int {
     ffi_guard_int(|| {
         if tif.is_null() {
             // SAFETY: `write_emsg` guards `emsg.is_null()` and writes at most 1024 bytes.
@@ -1345,7 +1377,7 @@ pub unsafe extern "C" fn TIFFRGBAImageOK(tif: *mut TiffHandle, emsg: *mut c_char
 /// Non-null `img` must point to writable storage for [`CTiffRgbaImage`]. Non-null `tif` must point
 /// to a valid [`TiffHandle`]. Non-null `emsg` must point to at least 1024 writable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFRGBAImageBegin(
+pub unsafe extern "C-unwind" fn TIFFRGBAImageBegin(
     img: *mut CTiffRgbaImage,
     tif: *mut TiffHandle,
     stop: c_int,
@@ -1457,48 +1489,59 @@ pub unsafe extern "C" fn TIFFRGBAImageBegin(
 /// Non-null `img` must point to an initialized [`CTiffRgbaImage`]. When `w > 0 && h > 0`, `raster`
 /// must be non-null and point to at least `w * h` writable `u32` elements.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFRGBAImageGet(
+pub unsafe extern "C-unwind" fn TIFFRGBAImageGet(
     img: *mut CTiffRgbaImage,
     raster: *mut u32,
     w: u32,
     h: u32,
 ) -> c_int {
-    ffi_guard_int(|| {
+    enum GetPrep {
+        Run(crate::handle::RgbaGetRoutine),
+        Diag(RgbaDiag),
+        Panic,
+    }
+    let prep = ffi_guard_val(GetPrep::Panic, || {
         if img.is_null() {
-            return 0;
+            return GetPrep::Run(None);
         }
         // SAFETY: `img` is checked non-null and points to an initialized `CTiffRgbaImage`.
-        let (get_fn, put_any, img_tif) = unsafe { ((*img).get, (*img).put.any, (*img).tif) };
+        let (get_fn, put_any) = unsafe { ((*img).get, (*img).put.any) };
         let live_tif = {
             let guard = lock_registry();
             if let Some(state) = guard.entries.get(&(img as usize)) {
                 state.tif_ptr_slot.load(Ordering::Acquire) as *mut TiffHandle
             } else {
-                img_tif
+                null_mut()
             }
         };
 
         let Some(get_routine) = get_fn else {
-            emit_raw_error(live_tif, "TIFFRGBAImageGet", "No \"get\" routine setup");
-            return 0;
+            return GetPrep::Diag(RgbaDiag::Raw(live_tif, "No \"get\" routine setup"));
         };
         if put_any.is_none() {
-            emit_raw_error(
+            return GetPrep::Diag(RgbaDiag::Raw(
                 live_tif,
-                "TIFFRGBAImageGet",
                 "No \"put\" routine setup; probably can not handle image format",
-            );
-            return 0;
+            ));
         }
-
-        if (get_routine as usize) == (c_default_rgba_get as *const () as usize) {
-            // SAFETY: Default routine validates `img`, `raster`, and dimensions safely.
-            unsafe { c_default_rgba_get(img, raster, w, h) }
-        } else {
-            // SAFETY: Invokes caller-supplied `get` routine without holding Rust Mutex or `pipe` locks.
-            unsafe { get_routine(img, raster, w, h) }
+        GetPrep::Run(Some(get_routine))
+    });
+    match prep {
+        GetPrep::Run(None) | GetPrep::Panic => 0,
+        GetPrep::Diag(diag) => {
+            dispatch_rgba_diag("TIFFRGBAImageGet", diag);
+            0
         }
-    })
+        GetPrep::Run(Some(get_routine)) => {
+            if (get_routine as usize) == (c_default_rgba_get as *const () as usize) {
+                // SAFETY: Default routine validates `img`, `raster`, and dimensions safely.
+                unsafe { c_default_rgba_get(img, raster, w, h) }
+            } else {
+                // SAFETY: Invokes caller-supplied `get` routine without holding Rust Mutex or `pipe` locks.
+                unsafe { get_routine(img, raster, w, h) }
+            }
+        }
+    }
 }
 
 /// C ABI `TIFFRGBAImageEnd`: releases `img` backing buffers and restores `TiffPipeline` state if
@@ -1508,7 +1551,7 @@ pub unsafe extern "C" fn TIFFRGBAImageGet(
 ///
 /// If non-null, `img` must point to a [`CTiffRgbaImage`].
 #[no_mangle]
-pub unsafe extern "C" fn TIFFRGBAImageEnd(img: *mut CTiffRgbaImage) {
+pub unsafe extern "C-unwind" fn TIFFRGBAImageEnd(img: *mut CTiffRgbaImage) {
     ffi_guard_void(|| {
         if img.is_null() {
             return;
@@ -1538,7 +1581,7 @@ pub unsafe extern "C" fn TIFFRGBAImageEnd(img: *mut CTiffRgbaImage) {
 /// Non-null `tif` must point to a valid [`TiffHandle`]. When `rwidth > 0 && rheight > 0`, `raster`
 /// must point to at least `rwidth * rheight` writable `u32` elements.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFReadRGBAImageOriented(
+pub unsafe extern "C-unwind" fn TIFFReadRGBAImageOriented(
     tif: *mut TiffHandle,
     rwidth: u32,
     rheight: u32,
@@ -1546,15 +1589,12 @@ pub unsafe extern "C" fn TIFFReadRGBAImageOriented(
     orientation: c_int,
     stop: c_int,
 ) -> c_int {
-    ffi_guard_int(|| {
-        const MOD: &str = "TIFFReadRGBAImageOriented";
+    const MOD: &str = "TIFFReadRGBAImageOriented";
+    rgba_guard_bool(MOD, || {
         // SAFETY: Caller guarantees non-null `tif` points to a valid `TiffHandle`.
-        let (handle, mut pipe_guard) = match unsafe { borrow_handle_pipe_mut(tif, MOD) } {
+        let (_handle, mut pipe_guard) = match unsafe { borrow_handle_pipe_mut(tif, MOD) } {
             Ok(v) => v,
-            Err(e) => {
-                emit_handle_tiff_err(tif, MOD, &e);
-                return 0;
-            }
+            Err(e) => return RgbaOutcome::Diag(RgbaDiag::Err(tif, e)),
         };
         let pipe = pipe_guard
             .as_mut()
@@ -1562,17 +1602,13 @@ pub unsafe extern "C" fn TIFFReadRGBAImageOriented(
 
         let mut img = match RgbaImage::begin(pipe, stop != 0) {
             Ok(v) => v,
-            Err(e) => {
-                emit_handle_tiff_err(tif, MOD, &e);
-                return 0;
-            }
+            Err(e) => return RgbaOutcome::Diag(RgbaDiag::Err(tif, e)),
         };
         let raster_slice = match checked_raster_slice(raster, rwidth, rheight, MOD) {
             Ok(s) => s,
             Err(e) => {
                 img.end(pipe);
-                handle.emit_error(MOD, &e);
-                return 0;
+                return RgbaOutcome::Diag(RgbaDiag::Err(tif, e));
             }
         };
         let target_orient = resolve_target_orientation(orientation, img.meta().orientation);
@@ -1580,7 +1616,7 @@ pub unsafe extern "C" fn TIFFReadRGBAImageOriented(
         let res = img.get(pipe, raster_slice, rwidth, rheight);
         img.end(pipe);
 
-        finish_rgba_res(handle, MOD, res)
+        finish_rgba_outcome(tif, res)
     })
 }
 
@@ -1591,7 +1627,7 @@ pub unsafe extern "C" fn TIFFReadRGBAImageOriented(
 /// Non-null `tif` must point to a valid [`TiffHandle`]. When `rwidth > 0 && rheight > 0`, `raster`
 /// must point to at least `rwidth * rheight` writable `u32` elements.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFReadRGBAImage(
+pub unsafe extern "C-unwind" fn TIFFReadRGBAImage(
     tif: *mut TiffHandle,
     rwidth: u32,
     rheight: u32,
@@ -1620,37 +1656,33 @@ pub unsafe extern "C" fn TIFFReadRGBAImage(
 /// Non-null `tif` must point to a valid [`TiffHandle`], and `raster` must point to at least
 /// `width * rows_in_strip` writable `u32` elements.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFReadRGBAStripExt(
+pub unsafe extern "C-unwind" fn TIFFReadRGBAStripExt(
     tif: *mut TiffHandle,
     row: u32,
     raster: *mut u32,
     stop_on_error: c_int,
 ) -> c_int {
-    ffi_guard_int(|| {
-        const MOD: &str = "TIFFReadRGBAStripExt";
+    const MOD: &str = "TIFFReadRGBAStripExt";
+    rgba_guard_bool(MOD, || {
         // SAFETY: Caller guarantees non-null `tif` points to a valid `TiffHandle`.
-        let (handle, mut pipe_guard) = match unsafe { borrow_handle_pipe_mut(tif, MOD) } {
+        let (_handle, mut pipe_guard) = match unsafe { borrow_handle_pipe_mut(tif, MOD) } {
             Ok(v) => v,
-            Err(e) => {
-                emit_handle_tiff_err(tif, MOD, &e);
-                return 0;
-            }
+            Err(e) => return RgbaOutcome::Diag(RgbaDiag::Err(tif, e)),
         };
         let pipe = pipe_guard
             .as_mut()
             .expect("borrow_handle_pipe_mut checks pipe.is_some()");
 
         if pipe.doc().is_tiled() {
-            emit_raw_error(tif, MOD, "Can't use TIFFReadRGBAStrip() with tiled file.");
-            return 0;
+            return RgbaOutcome::Diag(RgbaDiag::Raw(
+                tif,
+                "Can't use TIFFReadRGBAStrip() with tiled file.",
+            ));
         }
 
         let mut img = match RgbaImage::begin(pipe, stop_on_error != 0) {
             Ok(v) => v,
-            Err(e) => {
-                emit_handle_tiff_err(tif, MOD, &e);
-                return 0;
-            }
+            Err(e) => return RgbaOutcome::Diag(RgbaDiag::Err(tif, e)),
         };
 
         let res = (|| -> TiffResult<bool> {
@@ -1665,7 +1697,7 @@ pub unsafe extern "C" fn TIFFReadRGBAStripExt(
         })();
         img.end(pipe);
 
-        finish_rgba_res(handle, MOD, res)
+        finish_rgba_outcome(tif, res)
     })
 }
 
@@ -1676,7 +1708,7 @@ pub unsafe extern "C" fn TIFFReadRGBAStripExt(
 /// Non-null `tif` must point to a valid [`TiffHandle`], and `raster` must point to at least
 /// `width * rows_in_strip` writable `u32` elements.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFReadRGBAStrip(
+pub unsafe extern "C-unwind" fn TIFFReadRGBAStrip(
     tif: *mut TiffHandle,
     row: u32,
     raster: *mut u32,
@@ -1694,38 +1726,34 @@ pub unsafe extern "C" fn TIFFReadRGBAStrip(
 /// Non-null `tif` must point to a valid [`TiffHandle`], and `raster` must point to at least
 /// `tile_width * tile_length` writable `u32` elements.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFReadRGBATileExt(
+pub unsafe extern "C-unwind" fn TIFFReadRGBATileExt(
     tif: *mut TiffHandle,
     col: u32,
     row: u32,
     raster: *mut u32,
     stop_on_error: c_int,
 ) -> c_int {
-    ffi_guard_int(|| {
-        const MOD: &str = "TIFFReadRGBATileExt";
+    const MOD: &str = "TIFFReadRGBATileExt";
+    rgba_guard_bool(MOD, || {
         // SAFETY: Caller guarantees non-null `tif` points to a valid `TiffHandle`.
-        let (handle, mut pipe_guard) = match unsafe { borrow_handle_pipe_mut(tif, MOD) } {
+        let (_handle, mut pipe_guard) = match unsafe { borrow_handle_pipe_mut(tif, MOD) } {
             Ok(v) => v,
-            Err(e) => {
-                emit_handle_tiff_err(tif, MOD, &e);
-                return 0;
-            }
+            Err(e) => return RgbaOutcome::Diag(RgbaDiag::Err(tif, e)),
         };
         let pipe = pipe_guard
             .as_mut()
             .expect("borrow_handle_pipe_mut checks pipe.is_some()");
 
         if !pipe.doc().is_tiled() {
-            emit_raw_error(tif, MOD, "Can't use TIFFReadRGBATile() with stripped file.");
-            return 0;
+            return RgbaOutcome::Diag(RgbaDiag::Raw(
+                tif,
+                "Can't use TIFFReadRGBATile() with stripped file.",
+            ));
         }
 
         let mut img = match RgbaImage::begin(pipe, stop_on_error != 0) {
             Ok(v) => v,
-            Err(e) => {
-                emit_handle_tiff_err(tif, MOD, &e);
-                return 0;
-            }
+            Err(e) => return RgbaOutcome::Diag(RgbaDiag::Err(tif, e)),
         };
 
         let res = (|| -> TiffResult<bool> {
@@ -1742,7 +1770,7 @@ pub unsafe extern "C" fn TIFFReadRGBATileExt(
         })();
         img.end(pipe);
 
-        finish_rgba_res(handle, MOD, res)
+        finish_rgba_outcome(tif, res)
     })
 }
 
@@ -1753,7 +1781,7 @@ pub unsafe extern "C" fn TIFFReadRGBATileExt(
 /// Non-null `tif` must point to a valid [`TiffHandle`], and `raster` must point to at least
 /// `tile_width * tile_length` writable `u32` elements.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFReadRGBATile(
+pub unsafe extern "C-unwind" fn TIFFReadRGBATile(
     tif: *mut TiffHandle,
     col: u32,
     row: u32,

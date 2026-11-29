@@ -49,11 +49,11 @@ mod lib_tests;
 
 // Line 1 matches upstream TIFFLIB_VERSION_STR verbatim so strict version parsers
 // (such as Pillow's `version.split("\n")[0].split("Version ")[1]`) parse `"4.7.2"`.
-const VERSION_STR: &[u8] = b"LIBTIFF, Version 4.7.2\nCopyright (c) 1988-1996 Sam Leffler\nCopyright (c) 1991-1996 Silicon Graphics, Inc.\nImplementation: libtiff-rs\0";
+const VERSION_STR: &[u8] = b"LIBTIFF, Version 4.7.2\nCopyright (c) 1988-1996 Sam Leffler\nCopyright (c) 1991-1996 Silicon Graphics, Inc.\0";
 
 /// C ABI `TIFFGetVersion`: returns static upstream-compatible version banner.
 #[no_mangle]
-pub extern "C" fn TIFFGetVersion() -> *const c_char {
+pub extern "C-unwind" fn TIFFGetVersion() -> *const c_char {
     VERSION_STR.as_ptr() as *const c_char
 }
 
