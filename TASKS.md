@@ -27,11 +27,11 @@
 - [x] Pass Stage 2 4-model code review and close all findings in `BUGS.md`
 
 ## Stage 3: `tiff-codecs` (Part 1 — Pure Rust & Pipeline, tests in `*_tests.rs`)
-- [ ] Implement `registry.rs` & `predictor.rs`: codec registry, streaming compression bomb checks (`MaxCompressionRatio`), predictors 1/2/3 (including TechNote 3 Float16/24/32/64 byte-shuffling)
-- [ ] Implement pure-Rust codecs: `dump` (None), `packbits`, `lzw` (early-change + MSB/LSB), `ccitt` (RLE, RLEW, G3 1D/2D, G4), `thunderscan`, `next`, `logluv` (SGILog/SGILog24), `pixarlog`
-- [ ] Implement `pipeline.rs`: scanline, strip, and tile encoded/raw read & write pipeline integrated with `tiff-io` `CodecHooks`
-- [ ] Pass `cargo test --workspace`, `./scripts/check_hygiene.sh`, >= 98% coverage across Stage 1–3 crates, and initial codec microbenchmarks
-- [ ] Pass Stage 3 4-model code review and close all findings in `BUGS.md`
+- [x] Implement `registry.rs` & `predictor.rs`: codec registry, streaming compression bomb checks (`MaxCompressionRatio`), predictors 1/2/3 (including TechNote 3 Float16/24/32/64 byte-shuffling)
+- [x] Implement pure-Rust codecs: `dump` (None), `packbits`, `lzw` (early-change + MSB/LSB), `ccitt` (RLE, RLEW, G3 1D/2D, G4), `thunderscan`, `next`, `logluv` (SGILog/SGILog24), `pixarlog`
+- [x] Implement `pipeline.rs`: scanline, strip, and tile encoded/raw read & write pipeline integrated with `tiff-io` `CodecHooks`
+- [x] Pass `cargo test --workspace`, `./scripts/check_hygiene.sh`, >= 98% coverage across Stage 1–3 crates, and initial codec microbenchmarks
+- [x] Pass Stage 3 4-model code review and close all findings in `BUGS.md`
 
 ## Stage 4: `tiff-codecs` (Part 2 — System C Library Codecs, tests in `*_tests.rs`)
 - [ ] Implement `deflate` (`libdeflate` + `zlib`), `zstd_codec` (`libzstd` + `ZSTD_d_windowLogMax`), and `lzma_codec` (`liblzma` + memlimit)
