@@ -40,6 +40,8 @@ for p in sorted((root / "c_shim").glob("*")):
 required = [
     "Copyright (c) 1988-1997 Sam Leffler",
     "Copyright (c) 1991-1997 Silicon Graphics, Inc.",
+    "Permission to use, copy, modify, distribute, and sell this software",
+    "THE SOFTWARE IS PROVIDED \"AS-IS\" AND WITHOUT WARRANTY OF ANY KIND",
     "IN NO EVENT SHALL SAM LEFFLER OR SILICON GRAPHICS BE LIABLE",
 ]
 
