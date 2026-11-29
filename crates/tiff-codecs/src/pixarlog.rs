@@ -1,0 +1,533 @@
+/*
+ * Copyright (c) 1988-1997 Sam Leffler
+ * Copyright (c) 1991-1997 Silicon Graphics, Inc.
+ *
+ * Permission to use, copy, modify, distribute, and sell this software and
+ * its documentation for any purpose is hereby granted without fee, provided
+ * that (i) the above copyright notices and this permission notice appear in
+ * all copies of the software and related documentation, and (ii) the names of
+ * Sam Leffler and Silicon Graphics may not be used in any advertising or
+ * publicity relating to the software without the specific, prior written
+ * permission of Sam Leffler and Silicon Graphics.
+ *
+ * THE SOFTWARE IS PROVIDED "AS-IS" AND WITHOUT WARRANTY OF ANY KIND,
+ * EXPRESS, IMPLIED OR OTHERWISE, INCLUDING WITHOUT LIMITATION, ANY
+ * WARRANTY OF MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
+ *
+ * IN NO EVENT SHALL SAM LEFFLER OR SILICON GRAPHICS BE LIABLE FOR ANY
+ * SPECIAL, INCIDENTAL, INDIRECT OR CONSEQUENTIAL DAMAGES OF ANY KIND,
+ * OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+ * WHETHER OR NOT ADVISED OF THE POSSIBILITY OF DAMAGE, AND ON ANY THEORY OF
+ * LIABILITY, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE
+ * OF THIS SOFTWARE.
+ */
+
+//! Pixar companded 11-bit logarithmic + horizontal differencing + zlib codec
+//! (`COMPRESSION_PIXARLOG = 32909`), matching upstream LibTIFF `tif_pixarlog.c`.
+
+#![deny(unsafe_code)]
+
+use std::sync::OnceLock;
+
+use tiff_core::alloc::AllocTracker;
+use tiff_core::error::{TiffError, TiffResult};
+use tiff_core::tags::{
+    COMPRESSION_PIXARLOG, PIXARLOGDATAFMT_11BITLOG, PIXARLOGDATAFMT_12BITPICIO,
+    PIXARLOGDATAFMT_16BIT, PIXARLOGDATAFMT_8BIT, PIXARLOGDATAFMT_8BITABGR, PIXARLOGDATAFMT_FLOAT,
+    PREDICTOR_HORIZONTAL, PREDICTOR_NONE, TIFFTAG_PIXARLOGDATAFMT, TIFFTAG_PIXARLOGQUALITY,
+    TIFFTAG_PREDICTOR, TIFFTAG_ZIPQUALITY,
+};
+use tiff_io::codec_hooks::CodecFieldVal;
+
+use crate::zlib_raw::{zlib_compress_into, zlib_decompress_bounded, ZLIB_DEFAULT_COMPRESSION};
+
+#[cfg(test)]
+#[path = "pixarlog_tests.rs"]
+mod pixarlog_tests;
+
+const TSIZE: usize = 2048;
+const ONE: i32 = 1250;
+const LINEAR_CUTOFF: usize = 250;
+const LOG_STEP: f64 = 0.004;
+
+/// User-facing sample data format controlled by `TIFFTAG_PIXARLOGDATAFMT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixarLogDataFmt {
+    /// Unsigned 8-bit samples (`PIXARLOGDATAFMT_8BIT = 0`).
+    Bit8,
+    /// ABGR-ordered unsigned 8-bit samples (`PIXARLOGDATAFMT_8BITABGR = 1`).
+    Bit8Abgr,
+    /// Raw 11-bit logarithmic values in `u16` (`PIXARLOGDATAFMT_11BITLOG = 2`).
+    Bit11Log,
+    /// 12-bit PICIO integers (`1.0 == 2048`, clamped `0..=3071`) (`PIXARLOGDATAFMT_12BITPICIO = 3`).
+    Bit12Picio,
+    /// Unsigned 16-bit linear samples (`PIXARLOGDATAFMT_16BIT = 4`).
+    Bit16,
+    /// 32-bit IEEE floating-point linear samples (`PIXARLOGDATAFMT_FLOAT = 5`).
+    Float,
+}
+
+impl PixarLogDataFmt {
+    /// Parses a `PIXARLOGDATAFMT_*` integer constant.
+    pub fn from_i32(value: i32) -> TiffResult<Self> {
+        match value {
+            PIXARLOGDATAFMT_8BIT => Ok(Self::Bit8),
+            PIXARLOGDATAFMT_8BITABGR => Ok(Self::Bit8Abgr),
+            PIXARLOGDATAFMT_11BITLOG => Ok(Self::Bit11Log),
+            PIXARLOGDATAFMT_12BITPICIO => Ok(Self::Bit12Picio),
+            PIXARLOGDATAFMT_16BIT => Ok(Self::Bit16),
+            PIXARLOGDATAFMT_FLOAT => Ok(Self::Float),
+            _ => Err(pixar_err(format!("unsupported PixarLogDataFmt value {value}"))),
+        }
+    }
+
+    /// Returns the raw `PIXARLOGDATAFMT_*` integer constant.
+    pub const fn as_i32(self) -> i32 {
+        match self {
+            Self::Bit8 => PIXARLOGDATAFMT_8BIT,
+            Self::Bit8Abgr => PIXARLOGDATAFMT_8BITABGR,
+            Self::Bit11Log => PIXARLOGDATAFMT_11BITLOG,
+            Self::Bit12Picio => PIXARLOGDATAFMT_12BITPICIO,
+            Self::Bit16 => PIXARLOGDATAFMT_16BIT,
+            Self::Float => PIXARLOGDATAFMT_FLOAT,
+        }
+    }
+
+    /// Returns the number of bytes occupied by a single user sample in this format.
+    pub const fn bytes_per_sample(self) -> usize {
+        match self {
+            Self::Bit8 | Self::Bit8Abgr => 1,
+            Self::Bit11Log | Self::Bit12Picio | Self::Bit16 => 2,
+            Self::Float => 4,
+        }
+    }
+}
+
+/// Configuration state for `COMPRESSION_PIXARLOG` (`32909`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PixarLogConfig {
+    /// User sample format (`TIFFTAG_PIXARLOGDATAFMT`, default `Bit8`).
+    pub data_fmt: PixarLogDataFmt,
+    /// Zlib compression level (`TIFFTAG_ZIPQUALITY` / `TIFFTAG_PIXARLOGQUALITY`, default `-1`).
+    pub zip_quality: i32,
+    /// Predictor tag (`TIFFTAG_PREDICTOR`, `PREDICTOR_NONE` or `PREDICTOR_HORIZONTAL`).
+    pub predictor: u16,
+    /// Byte order of multi-byte user sample buffers (`Bit11Log`, `Bit12Picio`, `Bit16`, `Float`).
+    pub big_endian: bool,
+    /// Optional compression-bomb ratio guard (`0` = disabled, bounded by expected chunk bytes).
+    pub max_ratio: u64,
+}
+
+impl Default for PixarLogConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PixarLogConfig {
+    /// Creates a default [`PixarLogConfig`] (`Bit8`, default zlib quality `-1`, `PREDICTOR_NONE`).
+    pub const fn new() -> Self {
+        Self {
+            data_fmt: PixarLogDataFmt::Bit8,
+            zip_quality: ZLIB_DEFAULT_COMPRESSION,
+            predictor: PREDICTOR_NONE,
+            big_endian: false,
+            max_ratio: 0,
+        }
+    }
+
+    /// Builder setter for [`Self::data_fmt`].
+    pub const fn with_data_fmt(mut self, data_fmt: PixarLogDataFmt) -> Self {
+        self.data_fmt = data_fmt;
+        self
+    }
+
+    /// Builder setter for [`Self::zip_quality`].
+    pub const fn with_zip_quality(mut self, zip_quality: i32) -> Self {
+        self.zip_quality = zip_quality;
+        self
+    }
+
+    /// Builder setter for [`Self::predictor`].
+    pub const fn with_predictor(mut self, predictor: u16) -> Self {
+        self.predictor = predictor;
+        self
+    }
+
+    /// Builder setter for [`Self::big_endian`].
+    pub const fn with_big_endian(mut self, big_endian: bool) -> Self {
+        self.big_endian = big_endian;
+        self
+    }
+
+    /// Builder setter for [`Self::max_ratio`].
+    pub const fn with_max_ratio(mut self, max_ratio: u64) -> Self {
+        self.max_ratio = max_ratio;
+        self
+    }
+
+    /// Handles `TIFFTAG_PIXARLOGDATAFMT`, `TIFFTAG_ZIPQUALITY`, `TIFFTAG_PIXARLOGQUALITY`, and
+    /// `TIFFTAG_PREDICTOR`.
+    pub fn vset_field(&mut self, tag: u32, val: &CodecFieldVal) -> TiffResult<bool> {
+        match tag {
+            TIFFTAG_PIXARLOGDATAFMT => {
+                let raw = val
+                    .as_i32()
+                    .ok_or_else(|| pixar_err("PixarLogDataFmt requires integer value"))?;
+                self.data_fmt = PixarLogDataFmt::from_i32(raw)?;
+                Ok(true)
+            }
+            TIFFTAG_ZIPQUALITY | TIFFTAG_PIXARLOGQUALITY => {
+                let q = val
+                    .as_i32()
+                    .ok_or_else(|| pixar_err("PixarLogQuality requires integer value"))?;
+                if q != -1 && !(0..=9).contains(&q) {
+                    return Err(pixar_err(format!(
+                        "invalid PixarLog zlib quality {q} (expected -1 or 0..=9)"
+                    )));
+                }
+                self.zip_quality = q;
+                Ok(true)
+            }
+            TIFFTAG_PREDICTOR => {
+                let p = val
+                    .as_u16()
+                    .ok_or_else(|| pixar_err("Predictor requires u16 value"))?;
+                if !matches!(p, PREDICTOR_NONE | PREDICTOR_HORIZONTAL) {
+                    return Err(pixar_err(format!(
+                        "unsupported PixarLog Predictor {p} (expected 1 or 2)"
+                    )));
+                }
+                self.predictor = p;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Retrieves `TIFFTAG_PIXARLOGDATAFMT`, `TIFFTAG_ZIPQUALITY`, `TIFFTAG_PIXARLOGQUALITY`, or
+    /// `TIFFTAG_PREDICTOR`.
+    pub fn vget_field(&self, tag: u32) -> Option<CodecFieldVal> {
+        match tag {
+            TIFFTAG_PIXARLOGDATAFMT => Some(CodecFieldVal::I32(self.data_fmt.as_i32())),
+            TIFFTAG_ZIPQUALITY | TIFFTAG_PIXARLOGQUALITY => {
+                Some(CodecFieldVal::I32(self.zip_quality))
+            }
+            TIFFTAG_PREDICTOR => Some(CodecFieldVal::U16(self.predictor)),
+            _ => None,
+        }
+    }
+}
+
+struct PixarLogTables {
+    to_linear_f: [f32; TSIZE],
+    to_linear_16: [u16; TSIZE],
+    to_linear_12: [u16; TSIZE],
+    to_linear_8: [u8; TSIZE],
+    from_8: [u16; 256],
+    from_14: [u16; 16384],
+}
+
+#[inline]
+fn linear_to_log11(val: f64) -> u16 {
+    let cutoff = ((LINEAR_CUTOFF as i32 - ONE) as f64 * LOG_STEP).exp();
+    let step_lin = cutoff / (LINEAR_CUTOFF as f64);
+    if !val.is_finite() {
+        return if val.is_sign_positive() && val.is_infinite() {
+            (TSIZE - 1) as u16
+        } else {
+            0
+        };
+    }
+    if val <= 0.0 {
+        return 0;
+    }
+    if val < cutoff {
+        ((val / step_lin) + 0.5).clamp(0.0, LINEAR_CUTOFF as f64) as u16
+    } else {
+        ((val.ln() / LOG_STEP + f64::from(ONE)) + 0.5).clamp(0.0, (TSIZE - 1) as f64) as u16
+    }
+}
+
+fn tables() -> &'static PixarLogTables {
+    static LUT: OnceLock<PixarLogTables> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let cutoff = ((LINEAR_CUTOFF as i32 - ONE) as f64 * LOG_STEP).exp();
+        let step_lin = cutoff / (LINEAR_CUTOFF as f64);
+
+        let mut to_linear_f = [0.0_f32; TSIZE];
+        let mut to_linear_16 = [0_u16; TSIZE];
+        let mut to_linear_12 = [0_u16; TSIZE];
+        let mut to_linear_8 = [0_u8; TSIZE];
+
+        for i in 0..TSIZE {
+            let lin = if i < LINEAR_CUTOFF {
+                (i as f64) * step_lin
+            } else {
+                (((i as i32 - ONE) as f64) * LOG_STEP).exp()
+            };
+            let f = lin as f32;
+            to_linear_f[i] = f;
+            to_linear_16[i] = if i >= ONE as usize {
+                u16::MAX
+            } else {
+                (f64::from(f) * 65535.0 + 0.5).clamp(0.0, 65535.0) as u16
+            };
+            to_linear_12[i] = (f64::from(f) * 2048.0).clamp(0.0, 3071.0) as u16;
+            to_linear_8[i] = if i >= ONE as usize {
+                u8::MAX
+            } else {
+                (f64::from(f) * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+            };
+        }
+
+        let mut from_8 = [0_u16; 256];
+        for (i, slot) in from_8.iter_mut().enumerate() {
+            *slot = linear_to_log11((i as f64) / 255.0);
+        }
+
+        let mut from_14 = [0_u16; 16384];
+        for (i, slot) in from_14.iter_mut().enumerate() {
+            *slot = linear_to_log11((i as f64) / 16383.0);
+        }
+
+        PixarLogTables {
+            to_linear_f,
+            to_linear_16,
+            to_linear_12,
+            to_linear_8,
+            from_8,
+            from_14,
+        }
+    })
+}
+
+fn pixar_err(msg: impl Into<String>) -> TiffError {
+    TiffError::Codec {
+        scheme: COMPRESSION_PIXARLOG,
+        message: msg.into(),
+    }
+}
+
+fn map_zlib_err(err: TiffError) -> TiffError {
+    match err {
+        TiffError::Codec { message, .. } => TiffError::Codec {
+            scheme: COMPRESSION_PIXARLOG,
+            message,
+        },
+        other => other,
+    }
+}
+
+#[inline]
+fn write_u16(dst: &mut [u8], val: u16, be: bool) {
+    let b = if be {
+        val.to_be_bytes()
+    } else {
+        val.to_le_bytes()
+    };
+    dst[..2].copy_from_slice(&b);
+}
+
+#[inline]
+fn read_u16(src: &[u8], be: bool) -> u16 {
+    let arr = [src[0], src[1]];
+    if be {
+        u16::from_be_bytes(arr)
+    } else {
+        u16::from_le_bytes(arr)
+    }
+}
+
+#[inline]
+fn write_f32(dst: &mut [u8], val: f32, be: bool) {
+    let b = if be {
+        val.to_bits().to_be_bytes()
+    } else {
+        val.to_bits().to_le_bytes()
+    };
+    dst[..4].copy_from_slice(&b);
+}
+
+#[inline]
+fn read_f32(src: &[u8], be: bool) -> f32 {
+    let arr = [src[0], src[1], src[2], src[3]];
+    f32::from_bits(if be {
+        u32::from_be_bytes(arr)
+    } else {
+        u32::from_le_bytes(arr)
+    })
+}
+
+fn validate_dims(
+    width: u32,
+    rows: u32,
+    stride: u16,
+    bps_out: usize,
+) -> TiffResult<(usize, isize, usize)> {
+    if width == 0 || stride == 0 {
+        return Err(pixar_err("PixarLog width and stride must be non-zero"));
+    }
+    let row_samples = (width as usize) * usize::from(stride);
+    let total_u128 = (row_samples as u128) * u128::from(rows);
+    let user_u128 = total_u128 * (bps_out as u128);
+    let raw_u128 = total_u128 * 2;
+    if raw_u128 > (isize::MAX as u128) || user_u128 > (usize::MAX as u128) {
+        return Err(pixar_err("PixarLog byte size overflow"));
+    }
+    Ok((row_samples, raw_u128 as isize, user_u128 as usize))
+}
+
+/// Decodes `rows` scanlines (`width * stride` samples) of `COMPRESSION_PIXARLOG` into `out`,
+/// returning total bytes written to `out`.
+pub fn decode_pixarlog(
+    input: &[u8],
+    out: &mut [u8],
+    width: u32,
+    rows: u32,
+    stride: u16,
+    cfg: &PixarLogConfig,
+    tracker: &mut AllocTracker,
+) -> TiffResult<usize> {
+    let bps = cfg.data_fmt.bytes_per_sample();
+    let (row_samples, raw_bytes_ssize, user_bytes) = validate_dims(width, rows, stride, bps)?;
+    if rows == 0 {
+        return Ok(0);
+    }
+    if out.len() < user_bytes {
+        return Err(pixar_err(format!(
+            "PixarLog output buffer too small: need {user_bytes} bytes, got {}",
+            out.len()
+        )));
+    }
+    let raw_bytes_usize = raw_bytes_ssize as usize;
+
+    let mut raw_buf = tracker.alloc_bytes(raw_bytes_ssize, "decode_pixarlog")?;
+    let decomp_res = zlib_decompress_bounded(input, &mut raw_buf, cfg.max_ratio).map_err(map_zlib_err);
+    let n_decomp = match decomp_res {
+        Ok(n) => n,
+        Err(e) => {
+            tracker.free_vec_bytes(raw_buf);
+            return Err(e);
+        }
+    };
+    if n_decomp < raw_bytes_usize {
+        tracker.free_vec_bytes(raw_buf);
+        return Err(pixar_err(format!(
+            "PixarLog truncated zlib payload: got {n_decomp} bytes, expected {raw_bytes_usize}"
+        )));
+    }
+
+    let lut = tables();
+    let s = usize::from(stride);
+    let be = cfg.big_endian;
+
+    for row_idx in 0..(rows as usize) {
+        let base_sample = row_idx * row_samples;
+        // Accumulate 11-bit horizontal modulo-2048 differences in place inside `raw_buf` (LE u16).
+        for i in 0..row_samples {
+            let idx = (base_sample + i) * 2;
+            let mut val = u16::from_le_bytes([raw_buf[idx], raw_buf[idx + 1]]) & 0x7ff;
+            if i >= s {
+                let prev_idx = (base_sample + i - s) * 2;
+                let prev = u16::from_le_bytes([raw_buf[prev_idx], raw_buf[prev_idx + 1]]);
+                val = val.wrapping_add(prev) & 0x7ff;
+            }
+            let le = val.to_le_bytes();
+            raw_buf[idx] = le[0];
+            raw_buf[idx + 1] = le[1];
+
+            let code = usize::from(val);
+            let dst = &mut out[(base_sample + i) * bps..(base_sample + i + 1) * bps];
+            match cfg.data_fmt {
+                PixarLogDataFmt::Bit8 | PixarLogDataFmt::Bit8Abgr => dst[0] = lut.to_linear_8[code],
+                PixarLogDataFmt::Bit11Log => write_u16(dst, val, be),
+                PixarLogDataFmt::Bit12Picio => write_u16(dst, lut.to_linear_12[code], be),
+                PixarLogDataFmt::Bit16 => write_u16(dst, lut.to_linear_16[code], be),
+                PixarLogDataFmt::Float => write_f32(dst, lut.to_linear_f[code], be),
+            }
+        }
+
+        if cfg.data_fmt == PixarLogDataFmt::Bit8Abgr && s >= 3 {
+            let row_out = &mut out[base_sample * bps..(base_sample + row_samples) * bps];
+            for px in row_out.chunks_exact_mut(s) {
+                px.reverse();
+            }
+        }
+    }
+
+    tracker.free_vec_bytes(raw_buf);
+    Ok(user_bytes)
+}
+
+/// Encodes `rows` scanlines (`width * stride` samples) using `COMPRESSION_PIXARLOG`,
+/// appending zlib-compressed 11-bit modulo-differenced samples onto `out`.
+pub fn encode_pixarlog(
+    input: &[u8],
+    out: &mut Vec<u8>,
+    width: u32,
+    rows: u32,
+    stride: u16,
+    cfg: &PixarLogConfig,
+    tracker: &mut AllocTracker,
+) -> TiffResult<()> {
+    let bps = cfg.data_fmt.bytes_per_sample();
+    let (row_samples, raw_bytes_ssize, user_bytes) = validate_dims(width, rows, stride, bps)?;
+    if rows == 0 {
+        return Ok(());
+    }
+    if input.len() < user_bytes {
+        return Err(pixar_err(format!(
+            "PixarLog input buffer too small: need {user_bytes} bytes, got {}",
+            input.len()
+        )));
+    }
+
+    let mut raw_buf = tracker.alloc_bytes(raw_bytes_ssize, "encode_pixarlog")?;
+    let lut = tables();
+    let s = usize::from(stride);
+    let be = cfg.big_endian;
+
+    for row_idx in 0..(rows as usize) {
+        let base_sample = row_idx * row_samples;
+        for i in 0..row_samples {
+            let mapped_i = if cfg.data_fmt == PixarLogDataFmt::Bit8Abgr && s >= 3 {
+                let px_base = (i / s) * s;
+                let chan = i % s;
+                px_base + (s - 1 - chan)
+            } else {
+                i
+            };
+            let src = &input[(base_sample + mapped_i) * bps..(base_sample + mapped_i + 1) * bps];
+            let log_val = match cfg.data_fmt {
+                PixarLogDataFmt::Bit8 | PixarLogDataFmt::Bit8Abgr => lut.from_8[usize::from(src[0])],
+                PixarLogDataFmt::Bit11Log => read_u16(src, be) & 0x7ff,
+                PixarLogDataFmt::Bit12Picio => {
+                    linear_to_log11(f64::from(read_u16(src, be)) / 2048.0)
+                }
+                PixarLogDataFmt::Bit16 => lut.from_14[usize::from(read_u16(src, be) >> 2)],
+                PixarLogDataFmt::Float => linear_to_log11(f64::from(read_f32(src, be))),
+            };
+            let le = log_val.to_le_bytes();
+            let idx = (base_sample + i) * 2;
+            raw_buf[idx] = le[0];
+            raw_buf[idx + 1] = le[1];
+        }
+
+        // Apply horizontal modulo-2048 differencing backwards so in-place reads see undifferenced predecessors.
+        for i in (s..row_samples).rev() {
+            let idx = (base_sample + i) * 2;
+            let prev_idx = (base_sample + i - s) * 2;
+            let cur = u16::from_le_bytes([raw_buf[idx], raw_buf[idx + 1]]);
+            let prev = u16::from_le_bytes([raw_buf[prev_idx], raw_buf[prev_idx + 1]]);
+            let diff = cur.wrapping_sub(prev) & 0x7ff;
+            let le = diff.to_le_bytes();
+            raw_buf[idx] = le[0];
+            raw_buf[idx + 1] = le[1];
+        }
+    }
+
+    let zres = zlib_compress_into(&raw_buf, cfg.zip_quality, out, tracker).map_err(map_zlib_err);
+    tracker.free_vec_bytes(raw_buf);
+    zres
+}
