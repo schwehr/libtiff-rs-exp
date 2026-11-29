@@ -875,7 +875,7 @@ pub(crate) fn setup_rgba_image(
     if let Some(orient_raw) = t.unknown_orient_raw {
         pipe.doc().diagnostic_handler().emit(&Diagnostic::warning(
             MOD,
-            "Unknown orientation {}, defaulting to TOPLEFT",
+            "Unknown orientation %s, defaulting to TOPLEFT",
             vec![DiagArg::Str(orient_raw.to_string())],
         ));
     }

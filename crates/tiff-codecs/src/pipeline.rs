@@ -130,21 +130,7 @@ fn swab_samples_in_place(buf: &mut [u8], bits_per_sample: u16) {
     }
 }
 
-fn checked_u32_from_usize(val: usize, module: &str) -> TiffResult<u32> {
-    match u32::try_from(val) {
-        Ok(v) => Ok(v),
-        Err(_) => Err(TiffError::integer_overflow(module.to_owned())),
-    }
-}
-
 fn checked_mul_u32(a: u32, b: u32, module: &str) -> TiffResult<u32> {
-    match a.checked_mul(b) {
-        Some(v) => Ok(v),
-        None => Err(TiffError::integer_overflow(module.to_owned())),
-    }
-}
-
-fn checked_mul_u64(a: u64, b: u64, module: &str) -> TiffResult<u64> {
     match a.checked_mul(b) {
         Some(v) => Ok(v),
         None => Err(TiffError::integer_overflow(module.to_owned())),
@@ -628,8 +614,28 @@ impl TiffPipeline {
 
     /// Writes raw pre-compressed `data` for `strip` and updates `StripOffsets`/`StripByteCounts`.
     pub fn write_raw_strip(&mut self, strip: u32, data: &[u8]) -> TiffResult<()> {
-        let (_, n_strips) = self.prepare_strile_io(false, strip, true)?;
-        self.write_raw_strile_slot(n_strips, strip, data)
+        self.require_writable()?;
+        if self.doc.is_tiled() {
+            return Err(TiffError::InvalidTagValue {
+                tag: TIFFTAG_STRIPOFFSETS,
+                message: "Cannot write strips to a tiled image".into(),
+            });
+        }
+        let geom = self.doc.geometry()?;
+        let n_strips = geom.number_of_strips()?;
+        let target_strips = if strip >= n_strips {
+            if geom.planar_config == PLANARCONFIG_SEPARATE || strip >= 0x1000_0000 {
+                return Err(TiffError::InvalidArgument {
+                    module: PIPELINE_MODULE.into(),
+                    fmt: "Strip index out of range in %s",
+                });
+            }
+            strip + 1
+        } else {
+            n_strips
+        };
+        self.flush_dirty_write_scanline()?;
+        self.write_raw_strile_slot(target_strips, strip, data)
     }
 
     /// Reads raw compressed bytes of `tile` into `out`, returning bytes read (`0` on sparse/empty).
@@ -694,39 +700,13 @@ impl TiffPipeline {
     ) -> TiffResult<()> {
         let (nominal_rows, sample) = Self::strip_rows_and_sample(geom, strip);
         let (snap, layout, caps) = self.prepare_chunk_io(geom, geom.width, nominal_rows, false, true)?;
-
-        let row_bytes_usize = checked_usize_from_u64(layout.row_bytes, PIPELINE_MODULE)?;
-        #[allow(clippy::manual_is_multiple_of)]
-        let actual_rows = if data.len() == layout.expected_decoded_bytes {
-            nominal_rows
-        } else if row_bytes_usize > 0
-            && !data.is_empty()
-            && data.len() < layout.expected_decoded_bytes
-            && data.len() % row_bytes_usize == 0
-        {
-            checked_u32_from_usize(data.len() / row_bytes_usize, PIPELINE_MODULE)?
-        } else {
-            return Err(TiffError::Codec {
-                scheme: snap.compression,
-                message: format!(
-                    "Strip encode input length {} invalid (expected {} or positive multiple of row bytes {})",
-                    data.len(),
-                    layout.expected_decoded_bytes,
-                    row_bytes_usize
-                ),
-            });
-        };
-
-        let chunk = ChunkInfo::from_snapshot(
-            u64::from(strip),
-            &snap,
-            geom.width,
-            actual_rows,
-            layout.row_bytes,
-            data.len(),
-            0,
-        );
-        self.write_encoded_chunk(n_strips, strip, sample, &snap, &chunk, caps, data)
+        self.write_encoded_chunk_padded(
+            (n_strips, strip, sample),
+            (geom.width, nominal_rows),
+            (&snap, &layout, caps),
+            "Strip",
+            data,
+        )
     }
 
     /// Reads and decodes `tile` into `out`, clamping smaller caller buffers when supported by the
@@ -809,33 +789,69 @@ impl TiffPipeline {
         res
     }
 
+    fn write_encoded_chunk_padded(
+        &mut self,
+        target: (u32, u32, u16),
+        dims: (u32, u32),
+        ctx: (&CodecDirSnapshot, &UserChunkLayout, CodecCaps),
+        label: &str,
+        data: &[u8],
+    ) -> TiffResult<()> {
+        let (n_striles, strile, sample) = target;
+        let (chunk_width, rows) = dims;
+        let (snap, layout, caps) = ctx;
+        if data.is_empty() {
+            return Err(TiffError::Codec {
+                scheme: snap.compression,
+                message: format!(
+                    "{label} encode input is empty (expected {} bytes)",
+                    layout.expected_decoded_bytes
+                ),
+            });
+        }
+        let expected = layout.expected_decoded_bytes;
+        let chunk = ChunkInfo::from_snapshot(
+            u64::from(strile),
+            snap,
+            chunk_width,
+            rows,
+            layout.row_bytes,
+            expected,
+            0,
+        );
+        if data.len() >= expected {
+            return self.write_encoded_chunk(
+                n_striles,
+                strile,
+                sample,
+                snap,
+                &chunk,
+                caps,
+                &data[..expected],
+            );
+        }
+        let mut padded = self
+            .doc
+            .tracker_mut()
+            .alloc_bytes(expected as isize, PIPELINE_MODULE)?;
+        padded[..data.len()].copy_from_slice(data);
+        let res = self.write_encoded_chunk(n_striles, strile, sample, snap, &chunk, caps, &padded);
+        self.doc.tracker_mut().free_vec_bytes(padded);
+        res
+    }
+
     /// Encodes `data` for `tile`, writes it to the stream, and updates `TileOffsets`/`TileByteCounts`.
     pub fn write_encoded_tile(&mut self, tile: u32, data: &[u8]) -> TiffResult<()> {
         let (geom, n_tiles) = self.prepare_strile_io(true, tile, true)?;
         let (tw, rows, sample) = Self::tile_chunk_params(&geom, tile)?;
         let (snap, layout, caps) = self.prepare_chunk_io(&geom, tw, rows, true, true)?;
-
-        if data.len() != layout.expected_decoded_bytes {
-            return Err(TiffError::Codec {
-                scheme: snap.compression,
-                message: format!(
-                    "Tile encode input length {} does not match expected {} bytes",
-                    data.len(),
-                    layout.expected_decoded_bytes
-                ),
-            });
-        }
-
-        let chunk = ChunkInfo::from_snapshot(
-            u64::from(tile),
-            &snap,
-            tw,
-            rows,
-            layout.row_bytes,
-            layout.expected_decoded_bytes,
-            0,
-        );
-        self.write_encoded_chunk(n_tiles, tile, sample, &snap, &chunk, caps, data)
+        self.write_encoded_chunk_padded(
+            (n_tiles, tile, sample),
+            (tw, rows),
+            (&snap, &layout, caps),
+            "Tile",
+            data,
+        )
     }
 
     // =========================================================================
@@ -846,7 +862,7 @@ impl TiffPipeline {
     /// consecutive scanline reads (`TIFFReadScanline`) and delivering valid leading rows on
     /// partially truncated strips.
     pub fn read_scanline(&mut self, row: u32, sample: u16, out: &mut [u8]) -> TiffResult<usize> {
-        let (geom, plane, strip) = self.prepare_scanline_target(row, sample, false)?;
+        let (geom, plane, strip) = self.prepare_scanline_target(row, sample, None)?;
         let compression = self.doc.codec_snapshot().compression;
         let sb = self.ensure_scanline_cache(&geom, row, strip, plane, false)?;
         Self::check_decode_out_len(compression, "Scanline output", out.len(), sb.row_bytes)?;
@@ -858,7 +874,7 @@ impl TiffPipeline {
     /// Writes one scanline `(row, sample)` from `buf`, buffering per strip and automatically
     /// flushing on strip transitions or [`Self::flush_data`] (`TIFFWriteScanline`).
     pub fn write_scanline(&mut self, row: u32, sample: u16, buf: &[u8]) -> TiffResult<()> {
-        let (geom, plane, strip) = self.prepare_scanline_target(row, sample, true)?;
+        let (geom, plane, strip) = self.prepare_scanline_target(row, sample, Some(buf.len()))?;
         let compression = self.doc.codec_snapshot().compression;
         let sb = self.ensure_scanline_cache(&geom, row, strip, plane, true)?;
         Self::check_decode_out_len(compression, "Scanline input", buf.len(), sb.row_bytes)?;
@@ -1202,11 +1218,12 @@ impl TiffPipeline {
     }
 
     fn prepare_scanline_target(
-        &self,
+        &mut self,
         row: u32,
         sample: u16,
-        is_write: bool,
+        write_buf_len: Option<usize>,
     ) -> TiffResult<(ImageGeometry, u16, u32)> {
+        let is_write = write_buf_len.is_some();
         let module = if is_write {
             self.require_writable()?;
             "TIFFWriteScanline"
@@ -1224,14 +1241,30 @@ impl TiffPipeline {
                 .into(),
             });
         }
-        let geom = self.doc.geometry()?;
+        let mut geom = self.doc.geometry()?;
+        let plane = Self::normalize_plane(&geom, sample, module)?;
         if row >= geom.length {
-            return Err(TiffError::InvalidArgument {
+            let Some(buf_len) = write_buf_len.filter(|_| geom.planar_config != PLANARCONFIG_SEPARATE)
+            else {
+                return Err(TiffError::InvalidArgument {
+                    module: module.into(),
+                    fmt: "Row out of range in %s",
+                });
+            };
+            let snap = self.doc.codec_snapshot();
+            let layout = self.compute_chunk_layout(&geom, &snap, geom.width, 1, false, true)?;
+            let row_bytes = checked_usize_from_u64(layout.row_bytes, module)?;
+            Self::check_decode_out_len(snap.compression, "Scanline input", buf_len, row_bytes)?;
+            let new_length = row.checked_add(1).ok_or_else(|| TiffError::InvalidArgument {
                 module: module.into(),
                 fmt: "Row out of range in %s",
-            });
+            })?;
+            geom.length = new_length;
+            let n_strips = geom.number_of_strips()?;
+            self.doc
+                .set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![new_length]))?;
+            self.doc.ensure_strile_count(n_strips as usize)?;
         }
-        let plane = Self::normalize_plane(&geom, sample, module)?;
         let strip = geom.compute_strip(row, plane)?;
         Ok((geom, plane, strip))
     }
@@ -1249,6 +1282,28 @@ impl TiffPipeline {
             .as_ref()
             .is_some_and(|sb| sb.is_write == is_write && sb.strip == strip && sb.plane == plane);
         if cached_matches {
+            if is_write {
+                let (rows_in_strip, _) = Self::strip_rows_and_sample(geom, strip);
+                let (_, layout, _) =
+                    self.prepare_chunk_io(geom, geom.width, rows_in_strip, false, true)?;
+                let target_len = layout.expected_decoded_bytes;
+                let mut sb = self.scanline_buf.take().expect("scanline cache matches");
+                if sb.buf.len() < target_len {
+                    let res = self.doc.tracker_mut().realloc_bytes(
+                        &mut sb.buf,
+                        sb.tracked_bytes,
+                        target_len as isize,
+                        "TIFFWriteScanline",
+                    );
+                    if let Ok(new_tracked) = res {
+                        sb.tracked_bytes = new_tracked;
+                    }
+                    self.scanline_buf = Some(sb);
+                    let _ = res?;
+                } else {
+                    self.scanline_buf = Some(sb);
+                }
+            }
             return Ok(self.scanline_buf.as_mut().expect("scanline cache matches"));
         }
 
@@ -1435,9 +1490,16 @@ impl TiffPipeline {
     }
 
     fn tile_extents(geom: &ImageGeometry) -> TiffResult<(u32, u32, u32)> {
-        let tw = geom.tile_width;
-        let tl = geom.tile_length;
-        let td = geom.tile_depth;
+        let (tw, tl, td) = if geom.tile_width == 0 && geom.tile_length == 0 {
+            let eff_tl = if geom.rows_per_strip == 0 {
+                0
+            } else {
+                geom.rows_per_strip.min(geom.length)
+            };
+            (geom.width, eff_tl, geom.tile_depth)
+        } else {
+            (geom.tile_width, geom.tile_length, geom.tile_depth)
+        };
         if tw == 0 || tl == 0 || td == 0 {
             return Err(TiffError::InvalidArgument {
                 module: PIPELINE_MODULE.into(),
@@ -1518,12 +1580,17 @@ impl TiffPipeline {
             return Ok(custom);
         }
 
-        let row_bytes = if is_tiled_chunk {
-            geom.tile_row_size64()?
+        let (row_bytes, total) = if is_tiled_chunk {
+            (
+                geom.tile_row_size64()?,
+                geom.vtile_size64_upsampled(rows, snap.is_upsampled)?,
+            )
         } else {
-            geom.scanline_size64_upsampled(snap.is_upsampled)?
+            (
+                geom.scanline_size64_upsampled(snap.is_upsampled)?,
+                geom.vstrip_size64_upsampled(rows, snap.is_upsampled)?,
+            )
         };
-        let total = checked_mul_u64(row_bytes, u64::from(rows), PIPELINE_MODULE)?;
         let expected = checked_usize_from_u64(total, PIPELINE_MODULE)?;
         Ok(UserChunkLayout {
             row_bytes,

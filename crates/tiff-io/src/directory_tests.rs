@@ -4931,7 +4931,9 @@ fn test_free_directory_releases_tags_striles_codec_and_dirty_state() {
 
     doc.free_directory();
 
-    assert!(factory.cleaned_up.load(Ordering::Acquire));
+    // Upstream TIFFFreeDirectory leaves codec state intact (does not invoke tif_cleanup).
+    assert!(!factory.cleaned_up.load(Ordering::Acquire));
+    assert_eq!(doc.codec_hooks().scheme(), COMPRESSION_LZW);
     assert_eq!(doc.tracker().current_cumulated(), 0);
     assert!(!doc.encode_dirty());
     assert!(doc.current_dir().tags().is_empty());
@@ -4973,7 +4975,8 @@ fn test_setup_strips_stripped_tiled_unspecified_lazy_and_errors() {
     assert_eq!(tdoc.current_dir().strip_offsets().unwrap().len(), 8);
     assert_eq!(tdoc.current_dir().strip_byte_counts().unwrap().len(), 8);
 
-    // 3. Unspecified ImageLength == 0 with RowsPerStrip or TileWidth/TileLength falls back to spp.
+    // 3. Unspecified ImageLength == 0 falls back to spp ONLY when tiled (FIELD_TILEDIMENSIONS);
+    // stripped images with RowsPerStrip and ImageLength == 0 initialize 0 strips.
     let mut us_strip = TiffDocument::open(Box::new(MemoryIo::new("us_strip")), "wl").unwrap();
     us_strip.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![0])).unwrap();
     us_strip.set_field(TIFFTAG_ROWSPERSTRIP, TagValue::Long(vec![4])).unwrap();
@@ -4981,7 +4984,7 @@ fn test_setup_strips_stripped_tiled_unspecified_lazy_and_errors() {
         .set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![3]))
         .unwrap();
     us_strip.setup_strips().unwrap();
-    assert_eq!(us_strip.current_dir().strip_offsets(), Some(&[0, 0, 0][..]));
+    assert_eq!(us_strip.current_dir().strip_offsets(), Some(&[][..]));
 
     let mut us_tile = TiffDocument::open(Box::new(MemoryIo::new("us_tile")), "wl").unwrap();
     us_tile.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![0])).unwrap();
@@ -5188,6 +5191,262 @@ fn test_setup_strips_stripped_tiled_unspecified_lazy_and_errors() {
     disk_doc.setup_strips().unwrap();
     assert_eq!(disk_doc.current_dir().strip_offsets(), Some(&[123][..]));
     assert_eq!(disk_doc.current_dir().strip_byte_counts(), Some(&[32][..]));
+}
+
+#[test]
+fn test_mini_wave_6d1_seek_end_long8_and_ensure_striles() {
+    use std::sync::atomic::AtomicU64;
+
+    struct CursorTrackIo {
+        inner: Arc<Mutex<MemoryIo>>,
+        cursor: Arc<AtomicU64>,
+        last_eof: Arc<AtomicBool>,
+    }
+
+    impl TiffIo for CursorTrackIo {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> TiffResult<usize> {
+            self.last_eof.store(false, Ordering::Release);
+            let n = self.inner.lock().unwrap().read_at(offset, buf)?;
+            self.cursor.store(offset + n as u64, Ordering::Release);
+            Ok(n)
+        }
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> TiffResult<usize> {
+            self.last_eof.store(false, Ordering::Release);
+            let n = self.inner.lock().unwrap().write_at(offset, buf)?;
+            self.cursor.store(offset + n as u64, Ordering::Release);
+            Ok(n)
+        }
+        fn size(&mut self) -> TiffResult<u64> {
+            self.inner.lock().unwrap().size()
+        }
+        fn flush(&mut self) -> TiffResult<()> {
+            self.inner.lock().unwrap().flush()
+        }
+        fn seek_end(&mut self) -> TiffResult<u64> {
+            let end = self.inner.lock().unwrap().seek_end()?;
+            self.cursor.store(end, Ordering::Release);
+            self.last_eof.store(true, Ordering::Release);
+            Ok(end)
+        }
+    }
+
+    // 1. F7: write_directory, rewrite_directory, rewrite_field, custom EXIF, SubIFD, unlink, force, flush leave cursor at EOF.
+    let backing = Arc::new(Mutex::new(MemoryIo::new("f7_cursor")));
+    let cursor = Arc::new(AtomicU64::new(0));
+    let last_eof = Arc::new(AtomicBool::new(false));
+    {
+        let mut doc = TiffDocument::open(
+            Box::new(CursorTrackIo {
+                inner: Arc::clone(&backing),
+                cursor: Arc::clone(&cursor),
+                last_eof: Arc::clone(&last_eof),
+            }),
+            "wl",
+        )
+        .unwrap();
+        let assert_at_eof = |ctx: &str| {
+            let sz = backing.lock().unwrap().as_slice().len() as u64;
+            assert!(last_eof.load(Ordering::Acquire), "{ctx}: expected trailing seek_end");
+            assert_eq!(cursor.load(Ordering::Acquire), sz, "{ctx}: cursor != EOF");
+        };
+
+        doc.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8])).unwrap();
+        doc.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![2])).unwrap();
+        doc.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8])).unwrap();
+        doc.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![1])).unwrap();
+        doc.set_field(TIFFTAG_ROWSPERSTRIP, TagValue::Long(vec![2])).unwrap();
+        doc.set_strile(0, 16, 8, 1).unwrap();
+        doc.write_directory().unwrap();
+        assert_at_eof("write_new_main_dir");
+
+        // Second directory with SubIFD child.
+        doc.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![4])).unwrap();
+        doc.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![1])).unwrap();
+        doc.set_field(TIFFTAG_SUBIFD, TagValue::Ifd(vec![0])).unwrap();
+        doc.write_directory().unwrap();
+        assert_at_eof("write_new_main_dir_subifd_parent");
+
+        doc.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![2])).unwrap();
+        doc.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![2])).unwrap();
+        doc.write_directory().unwrap();
+        assert_at_eof("write_subifd_child");
+
+        // Rewind to dir 0 and exercise rewrite_existing_dir + rewrite_field + flush + unlink.
+        doc.set_directory(0).unwrap();
+        doc.set_field(TIFFTAG_SOFTWARE, TagValue::Ascii("MiniWave6D1LongSoftware".into()))
+            .unwrap();
+        doc.rewrite_directory().unwrap();
+        assert_at_eof("rewrite_existing_dir");
+
+        doc.rewrite_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![10])).unwrap();
+        assert_at_eof("rewrite_field");
+
+        doc.create_exif_directory().unwrap();
+        doc.set_field(EXIFTAG_EXIFVERSION, TagValue::Undefined(b"0231".to_vec()))
+            .unwrap();
+        let _exif_off = doc.write_custom_directory().unwrap();
+        assert_at_eof("write_custom_directory");
+
+        doc.set_directory(0).unwrap();
+        doc.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![12])).unwrap();
+        doc.flush().unwrap();
+        assert_at_eof("flush");
+
+        doc.unlink_directory(2).unwrap();
+        assert_at_eof("unlink_directory");
+    }
+
+    let mut cog_doc = TiffDocument::open(
+        Box::new(CursorTrackIo {
+            inner: Arc::clone(&backing),
+            cursor: Arc::clone(&cursor),
+            last_eof: Arc::clone(&last_eof),
+        }),
+        "wl",
+    )
+    .unwrap();
+    let _ = backing.lock().unwrap().as_slice().len();
+    cog_doc.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![4])).unwrap();
+    cog_doc.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![1])).unwrap();
+    cog_doc.defer_strile_array_writing().unwrap();
+    cog_doc.checkpoint_directory().unwrap();
+    cog_doc.force_strile_array_writing().unwrap();
+    assert!(last_eof.load(Ordering::Acquire));
+
+    // 2. F15: ClassicTIFF serializes custom Long8/Slong8 as Long/Slong (even if passed as Ifd8).
+    let custom_fields = [
+        FieldInfo {
+            tag: 65120,
+            read_count: 1,
+            write_count: 1,
+            field_type: TiffDataType::Long8,
+            field_bit: FIELD_CUSTOM,
+            ok_to_change: true,
+            pass_count: false,
+            name: "CustomLong8Scalar".into(),
+        },
+        FieldInfo {
+            tag: 65121,
+            read_count: 1,
+            write_count: 1,
+            field_type: TiffDataType::Slong8,
+            field_bit: FIELD_CUSTOM,
+            ok_to_change: true,
+            pass_count: false,
+            name: "CustomSLong8Scalar".into(),
+        },
+        FieldInfo {
+            tag: 65122,
+            read_count: 1,
+            write_count: 1,
+            field_type: TiffDataType::Ifd8,
+            field_bit: FIELD_CUSTOM,
+            ok_to_change: true,
+            pass_count: false,
+            name: "CustomIfd8Scalar".into(),
+        },
+    ];
+    let mut custom_reg = FieldRegistry::exif();
+    custom_reg.merge_field_info(&custom_fields[..1]).unwrap();
+    let shared_f15 = Arc::new(Mutex::new(MemoryIo::new("f15_shared")));
+    struct SharedF15Io(Arc<Mutex<MemoryIo>>);
+    impl TiffIo for SharedF15Io {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> TiffResult<usize> {
+            self.0.lock().unwrap().read_at(offset, buf)
+        }
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> TiffResult<usize> {
+            self.0.lock().unwrap().write_at(offset, buf)
+        }
+        fn size(&mut self) -> TiffResult<u64> {
+            self.0.lock().unwrap().size()
+        }
+        fn flush(&mut self) -> TiffResult<()> {
+            self.0.lock().unwrap().flush()
+        }
+        fn seek_end(&mut self) -> TiffResult<u64> {
+            self.0.lock().unwrap().seek_end()
+        }
+    }
+    let c_off_disk = {
+        let mut d = TiffDocument::open(Box::new(SharedF15Io(Arc::clone(&shared_f15))), "wl").unwrap();
+        d.merge_field_info(&custom_fields).unwrap();
+        d.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![4])).unwrap();
+        d.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![1])).unwrap();
+        d.set_strile(0, 16, 4, 1).unwrap();
+        d.set_field(65120, TagValue::Ifd8(vec![1234])).unwrap();
+        d.set_field(65121, TagValue::SLong8(vec![-42])).unwrap();
+        d.set_field(65122, TagValue::Long8(vec![77])).unwrap();
+        d.write_directory().unwrap();
+        d.set_directory(0).unwrap();
+        d.rewrite_field(65120, TagValue::Ifd8(vec![4321])).unwrap();
+        d.create_custom_directory(&custom_reg).unwrap();
+        d.set_field(65120, TagValue::Ifd8(vec![99])).unwrap();
+        d.write_custom_directory().unwrap()
+    };
+    let raw_f15 = shared_f15.lock().unwrap().as_slice().to_vec();
+    let mut inspect_io = MemoryIo::from_vec(raw_f15, "f15_inspect");
+    let hdr = TiffHeader::read_from(&mut inspect_io).unwrap();
+    let classic_entry_type = |io: &mut MemoryIo, off: u64, want_tag: u16| -> TiffDataType {
+        let info = ifd::peek_ifd_header(io, &hdr, off).unwrap();
+        for idx in 0..info.entry_count {
+            let mut raw = [0_u8; 12];
+            io.read_exact_at(info.entries_start + idx * 12, &mut raw)
+                .unwrap();
+            let tag = hdr.endian.decode_u16([raw[0], raw[1]]);
+            if tag == want_tag {
+                let dt_code = hdr.endian.decode_u16([raw[2], raw[3]]);
+                return TiffDataType::from_u16(dt_code).unwrap();
+            }
+        }
+        panic!("missing tag {want_tag} at IFD {off}");
+    };
+    assert_eq!(classic_entry_type(&mut inspect_io, hdr.first_dir_offset, 65120), TiffDataType::Long);
+    assert_eq!(classic_entry_type(&mut inspect_io, hdr.first_dir_offset, 65121), TiffDataType::Slong);
+    assert_eq!(classic_entry_type(&mut inspect_io, hdr.first_dir_offset, 65122), TiffDataType::Ifd);
+    assert_eq!(classic_entry_type(&mut inspect_io, c_off_disk, 65120), TiffDataType::Long);
+
+    // ClassicTIFF rejects Long8/Slong8 custom values exceeding 32-bit bounds.
+    let mut oob_doc = TiffDocument::open(Box::new(MemoryIo::new("f15_oob")), "wl").unwrap();
+    oob_doc.merge_field_info(&custom_fields).unwrap();
+    oob_doc.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![4])).unwrap();
+    oob_doc.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![1])).unwrap();
+    oob_doc.set_strile(0, 16, 4, 1).unwrap();
+    oob_doc
+        .set_field(65120, TagValue::Ifd8(vec![u64::from(u32::MAX) + 1]))
+        .unwrap();
+    assert!(matches!(
+        oob_doc.write_directory(),
+        Err(TiffError::MaxFileSizeExceeded { .. } | TiffError::IntegerOverflow { .. })
+    ));
+
+    let mut oob_s = TiffDocument::open(Box::new(MemoryIo::new("f15_oobs")), "wl").unwrap();
+    oob_s.merge_field_info(&custom_fields).unwrap();
+    oob_s.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![4])).unwrap();
+    oob_s.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![1])).unwrap();
+    oob_s.set_strile(0, 16, 4, 1).unwrap();
+    oob_s
+        .set_field(65121, TagValue::SLong8(vec![i64::from(i32::MAX) + 1]))
+        .unwrap();
+    assert!(matches!(
+        oob_s.write_directory(),
+        Err(TiffError::InvalidTagValue { tag: 65121, .. })
+    ));
+
+    // 3. F5: ensure_strile_count guards read-only, initializes when unset, grows preserving entries.
+    let mut ro_doc = TiffDocument::open(mem_io_with_bytes(shared_f15.lock().unwrap().as_slice().to_vec()), "r").unwrap();
+    assert!(ro_doc.ensure_strile_count(2).is_err());
+    let mut grow_doc = TiffDocument::open(Box::new(MemoryIo::new("grow_strile")), "wl").unwrap();
+    grow_doc.ensure_strile_count(2).unwrap();
+    assert_eq!(grow_doc.current_dir().strip_offsets(), Some(&[0, 0][..]));
+    grow_doc.set_strile(0, 64, 16, 2).unwrap();
+    grow_doc.ensure_strile_count(4).unwrap();
+    assert_eq!(grow_doc.current_dir().strip_offsets(), Some(&[64, 0, 0, 0][..]));
+    assert_eq!(
+        grow_doc.current_dir().strip_byte_counts(),
+        Some(&[16, 0, 0, 0][..])
+    );
+    grow_doc.ensure_strile_count(2).unwrap();
+    assert_eq!(grow_doc.current_dir().strip_offsets(), Some(&[64, 0, 0, 0][..]));
 }
 
 

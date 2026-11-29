@@ -208,6 +208,22 @@ fn strile_vec_to_tag_value(vals: &[u64], is_big_tiff: bool, dt_hint: Option<Tiff
     }
 }
 
+/// Aligns in-memory `Ifd8`/`Long8` variants with the registered field descriptor before
+/// disk normalization so `TiffDataType::Long8` custom tags downcast to `Long` in ClassicTIFF.
+fn coerce_tag_for_registry(reg: &FieldRegistry, tag: u32, val: TagValue) -> TagValue {
+    if tag == TIFFTAG_SUBIFD {
+        return val;
+    }
+    let Some(desc) = reg.field_with_tag(tag) else {
+        return val;
+    };
+    match (desc.field_type, val) {
+        (TiffDataType::Long8, TagValue::Ifd8(v)) => TagValue::Long8(v),
+        (TiffDataType::Ifd8, TagValue::Long8(v)) => TagValue::Ifd8(v),
+        (_, other) => other,
+    }
+}
+
 /// In-memory representation of a single TIFF/EXIF/GPS/custom IFD and its decoded tag state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TiffDirectory {
@@ -2665,11 +2681,16 @@ impl TiffDocument {
                 "write_custom_directory called on a non-custom directory".into(),
             ));
         }
+        let reg = self.active_registry();
         let disk_tags: BTreeMap<u16, TagValue> = self
             .current_dir
             .tags
             .iter()
-            .filter_map(|(&t, v)| u16::try_from(t).ok().map(|t16| (t16, v.clone())))
+            .filter_map(|(&t, v)| {
+                u16::try_from(t)
+                    .ok()
+                    .map(|t16| (t16, coerce_tag_for_registry(reg, t, v.clone())))
+            })
             .collect();
         let target_off = self.ifd_eof_offset()?;
         let written = ifd::write_ifd(
@@ -2688,6 +2709,7 @@ impl TiffDocument {
         self.current_dir.dirty = false;
         self.current_dir.non_strile_dirty = false;
         self.current_dir.strile_dirty = false;
+        let _ = self.io.seek_end()?;
         Ok(written.ifd_offset)
     }
 
@@ -2707,10 +2729,11 @@ impl TiffDocument {
     }
 
     fn prepare_disk_tags_for_write(&mut self) -> TiffResult<(BTreeMap<u16, TagValue>, Vec<StrileArrayLocation>)> {
+        let reg = self.active_registry();
         let mut owned: BTreeMap<u16, TagValue> = BTreeMap::new();
         for (&tag, val) in &self.current_dir.tags {
             if let Ok(tag16) = u16::try_from(tag) {
-                owned.insert(tag16, val.clone());
+                owned.insert(tag16, coerce_tag_for_registry(reg, tag, val.clone()));
             }
         }
         let mut preserved = Vec::new();
@@ -2884,6 +2907,7 @@ impl TiffDocument {
         self.current_dir.strile_dirty = false;
         self.current_dir.defer_strile_writing = false;
         self.record_deferred_patches(written.ifd_offset, None, &written.deferred_strile_patches);
+        let _ = self.io.seek_end()?;
         Ok(written)
     }
 
@@ -2953,6 +2977,7 @@ impl TiffDocument {
             Some(old_off),
             &written.deferred_strile_patches,
         );
+        let _ = self.io.seek_end()?;
         Ok(written)
     }
 
@@ -2978,6 +3003,7 @@ impl TiffDocument {
                 DIR_MODULE,
             )?;
             ifd::patch_next_ifd_pointer(&mut *self.io, &self.header, slot_off, written.ifd_offset)?;
+            let _ = self.io.seek_end()?;
             Ok(written)
         })();
         let written = match step_res {
@@ -3144,11 +3170,13 @@ impl TiffDocument {
         let entry_offset = raw_entry.inline_slot_offset - if is_big { 12 } else { 8 };
         let inline_limit = if is_big { 8 } else { 4 };
 
+        let val_for_disk = coerce_tag_for_registry(self.active_registry(), tag, val.clone());
+
         // Preserve existing strile type when values fit in the existing element width.
         let disk_val = match (
             is_strile_tag(tag16),
             raw_entry.field_type,
-            tag_value_to_u64_vec(&val),
+            tag_value_to_u64_vec(&val_for_disk),
         ) {
             (true, TiffDataType::Short, Some(vals))
                 if vals.iter().all(|&v| v <= u64::from(u16::MAX)) =>
@@ -3163,7 +3191,7 @@ impl TiffDocument {
             (true, TiffDataType::Long8, Some(vals)) if is_big => {
                 Cow::Owned(TagValue::Long8(vals))
             }
-            _ => ifd::normalize_value_for_disk(tag16, &val, is_big)?,
+            _ => ifd::normalize_value_for_disk(tag16, &val_for_disk, is_big)?,
         };
 
         let encoded =
@@ -3280,6 +3308,7 @@ impl TiffDocument {
         self.current_dir.dirty = false;
         self.current_dir.non_strile_dirty = false;
         self.current_dir.strile_dirty = false;
+        let _ = self.io.seek_end()?;
         Ok(())
     }
 
@@ -3308,6 +3337,7 @@ impl TiffDocument {
         if target_idx == 0 {
             self.header.first_dir_offset = info.next_ifd_offset;
         }
+        let _ = self.io.seek_end()?;
 
         self.deferred_patches_by_dir.remove(&target_off);
         self.forced_strile_slots.remove(&target_off);
@@ -3334,7 +3364,9 @@ impl TiffDocument {
         if self.current_dir.dirty && !self.current_dir.is_custom_directory {
             self.write_directory()?;
         }
-        self.io.flush()
+        self.io.flush()?;
+        let _ = self.io.seek_end()?;
+        Ok(())
     }
 
     /// Enables deferred strile array placeholder writing for the current directory
@@ -3510,6 +3542,7 @@ impl TiffDocument {
         self.current_dir.dirty = false;
         self.current_dir.non_strile_dirty = false;
         self.current_dir.strile_dirty = false;
+        let _ = self.io.seek_end()?;
         Ok(())
     }
 
@@ -3595,21 +3628,7 @@ impl TiffDocument {
         Ok(offset)
     }
 
-    /// Updates strip or tile `index` `(offset, byte_count)` in O(1), loading any existing lazy
-    /// strile arrays first (propagating load errors rather than zeroing) or initializing/growing
-    /// tracked vectors to `n_striles.max(index + 1)` via [`AllocTracker::try_reserve_vec`].
-    pub fn set_strile(
-        &mut self,
-        index: usize,
-        offset: u64,
-        byte_count: u64,
-        n_striles: usize,
-    ) -> TiffResult<()> {
-        let Some(min_len) = index.checked_add(1) else {
-            return Err(TiffError::integer_overflow(DIR_MODULE));
-        };
-        let target_len = n_striles.max(min_len);
-
+    fn load_and_grow_striles(&mut self, target_len: usize) -> TiffResult<(bool, bool)> {
         load_lazy_strile_if_needed(
             &mut self.current_dir.strip_offsets,
             &mut self.current_dir.strip_offsets_tracked,
@@ -3627,23 +3646,69 @@ impl TiffDocument {
             &mut self.tracker,
         )?;
 
-        let offs = ensure_strile_capacity(
+        let offs_grown = self
+            .current_dir
+            .strip_offsets
+            .as_ref()
+            .is_none_or(|v| v.len() < target_len);
+        let cnts_grown = self
+            .current_dir
+            .strip_byte_counts
+            .as_ref()
+            .is_none_or(|v| v.len() < target_len);
+
+        let _ = ensure_strile_capacity(
             &mut self.current_dir.strip_offsets,
             &mut self.current_dir.strip_offsets_tracked,
             &mut self.current_dir.strile_offsets_loc,
             target_len,
             &mut self.tracker,
         )?;
-        let cnts = ensure_strile_capacity(
+        let _ = ensure_strile_capacity(
             &mut self.current_dir.strip_byte_counts,
             &mut self.current_dir.strip_byte_counts_tracked,
             &mut self.current_dir.strile_bytecounts_loc,
             target_len,
             &mut self.tracker,
         )?;
+        Ok((offs_grown, cnts_grown))
+    }
 
-        offs[index] = offset;
-        cnts[index] = byte_count;
+    /// Ensures strip or tile offset and byte-count arrays are loaded and at least `n_striles`
+    /// entries long, zero-extending and marking strile arrays dirty if grown.
+    pub fn ensure_strile_count(&mut self, n_striles: usize) -> TiffResult<()> {
+        self.require_writable()?;
+        let (offs_grown, cnts_grown) = self.load_and_grow_striles(n_striles)?;
+        if offs_grown || cnts_grown {
+            self.current_dir.is_strip_chopped = false;
+            self.current_dir.dirty = true;
+            self.current_dir.strile_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Updates strip or tile `index` `(offset, byte_count)` in O(1), loading any existing lazy
+    /// strile arrays first (propagating load errors rather than zeroing) or initializing/growing
+    /// tracked vectors to `n_striles.max(index + 1)` via [`AllocTracker::try_reserve_vec`].
+    pub fn set_strile(
+        &mut self,
+        index: usize,
+        offset: u64,
+        byte_count: u64,
+        n_striles: usize,
+    ) -> TiffResult<()> {
+        let Some(min_len) = index.checked_add(1) else {
+            return Err(TiffError::integer_overflow(DIR_MODULE));
+        };
+        let target_len = n_striles.max(min_len);
+        self.load_and_grow_striles(target_len)?;
+
+        if let Some(offs) = self.current_dir.strip_offsets.as_mut() {
+            offs[index] = offset;
+        }
+        if let Some(cnts) = self.current_dir.strip_byte_counts.as_mut() {
+            cnts[index] = byte_count;
+        }
         self.current_dir.is_strip_chopped = false;
         self.current_dir.dirty = true;
         self.current_dir.strile_dirty = true;
@@ -3667,10 +3732,9 @@ impl TiffDocument {
         self.append_data(data)
     }
 
-    /// Releases codec state, tracked tag/strile allocations, and all cached fields in the
-    /// current directory (`TIFFFreeDirectory`), leaving registered field descriptors intact.
+    /// Releases tracked tag/strile allocations and all cached fields in the current directory
+    /// (`TIFFFreeDirectory`), leaving codec state and registered field descriptors intact.
     pub fn free_directory(&mut self) {
-        self.codec_hooks.cleanup();
         self.current_dir.clear_tracked(&mut self.tracker);
         self.encode_dirty = false;
     }
@@ -3681,12 +3745,9 @@ impl TiffDocument {
         let geom = self.geometry()?;
         let is_tiled = self.is_tiled();
         let is_unspecified = geom.length == 0
-            && if is_tiled {
-                self.current_dir.tags.contains_key(&TIFFTAG_TILEWIDTH)
-                    || self.current_dir.tags.contains_key(&TIFFTAG_TILELENGTH)
-            } else {
-                self.current_dir.tags.contains_key(&TIFFTAG_ROWSPERSTRIP)
-            };
+            && is_tiled
+            && (self.current_dir.tags.contains_key(&TIFFTAG_TILEWIDTH)
+                || self.current_dir.tags.contains_key(&TIFFTAG_TILELENGTH));
         let n_striles_u32 = if is_unspecified {
             u32::from(geom.samples_per_pixel)
         } else if is_tiled {

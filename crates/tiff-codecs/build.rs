@@ -45,10 +45,34 @@ fn main() {
     println!("cargo:rerun-if-env-changed=AR");
     println!("cargo:rerun-if-env-changed=CFLAGS");
 
-    let cc = env::var("LIBTIFF_RS_CC")
-        .or_else(|_| env::var("CC"))
-        .unwrap_or_else(|_| "clang".to_string());
-    let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());
+    let target = env::var("TARGET").unwrap_or_default();
+    let target_u = target.replace(['-', '.'], "_");
+    let target_upper = target_u.to_ascii_uppercase();
+    if !target.is_empty() {
+        for prefix in ["CC", "AR", "CFLAGS"] {
+            println!("cargo:rerun-if-env-changed={prefix}_{target_u}");
+            println!("cargo:rerun-if-env-changed={prefix}_{target_upper}");
+            println!("cargo:rerun-if-env-changed={prefix}_{target}");
+        }
+    }
+
+    let env_for_target = |prefix: &str| -> Option<String> {
+        if target.is_empty() {
+            return None;
+        }
+        env::var(format!("{prefix}_{target_u}"))
+            .or_else(|_| env::var(format!("{prefix}_{target_upper}")))
+            .or_else(|_| env::var(format!("{prefix}_{target}")))
+            .ok()
+    };
+
+    let cc = env_for_target("CC")
+        .or_else(|| env::var("LIBTIFF_RS_CC").ok())
+        .or_else(|| env::var("CC").ok())
+        .unwrap_or_else(|| "clang".to_string());
+    let ar = env_for_target("AR")
+        .or_else(|| env::var("AR").ok())
+        .unwrap_or_else(|| "ar".to_string());
     let c_coverage = env::var("LIBTIFF_RS_C_COVERAGE").ok().as_deref() == Some("1");
     let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
 
@@ -75,16 +99,31 @@ fn main() {
             .arg("-fprofile-instr-generate")
             .arg("-fcoverage-mapping");
     } else if profile == "release" {
-        cmd.arg("-O3").arg("-D_FORTIFY_SOURCE=2");
+        cmd.arg("-O3");
     } else {
-        cmd.arg("-O2").arg("-D_FORTIFY_SOURCE=2");
+        cmd.arg("-O2");
     }
 
-    if let Ok(extra_cflags) = env::var("CFLAGS") {
+    let mut has_o0 = false;
+    if let Some(extra_cflags) = env_for_target("CFLAGS").or_else(|| env::var("CFLAGS").ok()) {
         for flag in extra_cflags.split_whitespace() {
+            if flag == "-flto"
+                || flag.starts_with("-flto=")
+                || flag.starts_with("-flto-partition=")
+            {
+                continue;
+            }
+            if flag == "-O0" {
+                has_o0 = true;
+            }
             cmd.arg(flag);
         }
     }
+
+    if !c_coverage && !has_o0 {
+        cmd.arg("-U_FORTIFY_SOURCE").arg("-D_FORTIFY_SOURCE=2");
+    }
+    cmd.arg("-fno-lto");
 
     cmd.arg(&jpeg_bridge_c).arg("-o").arg(&obj_path);
     let status = cmd
