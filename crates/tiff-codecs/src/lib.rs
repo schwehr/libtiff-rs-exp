@@ -27,9 +27,11 @@
 pub mod ccitt;
 pub mod codec;
 pub mod dump;
+pub mod jpeg_codec;
 pub mod logluv;
 pub mod lzw;
 pub mod next;
+pub mod ojpeg_codec;
 pub mod packbits;
 pub mod pipeline;
 pub mod pixarlog;
