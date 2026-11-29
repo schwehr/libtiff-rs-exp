@@ -1874,3 +1874,52 @@ fn test_pixarlog_overflow_flush_errors_ebadf_fd_and_strile_edge_cases() {
         }
     }
 }
+
+#[test]
+fn test_wave7b_io_ffi_coverage() {
+    let _diag_guard = DIAG_HANDLER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+
+    // 1. strip_rows_and_start edge cases (u32::MAX, 0, invalid width=0).
+    let mut geom = ImageGeometry {
+        width: 8,
+        length: 4,
+        rows_per_strip: u32::MAX,
+        ..ImageGeometry::default()
+    };
+    assert_eq!(strip_rows_and_start(&geom, 0).unwrap(), (4, 0));
+    geom.rows_per_strip = 0;
+    assert!(strip_rows_and_start(&geom, 0).is_err());
+    geom.width = 0;
+    assert!(strip_rows_and_start(&geom, 0).is_err());
+
+    // 2. TIFFWriteRawStrip with cc=0 + query_doc_flag under borrowed / None pipe.
+    let tmp = TempFileGuard::new("wave7b_cov");
+    let c_path = tmp.c_path();
+    let mode = CString::new("w").unwrap();
+    // SAFETY: Valid C paths and mode pointers; handle closed below.
+    unsafe {
+        let tif = TIFFOpen(c_path.as_ptr(), mode.as_ptr());
+        assert!(!tif.is_null());
+
+        set_tag(tif, TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8]));
+        set_tag(tif, TIFFTAG_IMAGELENGTH, TagValue::Long(vec![4]));
+        set_tag(tif, TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8]));
+        set_tag(tif, TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![1]));
+
+        let mut dummy = [0_u8; 1];
+        assert_eq!(TIFFWriteRawStrip(tif, 0, dummy.as_mut_ptr().cast(), 0), 0);
+
+        {
+            let _held = (*tif).pipe.borrow_mut();
+            assert_eq!(TIFFIsTiled(tif), 0);
+        }
+        let saved = (*tif).pipe.borrow_mut().take();
+        assert_eq!(TIFFIsTiled(tif), 0);
+        *(*tif).pipe.borrow_mut() = saved;
+
+        TIFFClose(tif);
+    }
+}
+

@@ -129,6 +129,7 @@ fn test_noop_codec_hooks_context_and_factory() {
     let mut snap = CodecDirSnapshot::default();
     let mut noop_ctx = NoopCodecIoContext::new();
     let mut buf = [0_u8; 4];
+    assert_eq!(noop_ctx.strile_count(), 0);
     assert!(noop_ctx.read_raw_at(0, &mut buf).is_err());
     assert!(noop_ctx.strile_offset(0).is_err());
     assert!(noop_ctx.strile_byte_count(0).is_err());

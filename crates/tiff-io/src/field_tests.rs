@@ -1357,4 +1357,31 @@ fn test_format_directory_fields_write_error_propagation() {
         }
     }
     assert!(succeeded);
+
+    // Built-in non-anonymous JPEGTables is omitted from generic tag dump (printed by JpegCodec::print_dir),
+    // while anonymous tag 347 on non-JPEG IFDs formats inline.
+    let std_reg = FieldRegistry::standard();
+    let jt_desc = std_reg.field_with_tag(tags::TIFFTAG_JPEGTABLES).unwrap().clone();
+    assert!(!jt_desc.is_anonymous);
+    let mut anon_reg = FieldRegistry::core_tiff();
+    let anon_jt = anon_reg.register_anonymous(tags::TIFFTAG_JPEGTABLES, TiffDataType::Undefined);
+    assert!(anon_jt.is_anonymous);
+
+    let mut out_builtin_jt = String::new();
+    format_directory_fields(
+        &mut out_builtin_jt,
+        [(&jt_desc, &TagValue::Undefined(vec![0xff, 0xd8]))],
+        0,
+    )
+    .unwrap();
+    assert!(!out_builtin_jt.contains("JPEGTables:"));
+
+    let mut out_anon_jt = String::new();
+    format_directory_fields(
+        &mut out_anon_jt,
+        [(anon_jt, &TagValue::Undefined(vec![0xff, 0xd8]))],
+        0,
+    )
+    .unwrap();
+    assert!(out_anon_jt.contains("Tag 347: 0xff,0xd8"));
 }

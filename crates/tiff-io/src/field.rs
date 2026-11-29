@@ -1390,6 +1390,17 @@ fn codec_descriptors_by_tags(tags_list: &[u32]) -> Vec<FieldDescriptor> {
     out
 }
 
+/// Returns `true` when `tag` belongs to the built-in LibTIFF core baseline field table (`CORE_TIFF_SPECS`).
+pub fn is_known_core_tag(tag: u32) -> bool {
+    CORE_TIFF_SPECS.iter().any(|spec| spec.tag == tag)
+}
+
+/// Returns `true` when `tag` belongs to the built-in compression codec or pseudo tag table
+/// (`CODEC_AND_PSEUDO_SPECS`).
+pub fn is_known_codec_or_pseudo_tag(tag: u32) -> bool {
+    CODEC_AND_PSEUDO_SPECS.iter().any(|spec| spec.tag == tag)
+}
+
 /// Returns the 153 built-in LibTIFF 4.7.2 `tiffFields` descriptors.
 pub fn core_tiff_fields() -> Vec<FieldDescriptor> {
     cached_core_tiff_arc().as_ref().clone()
@@ -2160,6 +2171,11 @@ fn format_directory_fields_slice(
             }
             tags::TIFFTAG_JPEGDCTABLES | tags::TIFFTAG_JPEGACTABLES => {
                 if flags & (TIFFPRINT_JPEGACTABLES as u32) != 0 {
+                    format_named_inline(out, &desc.name, val)?;
+                }
+            }
+            tags::TIFFTAG_JPEGTABLES => {
+                if desc.is_anonymous {
                     format_named_inline(out, &desc.name, val)?;
                 }
             }

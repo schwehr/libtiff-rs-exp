@@ -126,6 +126,10 @@ impl CodecIoContext for BufCodecIo {
         Ok(self.strip0.0)
     }
 
+    fn strile_count(&self) -> u64 {
+        1
+    }
+
     fn strile_byte_count(&mut self, _index: u64) -> TiffResult<u64> {
         Ok(self.strip0.1)
     }
@@ -1278,6 +1282,9 @@ fn test_ojpeg_region_completion() {
         fn read_raw_at(&mut self, _offset: u64, _buf: &mut [u8]) -> TiffResult<usize> {
             Err(TiffError::from(std::io::Error::other("io fail")))
         }
+        fn strile_count(&self) -> u64 {
+            1
+        }
         fn strile_offset(&mut self, _index: u64) -> TiffResult<u64> {
             Ok(8)
         }
@@ -1646,6 +1653,9 @@ fn test_ojpeg_wave4d_edge_cases_and_r_plus() {
         .unwrap();
     struct HugeHuffIo(AllocTracker);
     impl CodecIoContext for HugeHuffIo {
+        fn strile_count(&self) -> u64 {
+            1
+        }
         fn read_raw_at(&mut self, offset: u64, buf: &mut [u8]) -> TiffResult<usize> {
             if offset == u64::MAX - 8 {
                 buf.fill(0);

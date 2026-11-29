@@ -645,10 +645,10 @@ impl ImageGeometry {
         let (new_rps_u64, new_strip_bytes) = if strip_offsets.len() == 1 {
             let (new_rps, new_bytes) =
                 chop_chunk_size(STRIPCHOP_DEFAULT_SIZE, rows_unit, row_unit_bytes);
-            if new_rps == 0
-                || new_rps >= u64::from(self.length)
-                || strip_byte_counts[0] <= new_bytes
-            {
+            let omits_or_exceeds_rps = new_rps < u64::from(self.rows_per_strip);
+            let oversized_single_strip =
+                new_rps < u64::from(self.length) && strip_byte_counts[0] > new_bytes;
+            if new_rps == 0 || (!omits_or_exceeds_rps && !oversized_single_strip) {
                 return Ok(None);
             }
             (new_rps, new_bytes)

@@ -1063,9 +1063,41 @@ struct DirCodecIoContext<'a> {
     tracker: &'a mut AllocTracker,
 }
 
+fn max_color_channels(photometric: u16) -> u16 {
+    use tiff_core::tags::{
+        PHOTOMETRIC_CIELAB, PHOTOMETRIC_ICCLAB, PHOTOMETRIC_ITULAB, PHOTOMETRIC_LOGLUV,
+        PHOTOMETRIC_MASK, PHOTOMETRIC_MINISWHITE, PHOTOMETRIC_SEPARATED,
+    };
+    match photometric {
+        PHOTOMETRIC_PALETTE | PHOTOMETRIC_MINISWHITE | PHOTOMETRIC_MINISBLACK => 1,
+        PHOTOMETRIC_RGB
+        | PHOTOMETRIC_YCBCR
+        | PHOTOMETRIC_CIELAB
+        | PHOTOMETRIC_LOGLUV
+        | PHOTOMETRIC_ITULAB
+        | PHOTOMETRIC_ICCLAB => 3,
+        PHOTOMETRIC_SEPARATED | PHOTOMETRIC_MASK => 4,
+        _ => 0,
+    }
+}
+
 impl CodecIoContext for DirCodecIoContext<'_> {
     fn read_raw_at(&mut self, offset: u64, buf: &mut [u8]) -> TiffResult<usize> {
         self.io.read_at(offset, buf)
+    }
+
+    fn strile_count(&self) -> u64 {
+        if let Some(offs) = self.dir.strip_offsets.as_deref() {
+            offs.len() as u64
+        } else if let Some(loc) = self.dir.strile_offsets_loc.as_ref() {
+            loc.count
+        } else if let Some(cnts) = self.dir.strip_byte_counts.as_deref() {
+            cnts.len() as u64
+        } else if let Some(loc) = self.dir.strile_bytecounts_loc.as_ref() {
+            loc.count
+        } else {
+            0
+        }
     }
 
     fn strile_offset(&mut self, index: u64) -> TiffResult<u64> {
@@ -2067,6 +2099,48 @@ impl TiffDocument {
         }
     }
 
+    fn normalize_post_read_extra_samples(&mut self, dir: &mut TiffDirectory) -> TiffResult<()> {
+        let photometric = dir.first_u16(
+            TIFFTAG_PHOTOMETRIC,
+            tiff_core::tags::PHOTOMETRIC_MINISWHITE,
+        );
+        let color_channels = usize::from(max_color_channels(photometric));
+        if color_channels == 0 {
+            return Ok(());
+        }
+        let spp = usize::from(dir.first_u16(TIFFTAG_SAMPLESPERPIXEL, 1));
+        let existing_len = match dir.tags.get(&TIFFTAG_EXTRASAMPLES) {
+            Some(TagValue::Short(v)) => v.len(),
+            _ => 0,
+        };
+        if spp.saturating_sub(existing_len) <= color_channels {
+            return Ok(());
+        }
+        self.diag.emit(&Diagnostic::warning(
+            "TIFFReadDirectory",
+            "Sum of Photometric type-related color channels and ExtraSamples doesn't match SamplesPerPixel. Defining non-color channels as ExtraSamples.",
+            Vec::new(),
+        ));
+        let new_extra_len = spp - color_channels;
+        let mut new_vals = Vec::new();
+        let new_tracked =
+            self.tracker
+                .try_reserve_vec(&mut new_vals, new_extra_len, "TIFFReadDirectory")?;
+        if let Some(TagValue::Short(old_vec)) = dir.tags.get(&TIFFTAG_EXTRASAMPLES) {
+            new_vals.extend_from_slice(&old_vec[..old_vec.len().min(new_extra_len)]);
+        }
+        new_vals.resize(new_extra_len, tiff_core::tags::EXTRASAMPLE_UNSPECIFIED);
+        if let Some(TagValue::Short(old)) =
+            dir.tags.insert(TIFFTAG_EXTRASAMPLES, TagValue::Short(new_vals))
+        {
+            let freed = (old.capacity() * std::mem::size_of::<u16>()).min(dir.tracked_bytes);
+            dir.tracked_bytes -= freed;
+            self.tracker.record_free(freed);
+        }
+        dir.tracked_bytes += new_tracked;
+        Ok(())
+    }
+
     fn validate_post_read_image_dir(&mut self, dir: &mut TiffDirectory) -> TiffResult<()> {
         let is_deferred_placeholder = dir
             .strile_offsets_loc
@@ -2197,6 +2271,12 @@ impl TiffDocument {
         if let (Some(offs), Some(cnts)) =
             (dir.strip_offsets.as_deref(), dir.strip_byte_counts.as_deref())
         {
+            if cnts.len() == 1
+                && cnts[0] == 0
+                && self.identity.mode.access != OpenAccess::Read
+            {
+                return;
+            }
             if let Ok(Some(chopped)) = geom.chopped_strip_layout(
                 offs,
                 cnts,
@@ -2225,6 +2305,9 @@ impl TiffDocument {
             let Ok(c0) = cnt_loc.read_element_at(0, &mut *self.io, self.header.endian) else {
                 return;
             };
+            if c0 == 0 && self.identity.mode.access != OpenAccess::Read {
+                return;
+            }
             if let Ok(Some(chopped)) = geom.chopped_strip_layout(
                 &[o0],
                 &[c0],
@@ -2299,6 +2382,12 @@ impl TiffDocument {
             is_custom,
             &mut self.tracker,
         );
+        if !is_custom && !dir.tags.contains_key(&TIFFTAG_PLANARCONFIG) {
+            dir.tags.insert(
+                TIFFTAG_PLANARCONFIG,
+                TagValue::Short(vec![PLANARCONFIG_CONTIG]),
+            );
+        }
 
         let scheme = dir.first_u16(TIFFTAG_COMPRESSION, COMPRESSION_NONE);
         let mut new_hooks = make_codec_hooks(self.codec_factory.as_ref(), scheme, &self.options);
@@ -2310,6 +2399,7 @@ impl TiffDocument {
         let init_res: TiffResult<()> = (|| {
             if !is_custom {
                 self.validate_post_read_image_dir(&mut dir)?;
+                self.normalize_post_read_extra_samples(&mut dir)?;
                 if new_hooks.can_decode() {
                     let snap_before = dir.codec_snapshot_with_upsampled(
                         self.header.endian.is_big_endian(),
@@ -2917,6 +3007,10 @@ impl TiffDocument {
         }
         let old_off = self.current_dir_offset;
         let (pos, incoming_ptr) = self.find_incoming_ptr_for_offset(old_off)?;
+        // Peek the live on-disk next-IFD link so sibling handles appending overviews
+        // in `r+` update mode are never severed by stale cached metadata.
+        let on_disk_next =
+            ifd::peek_ifd_header(&mut *self.io, &self.header, old_off)?.next_ifd_offset;
 
         let (owned, preserved) = self.prepare_disk_tags_for_write()?;
         let inputs = Self::build_disk_inputs(&owned, &preserved);
@@ -2937,7 +3031,7 @@ impl TiffDocument {
             &self.header,
             eof_off,
             &inputs,
-            self.current_next_dir_offset,
+            on_disk_next,
             self.current_dir.defer_strile_writing,
             in_place_opts,
             &mut self.tracker,
@@ -2965,6 +3059,7 @@ impl TiffDocument {
         }
 
         self.current_dir_offset = written.ifd_offset;
+        self.current_next_dir_offset = on_disk_next;
         self.write_offset = self.write_offset.max(written.end_offset);
         self.current_dir.on_disk_entry_capacity = Some(written.entry_count);
         self.current_dir.on_disk_slots = written.entry_slots.clone();
@@ -3361,11 +3456,72 @@ impl TiffDocument {
         if !self.identity.mode.access.allows_write() {
             return Ok(());
         }
-        if self.current_dir.dirty && !self.current_dir.is_custom_directory {
-            self.write_directory()?;
+        if !self.current_dir.is_custom_directory {
+            let has_dirty = self.current_dir.dirty
+                || self.current_dir.strile_dirty
+                || self.current_dir.non_strile_dirty;
+            if has_dirty {
+                if self.identity.mode.access == OpenAccess::ReadWrite
+                    && self.current_dir_offset != 0
+                    && matches!(self.dir_kind, DirKind::Main(_))
+                    && self.current_dir.strile_dirty
+                    && !self.current_dir.non_strile_dirty
+                    && self.force_strile_array_writing().is_ok()
+                {
+                    self.io.flush()?;
+                    let _ = self.io.seek_end()?;
+                    return Ok(());
+                }
+                if self.current_dir_offset == 0 {
+                    self.checkpoint_directory()?;
+                } else {
+                    self.rewrite_directory()?;
+                }
+            }
         }
         self.io.flush()?;
         let _ = self.io.seek_end()?;
+        Ok(())
+    }
+
+    fn rewrite_dirty_strile_fields(&mut self) -> TiffResult<()> {
+        load_lazy_strile_if_needed(
+            &mut self.current_dir.strip_offsets,
+            &mut self.current_dir.strip_offsets_tracked,
+            &self.current_dir.strile_offsets_loc,
+            &mut *self.io,
+            self.header.endian,
+            &mut self.tracker,
+        )?;
+        load_lazy_strile_if_needed(
+            &mut self.current_dir.strip_byte_counts,
+            &mut self.current_dir.strip_byte_counts_tracked,
+            &self.current_dir.strile_bytecounts_loc,
+            &mut *self.io,
+            self.header.endian,
+            &mut self.tracker,
+        )?;
+        let (off_tag, cnt_tag) = if self.current_dir.is_tiled {
+            (TIFFTAG_TILEOFFSETS, TIFFTAG_TILEBYTECOUNTS)
+        } else {
+            (TIFFTAG_STRIPOFFSETS, TIFFTAG_STRIPBYTECOUNTS)
+        };
+        let Some(off_val) = self.get_field(off_tag).map(Cow::into_owned) else {
+            return Err(TiffError::InvalidIfd(
+                "Could not locate strile offsets field for flush".into(),
+            ));
+        };
+        let Some(cnt_val) = self.get_field(cnt_tag).map(Cow::into_owned) else {
+            return Err(TiffError::InvalidIfd(
+                "Could not locate strile byte counts field for flush".into(),
+            ));
+        };
+        self.rewrite_field(off_tag, off_val)?;
+        if let Err(err) = self.rewrite_field(cnt_tag, cnt_val) {
+            self.current_dir.dirty = true;
+            self.current_dir.strile_dirty = true;
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -3428,6 +3584,13 @@ impl TiffDocument {
                     }
                 }
                 (out, false)
+            } else if self.current_dir.strile_dirty {
+                if self.current_dir.non_strile_dirty {
+                    return Err(TiffError::InvalidIfd(
+                        "Directory has changes other than the strile arrays. TIFFRewriteDirectory() should be called instead".into(),
+                    ));
+                }
+                return self.rewrite_dirty_strile_fields();
             } else {
                 return Err(TiffError::InvalidIfd(
                     "Function not called together with TIFFDeferStrileArrayWriting()".into(),

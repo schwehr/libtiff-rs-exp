@@ -2745,3 +2745,83 @@ fn test_wave6d1_tag_coverage_edges() {
         assert_eq!(TIFFSetField(w8, 65426, u64::MAX), 1);
     }
 }
+
+#[test]
+fn test_anonymous_builtin_codec_tags_never_dispatch_as_c32_arrays() {
+    // ClassicTIFF LE IFD with Compression=1 (NONE) plus anonymous codec tags 317 (Predictor),
+    // 292 (Group3Options), and 347 (JPEGTables), plus an unused core tag in EXIF directory.
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"II*\0");
+    raw.extend_from_slice(&8_u32.to_le_bytes());
+    let push_entry = |buf: &mut Vec<u8>, tag: u16, ty: u16, cnt: u32, val: u32| {
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&cnt.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    };
+    raw.extend_from_slice(&9_u16.to_le_bytes());
+    let data_base = 8_u32 + 2 + 9 * 12 + 4;
+    let strip_off = data_base;
+    let jtables_off = data_base + 8;
+    let exif_off = jtables_off + 4;
+    push_entry(&mut raw, 256, 4, 1, 8); // ImageWidth
+    push_entry(&mut raw, 257, 4, 1, 8); // ImageLength
+    push_entry(&mut raw, 259, 3, 1, 1); // Compression = NONE
+    push_entry(&mut raw, 273, 4, 1, strip_off); // StripOffsets
+    push_entry(&mut raw, 279, 4, 1, 8); // StripByteCounts
+    push_entry(&mut raw, 292, 4, 1, 1); // Group3Options (anonymous under NONE)
+    push_entry(&mut raw, 317, 3, 1, 2); // Predictor (anonymous under NONE)
+    push_entry(&mut raw, 347, 7, 4, jtables_off); // JPEGTables (anonymous under NONE)
+    push_entry(&mut raw, 34665, 13, 1, exif_off); // ExifIFD
+    raw.extend_from_slice(&0_u32.to_le_bytes());
+    raw.extend_from_slice(&[0_u8; 8]); // dummy strip bytes
+    raw.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xD9]);
+    // Minimal EXIF IFD containing core tag 256 (ImageWidth = 8) anonymously.
+    raw.extend_from_slice(&1_u16.to_le_bytes());
+    push_entry(&mut raw, 256, 4, 1, 8);
+    raw.extend_from_slice(&0_u32.to_le_bytes());
+
+    let h = HandleBox::open_mem(raw, "r");
+    let tif = h.as_ptr();
+    // SAFETY: `tif` is a live open handle with single-arg stack buffers matching C callers.
+    unsafe {
+        let mut pred_get = 0x5A5A_u16;
+        assert_eq!(libtiff_rs_vget_field_precheck(tif, TIFFTAG_PREDICTOR), 0);
+        assert_eq!(TIFFGetField(tif, TIFFTAG_PREDICTOR, &mut pred_get), 0);
+        assert_eq!(pred_get, 0x5A5A);
+
+        let mut direct_res = LibtiffRsArgValue::default();
+        assert_eq!(libtiff_rs_exec_get_field(tif, TIFFTAG_PREDICTOR, 0, &mut direct_res), 0);
+
+        let mut pred_def = 0x5A5A_u16;
+        assert_eq!(TIFFGetFieldDefaulted(tif, TIFFTAG_PREDICTOR, &mut pred_def), 0);
+        assert_eq!(pred_def, 0);
+
+        let mut g3 = 0xDEAD_BEEF_u32;
+        assert_eq!(
+            TIFFGetField(tif, tiff_core::tags::TIFFTAG_GROUP3OPTIONS, &mut g3),
+            0
+        );
+        assert_eq!(g3, 0xDEAD_BEEF);
+
+        let mut jt_cnt = 123_u32;
+        let mut jt_ptr = null::<u8>();
+        assert_eq!(TIFFGetField(tif, TIFFTAG_JPEGTABLES, &mut jt_cnt, &mut jt_ptr), 0);
+
+        assert_eq!(TIFFSetField(tif, TIFFTAG_PREDICTOR, 2_i32), 0);
+        let mut plan = LibtiffRsFieldPlan::default();
+        assert_eq!(libtiff_rs_plan_set_field(tif, TIFFTAG_PREDICTOR, &mut plan), 0);
+
+        // Metadata inspection via `TIFFFindField` still succeeds while `classify_descriptor` refuses C32 dispatch.
+        let anon_pred = lookup_descriptor(&*tif, tif, TIFFTAG_PREDICTOR, TiffDataType::Notype)
+            .expect("anonymous Predictor descriptor present for tag-list queries");
+        assert!(anon_pred.is_anonymous);
+        assert!(classify_descriptor(&*tif, TIFFTAG_PREDICTOR, &anon_pred).is_err());
+
+        // EXIF directory with core tag 256 cannot dispatch anonymously either.
+        assert_eq!(crate::dir_ffi::TIFFReadEXIFDirectory(tif, u64::from(exif_off)), 1);
+        let mut exif_w = 99_u32;
+        assert_eq!(TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &mut exif_w), 0);
+        assert_eq!(exif_w, 99);
+    }
+}

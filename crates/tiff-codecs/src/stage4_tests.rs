@@ -2036,4 +2036,86 @@ fn test_stage4_bug_057_058_rplus_and_into_document_regressions() {
             Some(&[LERC_VERSION_2_4 as u32, LERC_ADD_COMPRESSION_ZSTD as u32][..])
         );
     }
+
+    // JPEG COG workflow: explicit JPEGTables + defer striles -> write dir 0 -> write overview dir 1 ->
+    // set_directory(0) (triggers read-mode JpegCodec::fixup_tags with io.strile_count() == 0!) ->
+    // write tile -> force striles -> reopen & decode cleanly.
+    {
+        let cog_src = tmp.path("cog_src_jpeg.tif");
+        let tile_rgb = vec![120_u8; 16 * 16 * 3];
+        let shared_jtables = {
+            let io = FileIo::open_str(&cog_src, "w").unwrap();
+            let mut pipe = TiffPipeline::create(Box::new(io), "w").unwrap();
+            configure_stripped(&mut pipe, 16, 16, 8, 3, PHOTOMETRIC_YCBCR, SAMPLEFORMAT_UINT, COMPRESSION_JPEG, 16);
+            pipe.set_field(TIFFTAG_JPEGCOLORMODE, TagValue::SLong(vec![JPEGCOLORMODE_RGB]))
+                .unwrap();
+            pipe.set_field(TIFFTAG_JPEGQUALITY, TagValue::SLong(vec![85])).unwrap();
+            pipe.write_encoded_strip(0, &tile_rgb).unwrap();
+            pipe.checkpoint_directory().unwrap();
+            pipe.doc()
+                .current_dir()
+                .get_field(TIFFTAG_JPEGTABLES)
+                .unwrap()
+                .as_bytes()
+                .unwrap()
+                .to_vec()
+        };
+
+        let cog_jpg = tmp.path("cog_deferred_jpeg.tif");
+        {
+            let io = FileIo::open_str(&cog_jpg, "w+").unwrap();
+            let mut pipe = TiffPipeline::create(Box::new(io), "w+").unwrap();
+            let set_jpg_tile_tags = |p: &mut TiffPipeline| {
+                p.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![16])).unwrap();
+                p.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![16])).unwrap();
+                p.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8])).unwrap();
+                p.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![3])).unwrap();
+                p.set_field(TIFFTAG_PHOTOMETRIC, TagValue::Short(vec![PHOTOMETRIC_YCBCR]))
+                    .unwrap();
+                p.set_field(TIFFTAG_PLANARCONFIG, TagValue::Short(vec![PLANARCONFIG_CONTIG]))
+                    .unwrap();
+                p.set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![COMPRESSION_JPEG]))
+                    .unwrap();
+                p.set_field(TIFFTAG_TILEWIDTH, TagValue::Long(vec![16])).unwrap();
+                p.set_field(TIFFTAG_TILELENGTH, TagValue::Long(vec![16])).unwrap();
+                p.set_field(TIFFTAG_JPEGCOLORMODE, TagValue::SLong(vec![JPEGCOLORMODE_RGB]))
+                    .unwrap();
+                p.set_field(TIFFTAG_JPEGQUALITY, TagValue::SLong(vec![85])).unwrap();
+                p.set_field(TIFFTAG_JPEGTABLES, TagValue::Undefined(shared_jtables.clone()))
+                    .unwrap();
+            };
+
+            set_jpg_tile_tags(&mut pipe);
+            pipe.defer_strile_array_writing().unwrap();
+            pipe.write_directory().unwrap();
+
+            // Write overview directory #1 while IFD #0 still has deferred zero-count striles.
+            set_jpg_tile_tags(&mut pipe);
+            pipe.defer_strile_array_writing().unwrap();
+            pipe.write_directory().unwrap();
+
+            // Switch back to IFD #0 (reloads with io.strile_count() == 0) then encode tile 0 & force striles.
+            assert!(pipe.set_directory(0).unwrap());
+            pipe.set_field(TIFFTAG_JPEGCOLORMODE, TagValue::SLong(vec![JPEGCOLORMODE_RGB]))
+                .unwrap();
+            pipe.write_encoded_tile(0, &tile_rgb).unwrap();
+            pipe.force_strile_array_writing().unwrap();
+
+            assert!(pipe.set_directory(1).unwrap());
+            pipe.set_field(TIFFTAG_JPEGCOLORMODE, TagValue::SLong(vec![JPEGCOLORMODE_RGB]))
+                .unwrap();
+            pipe.write_encoded_tile(0, &tile_rgb).unwrap();
+            pipe.force_strile_array_writing().unwrap();
+        }
+
+        let mut rp = TiffPipeline::open(Box::new(FileIo::open_str(&cog_jpg, "r").unwrap()), "r").unwrap();
+        assert_eq!(rp.doc_mut().unwrap().number_of_directories().unwrap(), 2);
+        rp.set_field(TIFFTAG_JPEGCOLORMODE, TagValue::SLong(vec![JPEGCOLORMODE_RGB]))
+            .unwrap();
+        let tsz = rp.tile_size64().unwrap() as usize;
+        assert_eq!(tsz, 16 * 16 * 3);
+        let mut tile_got = vec![0_u8; tsz];
+        assert_eq!(rp.read_encoded_tile(0, &mut tile_got).unwrap(), tsz);
+        assert!(tile_got.iter().any(|&b| b != 0));
+    }
 }

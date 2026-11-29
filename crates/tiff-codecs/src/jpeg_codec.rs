@@ -1333,29 +1333,31 @@ impl CompressionCodec for JpegCodec {
 
         let mut tracked_len = 0_usize;
         let mut strip0: Option<Vec<u8>> = None;
-        match (io.strile_offset(0), io.strile_byte_count(0)) {
-            (Ok(off), Ok(cnt)) if off > 0 && cnt > 0 => {
-                let len = usize::try_from(cnt.min(MAX_FIXUP_PROBE_BYTES as u64))
-                    .unwrap_or(MAX_FIXUP_PROBE_BYTES);
-                let mut buf = Vec::new();
-                tracked_len = io.tracker().try_reserve_vec(&mut buf, len, "JPEG")?;
-                buf.resize(len, 0);
-                match io.read_raw_at(off, &mut buf) {
-                    Ok(n) => {
-                        buf.truncate(n);
-                        strip0 = Some(buf);
-                    }
-                    Err(e) => {
-                        drop(buf);
-                        io.tracker().record_free(tracked_len);
-                        return Err(e);
+        if io.strile_count() > 0 {
+            match (io.strile_offset(0), io.strile_byte_count(0)) {
+                (Ok(off), Ok(cnt)) if off > 0 && cnt > 0 => {
+                    let len = usize::try_from(cnt.min(MAX_FIXUP_PROBE_BYTES as u64))
+                        .unwrap_or(MAX_FIXUP_PROBE_BYTES);
+                    let mut buf = Vec::new();
+                    tracked_len = io.tracker().try_reserve_vec(&mut buf, len, "JPEG")?;
+                    buf.resize(len, 0);
+                    match io.read_raw_at(off, &mut buf) {
+                        Ok(n) => {
+                            buf.truncate(n);
+                            strip0 = Some(buf);
+                        }
+                        Err(e) => {
+                            drop(buf);
+                            io.tracker().record_free(tracked_len);
+                            return Err(e);
+                        }
                     }
                 }
+                (Err(TiffError::Unsupported(_)), _) | (_, Err(TiffError::Unsupported(_))) => {}
+                (Err(e), _) => return Err(e),
+                (_, Err(e)) => return Err(e),
+                _ => {}
             }
-            (Err(TiffError::Unsupported(_)), _) | (_, Err(TiffError::Unsupported(_))) => {}
-            (Err(e), _) => return Err(e),
-            (_, Err(e)) => return Err(e),
-            _ => {}
         }
 
         let tables_ref = dir.jpeg_tables.as_deref();

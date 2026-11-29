@@ -451,6 +451,9 @@ pub trait CodecIoContext {
     /// Reads up to `buf.len()` raw bytes starting at byte `offset` from the underlying stream.
     fn read_raw_at(&mut self, offset: u64, buf: &mut [u8]) -> TiffResult<usize>;
 
+    /// Returns the number of configured strip/tile entries (`0` when unset or deferred).
+    fn strile_count(&self) -> u64;
+
     /// Returns the byte offset of strip or tile `index`.
     fn strile_offset(&mut self, index: u64) -> TiffResult<u64>;
 
@@ -487,6 +490,10 @@ impl CodecIoContext for NoopCodecIoContext {
         Err(TiffError::Unsupported(
             "Raw stream read is unavailable in NoopCodecIoContext".into(),
         ))
+    }
+
+    fn strile_count(&self) -> u64 {
+        0
     }
 
     fn strile_offset(&mut self, _index: u64) -> TiffResult<u64> {

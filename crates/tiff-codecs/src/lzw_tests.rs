@@ -484,6 +484,10 @@ impl CodecIoContext for MockLegacyIo {
         Ok(0)
     }
 
+    fn strile_count(&self) -> u64 {
+        1
+    }
+
     fn strile_byte_count(&mut self, _index: u64) -> TiffResult<u64> {
         Ok(self.data.len() as u64)
     }
