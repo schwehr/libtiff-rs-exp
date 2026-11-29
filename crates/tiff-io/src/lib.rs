@@ -45,7 +45,10 @@ pub use codec_hooks::{
     CodecDirSnapshot, CodecFactory, CodecFieldVal, CodecHooks, CodecInfo, CodecIoContext,
     NoopCodecFactory, NoopCodecHooks, NoopCodecIoContext, NotConfiguredCodecHooks,
 };
-pub use directory::{SubIfdWriteState, TiffDirectory, TiffDocument, TIFF_NON_EXISTENT_DIR_NUMBER};
+pub use directory::{
+    DirKind, DocIdentity, DocTagExtender, SubIfdWriteState, TiffDirectory, TiffDocument,
+    TIFF_NON_EXISTENT_DIR_NUMBER,
+};
 pub use field::{
     codec_fields_for_scheme, core_tiff_fields, exif_fields, format_directory_fields,
     geotiff_and_gdal_fields, geotiff_gdal_fields, get_tag_extender, gps_fields,
@@ -56,8 +59,8 @@ pub use field::{
 pub use geometry::{ChoppedStripLayout, ImageGeometry};
 pub use header::{Endian, TiffFormat, TiffHeader};
 pub use ifd::{
-    CycleTracker, DeferredStrilePatch, ParsedIfd, RawIfdEntry, StrileArrayLocation, WrittenIfd,
-    TIFF_MAX_DIR_COUNT,
+    CycleTracker, DeferredStrilePatch, OnDiskSlot, ParsedIfd, RawIfdEntry, StrileArrayLocation,
+    WrittenIfd, CLASSIC_MAX_END, CLASSIC_MAX_OFFSET, TIFF_MAX_DIR_COUNT, TIFF_MAX_IFD_ENTRIES,
 };
 pub use stream::{
     ClientCallbackIo, ClientIoOps, ClosureClientIo, DiagnosticHandler, FdIo, FileIo,

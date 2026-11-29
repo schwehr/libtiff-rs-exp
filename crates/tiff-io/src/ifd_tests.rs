@@ -28,12 +28,13 @@ use std::sync::Arc;
 
 use tiff_core::error::DiagArg;
 use tiff_core::tags::{
-    TIFFTAG_ARTIST, TIFFTAG_EXIFIFD, TIFFTAG_GPSIFD, TIFFTAG_IMAGELENGTH, TIFFTAG_IMAGEWIDTH,
-    TIFFTAG_SOFTWARE, TIFFTAG_STRIPBYTECOUNTS, TIFFTAG_STRIPOFFSETS, TIFFTAG_SUBIFD,
-    TIFFTAG_TILEBYTECOUNTS, TIFFTAG_TILEOFFSETS,
+    TIFFTAG_ARTIST, TIFFTAG_BITSPERSAMPLE, TIFFTAG_EXIFIFD, TIFFTAG_GPSIFD, TIFFTAG_IMAGELENGTH,
+    TIFFTAG_IMAGEWIDTH, TIFFTAG_OSUBFILETYPE, TIFFTAG_SOFTWARE, TIFFTAG_STRIPBYTECOUNTS,
+    TIFFTAG_STRIPOFFSETS, TIFFTAG_SUBIFD, TIFFTAG_TILEBYTECOUNTS, TIFFTAG_TILEOFFSETS,
 };
 
 use super::*;
+use crate::field::{FieldCount, FieldDescriptor, SetGetFieldType, FIELD_IGNORE};
 use crate::stream::{MemoryIo, NoopDiagnosticHandler, VecDiagnosticHandler};
 
 struct CountingIo {
@@ -309,6 +310,7 @@ fn test_lazy_strile_modes_d_and_o_across_short_long_long8() {
         is_inline: true,
         inline_bytes: [10, 0, 20, 0, 30, 0, 0, 0],
         data_offset: 0,
+        is_big_tiff: false,
     };
     assert_eq!(
         inline_short
@@ -334,6 +336,7 @@ fn test_lazy_strile_modes_d_and_o_across_short_long_long8() {
         is_inline: true,
         inline_bytes: [0, 0, 0, 1, 0, 0, 0, 2],
         data_offset: 0,
+        is_big_tiff: false,
     };
     assert_eq!(
         inline_long
@@ -379,6 +382,7 @@ fn test_lazy_strile_modes_d_and_o_across_short_long_long8() {
         is_inline: true,
         inline_bytes: [0; 8],
         data_offset: 0,
+        is_big_tiff: false,
     };
     assert!(bad_type.elem_width().is_err());
     assert!(bad_type.load_all(&mut CountingIo::new(Vec::new()).0, Endian::Little, &mut tracker).is_err());
@@ -391,6 +395,7 @@ fn test_lazy_strile_modes_d_and_o_across_short_long_long8() {
         is_inline: true,
         inline_bytes: [0; 8],
         data_offset: 0,
+        is_big_tiff: false,
     };
     assert_eq!(
         empty_loc
@@ -407,6 +412,7 @@ fn test_lazy_strile_modes_d_and_o_across_short_long_long8() {
         is_inline: true,
         inline_bytes: [0; 8],
         data_offset: 0,
+        is_big_tiff: true,
     };
     assert!(bad_inline.read_element_at(1, &mut cio_o, Endian::Little).is_err());
     assert!(bad_inline
@@ -421,6 +427,7 @@ fn test_lazy_strile_modes_d_and_o_across_short_long_long8() {
         is_inline: false,
         inline_bytes: [0; 8],
         data_offset: 999_999_999,
+        is_big_tiff: false,
     };
     assert!(eof_loc
         .load_all(&mut cio_o, Endian::Little, &mut tracker)
@@ -547,7 +554,7 @@ fn test_read_ifd_bounds_overflow_and_alloc_limits() {
     ));
     assert!(matches!(
         read_ifd(&mut empty_io, &classic, 31, &opts, &mode, &mut reg, &mut tracker, &diag),
-        Err(TiffError::InvalidIfd(_))
+        Err(TiffError::Io { .. })
     ));
     // 0-entry IFD rejected
     assert!(matches!(
@@ -561,37 +568,72 @@ fn test_read_ifd_bounds_overflow_and_alloc_limits() {
     let mut bad_cnt_io = MemoryIo::from_vec(bad_cnt, "badcnt");
     assert!(matches!(
         read_ifd(&mut bad_cnt_io, &classic, 8, &opts, &mode, &mut reg, &mut tracker, &diag),
-        Err(TiffError::InvalidIfd(_))
+        Err(TiffError::Io { .. })
     ));
 
-    // BigTIFF entry_count * 20 integer overflow
+    // BigTIFF entry_count > 4096 triggers sanity check cleanly before count * 20 overflow
     let big = TiffHeader::big_tiff(Endian::Little, 16);
     let mut overflow_raw = vec![0; 32];
     overflow_raw[16..24].copy_from_slice(&(u64::MAX / 4).to_le_bytes());
     let mut overflow_io = MemoryIo::from_vec(overflow_raw, "bigoverflow");
     assert!(matches!(
         read_ifd(&mut overflow_io, &big, 16, &opts, &mode, &mut reg, &mut tracker, &diag),
-        Err(TiffError::IntegerOverflow { .. })
+        Err(TiffError::InvalidIfd(msg)) if msg.contains("Sanity check on directory count failed")
     ));
 
-    // Out-of-line tag payload overflowing u64 or exceeding Classic 4 GiB or EOF
-    let build_single_tag_ifd = |count: u32, offset: u32| -> MemoryIo {
+    // Out-of-line non-critical tag payload EOF / >4GiB warns and ignores; critical strile tag fails.
+    let build_single_tag_ifd = |tag: u16, dtype: u16, count: u32, offset: u32| -> MemoryIo {
         let mut buf = vec![0; 26];
         buf[8..10].copy_from_slice(&1_u16.to_le_bytes());
-        buf[10..12].copy_from_slice(&(TIFFTAG_ARTIST as u16).to_le_bytes());
-        buf[12..14].copy_from_slice(&2_u16.to_le_bytes()); // Ascii
+        buf[10..12].copy_from_slice(&tag.to_le_bytes());
+        buf[12..14].copy_from_slice(&dtype.to_le_bytes());
         buf[14..18].copy_from_slice(&count.to_le_bytes());
         buf[18..22].copy_from_slice(&offset.to_le_bytes());
         MemoryIo::from_vec(buf, "payload_bounds")
     };
-    let mut eof_payload_io = build_single_tag_ifd(20, 100);
+    let warn_diag = VecDiagnosticHandler::new();
+    let mut eof_artist_io = build_single_tag_ifd(TIFFTAG_ARTIST as u16, 2, 20, 100);
+    let artist_eof = read_ifd(
+        &mut eof_artist_io,
+        &classic,
+        8,
+        &opts,
+        &mode,
+        &mut reg,
+        &mut tracker,
+        &warn_diag,
+    )
+    .unwrap();
+    assert!(!artist_eof.values.contains_key(&(TIFFTAG_ARTIST as u16)));
+    assert!(warn_diag
+        .warnings()
+        .iter()
+        .any(|w| w.fmt == "IO error during reading of \"%s\"; tag ignored"));
+
+    let mut classic_4g_artist_io =
+        build_single_tag_ifd(TIFFTAG_ARTIST as u16, 2, 10, u32::MAX - 2);
+    let artist_4g = read_ifd(
+        &mut classic_4g_artist_io,
+        &classic,
+        8,
+        &opts,
+        &mode,
+        &mut reg,
+        &mut tracker,
+        &warn_diag,
+    )
+    .unwrap();
+    assert!(!artist_4g.values.contains_key(&(TIFFTAG_ARTIST as u16)));
+
+    let mut eof_strile_io = build_single_tag_ifd(TIFFTAG_STRIPOFFSETS as u16, 4, 20, 100);
     assert!(matches!(
-        read_ifd(&mut eof_payload_io, &classic, 8, &opts, &mode, &mut reg, &mut tracker, &diag),
-        Err(TiffError::InvalidIfd(_))
+        read_ifd(&mut eof_strile_io, &classic, 8, &opts, &mode, &mut reg, &mut tracker, &diag),
+        Err(TiffError::Io { .. })
     ));
-    let mut classic_4g_io = build_single_tag_ifd(10, u32::MAX - 2);
+    let mut classic_4g_strile_io =
+        build_single_tag_ifd(TIFFTAG_STRIPOFFSETS as u16, 4, 10, u32::MAX - 2);
     assert!(matches!(
-        read_ifd(&mut classic_4g_io, &classic, 8, &opts, &mode, &mut reg, &mut tracker, &diag),
+        read_ifd(&mut classic_4g_strile_io, &classic, 8, &opts, &mode, &mut reg, &mut tracker, &diag),
         Err(TiffError::MaxFileSizeExceeded { .. })
     ));
 
@@ -611,10 +653,11 @@ fn test_read_ifd_bounds_overflow_and_alloc_limits() {
     // AllocTracker single limit & I/O failure cleanup
     let mut good_io = MemoryIo::new("alloc");
     let mut tags = BTreeMap::new();
-    tags.insert(TIFFTAG_ARTIST as u16, TagValue::from_str("0123456789abcdef0123456789"));
+    let long_artist: String = "x".repeat(200);
+    tags.insert(TIFFTAG_ARTIST as u16, TagValue::from_str(&long_artist));
     let written = write_ifd(&mut good_io, &classic, 8, &tags, 0, false, &mut tracker).unwrap();
 
-    // Limit too small for RawIfdEntry vec or raw_table
+    // Limit too small for RawIfdEntry vec (4 * 40 = 160 bytes)
     let mut tiny_tracker = AllocTracker::new(&OpenOptions::new().with_max_single_mem_alloc(8));
     assert!(matches!(
         read_ifd(&mut good_io, &classic, written.ifd_offset, &opts, &mode, &mut reg, &mut tiny_tracker, &diag),
@@ -622,12 +665,13 @@ fn test_read_ifd_bounds_overflow_and_alloc_limits() {
     ));
     assert_eq!(tiny_tracker.current_cumulated(), 0);
 
-    // Limit allows 12-byte table + RawIfdEntry, rejects 27-byte out-of-line Artist string
-    let mut mid_tracker = AllocTracker::new(&OpenOptions::new().with_max_single_mem_alloc(20));
+    // Limit allows RawIfdEntry vec (160B), rejects 201-byte out-of-line Artist string and unwinds cleanly
+    let mut mid_tracker = AllocTracker::new(&OpenOptions::new().with_max_single_mem_alloc(180));
     assert!(matches!(
         read_ifd(&mut good_io, &classic, written.ifd_offset, &opts, &mode, &mut reg, &mut mid_tracker, &diag),
         Err(TiffError::AllocationLimitExceeded { .. })
     ));
+    assert_eq!(mid_tracker.current_cumulated(), 0);
 
     // Injected I/O error when reading raw_table frees tracked bytes cleanly
     let (mut err_io, _, _) = CountingIo::new(good_io.as_slice().to_vec());
@@ -677,7 +721,7 @@ fn test_deferred_strile_write_and_patch_helpers() {
         &mut tracker,
     )
     .unwrap();
-    // 2 elements <= 4 bytes -> inline Short! append_off unchanged; 1 element odd? No, 3 Short elements = 6 bytes -> out of line & padded!
+    // Standard Long bytecounts (> 1 element -> out of line & padded); 1-element Long fits inline!
     append_off = patch_strile_array(
         &mut io,
         &header,
@@ -689,12 +733,12 @@ fn test_deferred_strile_write_and_patch_helpers() {
     .unwrap();
     assert!(append_off.is_multiple_of(2));
 
-    // Inline 2-element Short bytecounts patch (doesn't advance append_off)
+    // Inline 1-element Long bytecounts patch (doesn't advance append_off)
     let inline_end = patch_strile_array(
         &mut io,
         &header,
         cnts_patch,
-        &[100, 150],
+        &[100],
         append_off,
         &mut tracker,
     )
@@ -840,7 +884,7 @@ fn test_cycle_tracker_loop_and_depth_cap() {
     assert_eq!(
         warnings[0].args,
         vec![
-            DiagArg::I32(2),
+            DiagArg::I32(1),
             DiagArg::U32(0),
             DiagArg::U64(8),
             DiagArg::U64(8),
@@ -850,7 +894,7 @@ fn test_cycle_tracker_loop_and_depth_cap() {
     // Depth cap reached (visited.len() == 2 >= max_dir_count 2)
     assert!(matches!(
         tracker.record_visit(2, 128, &diag),
-        Err(TiffError::InvalidIfd(_))
+        Err(TiffError::Diagnostic(_))
     ));
 
     tracker.remove(8);
@@ -954,17 +998,28 @@ fn test_ifd_io_fault_injection_and_boundary_errors() {
         hdr.write_to(&mut base).unwrap();
         let written = write_ifd(&mut base, &hdr, start_off, &tags, 0, true, &mut tracker).unwrap();
 
-        // Sweep write faults across write_ifd (deferred=false vs true) and patch helpers
+        // Sweep write faults across write_ifd and patch helpers, asserting fail & zero tracker leaks.
         let mut non_def = tags.clone();
         non_def.insert(TIFFTAG_STRIPOFFSETS as u16, TagValue::Long(vec![500]));
+        let base_cum = tracker.current_cumulated();
+        let mut saw_write_err = false;
         for fail_idx in 0..=12 {
             let mut fio = FaultIo::from_bytes(base.inner.as_slice());
             fio.reset(None, Some(fail_idx), None);
-            let _ = write_ifd(&mut fio, &hdr, start_off, &non_def, 0, false, &mut tracker);
+            let w_res = write_ifd(&mut fio, &hdr, start_off, &non_def, 0, false, &mut tracker);
+            assert_eq!(tracker.current_cumulated(), base_cum);
+            if fail_idx == 0 {
+                assert!(matches!(w_res, Err(TiffError::Io { .. })));
+                saw_write_err = true;
+            }
 
             fio.reset(None, Some(fail_idx), None);
             let patch = written.deferred_strile_patches[0].clone();
-            let _ = patch_strile_array(&mut fio, &hdr, &patch, &[111, 222, 333], written.end_offset, &mut tracker);
+            let p1 = patch_strile_array(&mut fio, &hdr, &patch, &[111, 222, 333], written.end_offset, &mut tracker);
+            assert_eq!(tracker.current_cumulated(), base_cum);
+            if fail_idx == 0 {
+                assert!(matches!(p1, Err(TiffError::Io { .. })));
+            }
 
             fio.reset(None, Some(fail_idx), None);
             let inline_patch = DeferredStrilePatch {
@@ -973,11 +1028,19 @@ fn test_ifd_io_fault_injection_and_boundary_errors() {
                 data_type: patch.data_type,
                 count: 1,
             };
-            let _ = patch_strile_array(&mut fio, &hdr, &inline_patch, &[777], written.end_offset, &mut tracker);
+            let p2 = patch_strile_array(&mut fio, &hdr, &inline_patch, &[777], written.end_offset, &mut tracker);
+            assert_eq!(tracker.current_cumulated(), base_cum);
+            if fail_idx == 0 {
+                assert!(matches!(p2, Err(TiffError::Io { .. })));
+            }
 
             fio.reset(None, Some(fail_idx), None);
-            let _ = patch_next_ifd_pointer(&mut fio, &hdr, written.next_ifd_ptr_offset, 128);
+            let pn = patch_next_ifd_pointer(&mut fio, &hdr, written.next_ifd_ptr_offset, 128);
+            if fail_idx == 0 {
+                assert!(matches!(pn, Err(TiffError::Io { .. })));
+            }
         }
+        assert!(saw_write_err);
 
         // Now patch strile arrays cleanly for reading
         let end1 = patch_strile_array(
@@ -1018,30 +1081,80 @@ fn test_ifd_io_fault_injection_and_boundary_errors() {
         .unwrap();
         let loc_out = parsed_lazy.strile_offsets_loc.clone().unwrap();
 
-        // Sweep read & size faults across read_ifd, peek_ifd_header, read_element_at, load_all, lookup_with_err
-        for fail_idx in 0..=20 {
+        // Sweep read faults (must fail cleanly at faulted calls with zero leaked bytes) and prove
+        // advisory size() faults do not break read_ifd or load_all.
+        for fail_idx in 0..=10 {
+            let base_before = tracker.current_cumulated();
             let mut fio = FaultIo::from_bytes(&disk_bytes);
             fio.reset(Some(fail_idx), None, None);
-            let _ = read_ifd(&mut fio, &hdr, written.ifd_offset, &opts, &eager_mode, &mut reg, &mut tracker, &diag);
+            let r_res = read_ifd(&mut fio, &hdr, written.ifd_offset, &opts, &eager_mode, &mut reg, &mut tracker, &diag);
+            match r_res {
+                Ok(mut parsed_ok) => {
+                    parsed_ok.release_tracked(&mut tracker);
+                }
+                Err(e) => {
+                    assert!(matches!(e, TiffError::Io { .. }));
+                }
+            }
+            assert_eq!(tracker.current_cumulated(), base_before);
+            if fail_idx == 0 {
+                // First read is IFD entry count: must fail.
+                let mut fio0 = FaultIo::from_bytes(&disk_bytes);
+                fio0.reset(Some(0), None, None);
+                assert!(matches!(
+                    read_ifd(&mut fio0, &hdr, written.ifd_offset, &opts, &eager_mode, &mut reg, &mut tracker, &diag),
+                    Err(TiffError::Io { .. })
+                ));
+                assert_eq!(tracker.current_cumulated(), base_before);
+            }
+
+            // Advisory size() error must NOT fail read_ifd or load_all!
+            fio.reset(None, None, Some(fail_idx));
+            let mut parsed_sz_err = read_ifd(&mut fio, &hdr, written.ifd_offset, &opts, &eager_mode, &mut reg, &mut tracker, &diag).unwrap();
+            parsed_sz_err.release_tracked(&mut tracker);
+            assert_eq!(tracker.current_cumulated(), base_before);
+
+            fio.reset(Some(fail_idx), None, None);
+            let pk = peek_ifd_header(&mut fio, &hdr, written.ifd_offset);
+            if fail_idx <= 1 {
+                assert!(matches!(pk, Err(TiffError::Io { .. })));
+            } else {
+                assert!(pk.is_ok());
+            }
+
+            fio.reset(Some(fail_idx), None, None);
+            let re = loc_out.read_element_at(1, &mut fio, hdr.endian);
+            if fail_idx == 0 {
+                assert!(matches!(re, Err(TiffError::Io { .. })));
+            } else {
+                assert_eq!(re.unwrap(), 2000);
+            }
+
+            fio.reset(Some(fail_idx), None, None);
+            let la = loc_out.load_all(&mut fio, hdr.endian, &mut tracker);
+            if fail_idx == 0 {
+                assert!(matches!(la, Err(TiffError::Io { .. })));
+                assert_eq!(tracker.current_cumulated(), base_before);
+            } else {
+                let loaded = la.unwrap();
+                tracker.record_free(loaded.capacity() * std::mem::size_of::<u64>());
+                assert_eq!(tracker.current_cumulated(), base_before);
+            }
 
             fio.reset(None, None, Some(fail_idx));
-            let _ = read_ifd(&mut fio, &hdr, written.ifd_offset, &opts, &eager_mode, &mut reg, &mut tracker, &diag);
+            let loaded_sz = loc_out.load_all(&mut fio, hdr.endian, &mut tracker).unwrap();
+            tracker.record_free(loaded_sz.capacity() * std::mem::size_of::<u64>());
+            assert_eq!(tracker.current_cumulated(), base_before);
 
             fio.reset(Some(fail_idx), None, None);
-            let _ = peek_ifd_header(&mut fio, &hdr, written.ifd_offset);
-
-            fio.reset(Some(fail_idx), None, None);
-            let _ = loc_out.read_element_at(1, &mut fio, hdr.endian);
-
-            fio.reset(Some(fail_idx), None, None);
-            let _ = loc_out.load_all(&mut fio, hdr.endian, &mut tracker);
-
-            fio.reset(None, None, Some(fail_idx));
-            let _ = loc_out.load_all(&mut fio, hdr.endian, &mut tracker);
-
-            fio.reset(Some(fail_idx), None, None);
-            let _ = parsed_lazy.get_strile_offset_with_err(1, &mut fio, hdr.endian, &mut tracker);
+            let lz = parsed_lazy.get_strile_offset_with_err(1, &mut fio, hdr.endian, &mut tracker);
+            if fail_idx == 0 {
+                assert!(matches!(lz, Err(TiffError::Io { .. })));
+            } else {
+                assert_eq!(lz.unwrap(), 2000);
+            }
         }
+        parsed_lazy.release_tracked(&mut tracker);
     }
 
     // Inline StrileArrayLocation read + fault/decode error + AllocTracker limits
@@ -1053,6 +1166,7 @@ fn test_ifd_io_fault_injection_and_boundary_errors() {
         is_inline: true,
         inline_bytes: [b'a', 0, 0, 0, 0, 0, 0, 0],
         data_offset: 0,
+        is_big_tiff: false,
     };
     let mut mem = MemoryIo::from_vec(vec![0; 64], "mem");
     assert!(bad_loc.read_element_at(0, &mut mem, Endian::Little).is_err());
@@ -1069,6 +1183,7 @@ fn test_ifd_io_fault_injection_and_boundary_errors() {
         is_inline: true,
         inline_bytes: [1, 0, 2, 0, 0, 0, 0, 0],
         data_offset: 0,
+        is_big_tiff: false,
     };
     let out_short_loc = StrileArrayLocation {
         tag: TIFFTAG_STRIPOFFSETS as u16,
@@ -1078,6 +1193,7 @@ fn test_ifd_io_fault_injection_and_boundary_errors() {
         is_inline: false,
         inline_bytes: [0; 8],
         data_offset: 8,
+        is_big_tiff: false,
     };
     let mut tiny_tracker = AllocTracker::new(&OpenOptions {
         max_single_mem_alloc: 4,
@@ -1185,6 +1301,7 @@ fn test_ifd_io_fault_injection_and_boundary_errors() {
         is_inline: false,
         inline_bytes: [0; 8],
         data_offset: u64::MAX - 2,
+        is_big_tiff: true,
     };
     assert!(overflow_loc.read_element_at(u64::MAX / 4, &mut bad_io, Endian::Little).is_err());
     let overflow_loc2 = StrileArrayLocation {
@@ -1271,7 +1388,7 @@ fn test_ifd_io_fault_injection_and_boundary_errors() {
     )
     .is_err());
 
-    // Valid Classic IFD with 1 inline Ascii + 1 out-of-line Long array -> test single=16 and cumulated limits
+    // Valid Classic IFD with 1 inline Ascii + 1 out-of-line Long array -> test cumulated and single limits
     let mut mem_two = MemoryIo::new("two");
     classic.write_to(&mut mem_two).unwrap();
     let mut two_tags = BTreeMap::new();
@@ -1280,10 +1397,9 @@ fn test_ifd_io_fault_injection_and_boundary_errors() {
     write_ifd(&mut mem_two, &classic, 8, &two_tags, 0, false, &mut tracker).unwrap();
     let two_bytes = mem_two.as_slice().to_vec();
 
-    // raw_table = 24B, out-of-line raw = 20B -> single_limit=24 allows raw_table(24)? No, single_limit=24 >= 24;
-    // try cumulated_mem_alloc = 26 -> table(24) passes, inline Software decode_bytes(4) hits 28 > 26!
+    // entries(2*40=80) + TableScratch(28) passes <= 120; out-of-line StripOffsets exceeds 120 -> clean unwind
     let mut t_cum = AllocTracker::new(&OpenOptions {
-        max_cumulated_mem_alloc: 26,
+        max_cumulated_mem_alloc: 120,
         ..OpenOptions::default()
     });
     assert!(matches!(
@@ -1299,14 +1415,15 @@ fn test_ifd_io_fault_injection_and_boundary_errors() {
         ),
         Err(TiffError::AllocationLimitExceeded { .. })
     ));
+    assert_eq!(t_cum.current_cumulated(), 0);
 
-    // Single limit = 24 allows 24B table and 20B? Use single_limit=14 on 1-entry 20B out-of-line tag
+    // Single limit = 120 allows RawIfdEntry vec (40B) and rejects 200B/400B out-of-line StripOffsets array
     let mut mem_one = MemoryIo::new("one");
     classic.write_to(&mut mem_one).unwrap();
-    let one_big = BTreeMap::from([(TIFFTAG_STRIPOFFSETS as u16, TagValue::Long(vec![1, 2, 3, 4, 5]))]);
+    let one_big = BTreeMap::from([(TIFFTAG_STRIPOFFSETS as u16, TagValue::Long(vec![1; 50]))]);
     write_ifd(&mut mem_one, &classic, 8, &one_big, 0, false, &mut tracker).unwrap();
     let mut t_single = AllocTracker::new(&OpenOptions {
-        max_single_mem_alloc: 16,
+        max_single_mem_alloc: 120,
         ..OpenOptions::default()
     });
     assert!(matches!(
@@ -1322,4 +1439,694 @@ fn test_ifd_io_fault_injection_and_boundary_errors() {
         ),
         Err(TiffError::AllocationLimitExceeded { .. })
     ));
+    assert_eq!(t_single.current_cumulated(), 0);
+}
+
+#[test]
+fn test_stage2_ifd_hardening_and_coalesced_reads() {
+    let classic = TiffHeader::classic(Endian::Little, 8);
+    let mut reg = FieldRegistry::core_tiff();
+    let mut tracker = AllocTracker::default();
+    let diag = VecDiagnosticHandler::new();
+
+    // 1. IFD entry count > TIFF_MAX_IFD_ENTRIES (4096) triggers sanity check error.
+    let mut over_4096 = vec![0_u8; 24];
+    over_4096[8..10].copy_from_slice(&4097_u16.to_le_bytes());
+    let mut over_io = MemoryIo::from_vec(over_4096, "over_4096");
+    assert!(matches!(
+        peek_ifd_header(&mut over_io, &classic, 8),
+        Err(TiffError::InvalidIfd(msg)) if msg.contains("Sanity check on directory count failed")
+    ));
+
+    // 2. Unsorted / duplicate tags (<= check), wrong fixed/Spp count, and FIELD_IGNORE handling.
+    reg.merge_descriptors(&[FieldDescriptor {
+        tag: 65111,
+        read_count: FieldCount::Fixed(1),
+        write_count: FieldCount::Fixed(1),
+        field_type: TiffDataType::Short,
+        field_bit: FIELD_IGNORE,
+        ok_to_change: true,
+        pass_count: false,
+        name: Cow::Borrowed("IgnoredTag"),
+        is_anonymous: false,
+        set_get_type: SetGetFieldType::Uint16,
+        sub_fields: None,
+    }]);
+    let mut raw = Vec::new();
+    let mut hdr_io = MemoryIo::new("h");
+    classic.write_to(&mut hdr_io).unwrap();
+    raw.extend_from_slice(hdr_io.as_slice()); // 8
+    raw.extend_from_slice(&5_u16.to_le_bytes()); // count = 5
+    // Entry 0: TIFFTAG_IMAGEWIDTH (256) with wrong count = 2 -> "Incorrect count for \"%s\"; tag ignored"
+    raw.extend_from_slice(&(TIFFTAG_IMAGEWIDTH as u16).to_le_bytes());
+    raw.extend_from_slice(&(TiffDataType::Short.as_u16()).to_le_bytes());
+    raw.extend_from_slice(&2_u32.to_le_bytes());
+    raw.extend_from_slice(&8_u16.to_le_bytes());
+    raw.extend_from_slice(&8_u16.to_le_bytes());
+    // Entry 1: Duplicate/unsorted tag 256 -> "not sorted in ascending order"
+    raw.extend_from_slice(&(TIFFTAG_IMAGEWIDTH as u16).to_le_bytes());
+    raw.extend_from_slice(&(TiffDataType::Short.as_u16()).to_le_bytes());
+    raw.extend_from_slice(&1_u32.to_le_bytes());
+    raw.extend_from_slice(&16_u16.to_le_bytes());
+    raw.extend_from_slice(&0_u16.to_le_bytes());
+    // Entry 2: TIFFTAG_OSUBFILETYPE (FIELD_IGNORE = 0) -> ignored silently
+    raw.extend_from_slice(&(TIFFTAG_OSUBFILETYPE as u16).to_le_bytes());
+    raw.extend_from_slice(&(TiffDataType::Short.as_u16()).to_le_bytes());
+    raw.extend_from_slice(&1_u32.to_le_bytes());
+    raw.extend_from_slice(&1_u16.to_le_bytes());
+    raw.extend_from_slice(&0_u16.to_le_bytes());
+    // Entry 3: TIFFTAG_BITSPERSAMPLE (258) with count=1 -> allowed even when Fixed(1)/Spp
+    raw.extend_from_slice(&(TIFFTAG_BITSPERSAMPLE as u16).to_le_bytes());
+    raw.extend_from_slice(&(TiffDataType::Short.as_u16()).to_le_bytes());
+    raw.extend_from_slice(&1_u32.to_le_bytes());
+    raw.extend_from_slice(&8_u16.to_le_bytes());
+    raw.extend_from_slice(&0_u16.to_le_bytes());
+    // Entry 4: Ignored custom tag 65111 -> ignored silently
+    raw.extend_from_slice(&65111_u16.to_le_bytes());
+    raw.extend_from_slice(&(TiffDataType::Short.as_u16()).to_le_bytes());
+    raw.extend_from_slice(&1_u32.to_le_bytes());
+    raw.extend_from_slice(&9_u16.to_le_bytes());
+    raw.extend_from_slice(&0_u16.to_le_bytes());
+    raw.extend_from_slice(&0_u32.to_le_bytes());
+
+    let mut unsort_io = MemoryIo::from_vec(raw, "unsorted");
+    let mut parsed_unsort = read_ifd(
+        &mut unsort_io,
+        &classic,
+        8,
+        &OpenOptions::default(),
+        &OpenMode::parse("r").unwrap(),
+        &mut reg,
+        &mut tracker,
+        &diag,
+    )
+    .unwrap();
+    assert!(!parsed_unsort.values.contains_key(&(TIFFTAG_IMAGEWIDTH as u16)));
+    assert!(!parsed_unsort.values.contains_key(&(TIFFTAG_OSUBFILETYPE as u16)));
+    assert_eq!(
+        parsed_unsort.values.get(&(TIFFTAG_BITSPERSAMPLE as u16)),
+        Some(&TagValue::Short(vec![8]))
+    );
+    assert!(!parsed_unsort.values.contains_key(&65111));
+    parsed_unsort.release_tracked(&mut tracker);
+    assert_eq!(tracker.current_cumulated(), 0);
+    let warns = diag.warnings();
+    assert!(warns.iter().any(|w| w.fmt.contains("not sorted in ascending order")));
+    assert!(warns
+        .iter()
+        .any(|w| w.fmt == "Incorrect count for \"%s\"; tag ignored"));
+
+    // 3. Deferred (Notype=0, count=0, offset=0) strile placeholders: "r+" retains silently, "r" rejects!
+    let mut def_io = MemoryIo::new("deferred_open");
+    classic.write_to(&mut def_io).unwrap();
+    let mut def_tags = BTreeMap::new();
+    def_tags.insert(TIFFTAG_IMAGEWIDTH as u16, TagValue::Long(vec![8]));
+    def_tags.insert(TIFFTAG_IMAGELENGTH as u16, TagValue::Long(vec![8]));
+    def_tags.insert(TIFFTAG_STRIPOFFSETS as u16, TagValue::Long(vec![0]));
+    def_tags.insert(TIFFTAG_STRIPBYTECOUNTS as u16, TagValue::Long(vec![0]));
+    write_ifd(&mut def_io, &classic, 8, &def_tags, 0, true, &mut tracker).unwrap();
+
+    let mut rw_parsed = read_ifd(
+        &mut def_io,
+        &classic,
+        8,
+        &OpenOptions::default(),
+        &OpenMode::parse("r+").unwrap(),
+        &mut reg,
+        &mut tracker,
+        &diag,
+    )
+    .unwrap();
+    assert_eq!(
+        rw_parsed.strile_offsets_loc.as_ref().unwrap().data_type,
+        TiffDataType::Notype
+    );
+    assert_eq!(rw_parsed.strile_offsets_loc.as_ref().unwrap().count, 0);
+    rw_parsed.release_tracked(&mut tracker);
+    assert_eq!(tracker.current_cumulated(), 0);
+
+    let ro_diag = VecDiagnosticHandler::new();
+    assert!(read_ifd(
+        &mut def_io,
+        &classic,
+        8,
+        &OpenOptions::default(),
+        &OpenMode::parse("r").unwrap(),
+        &mut reg,
+        &mut tracker,
+        &ro_diag,
+    )
+    .is_err());
+    assert!(ro_diag
+        .warnings()
+        .iter()
+        .any(|w| w.fmt == "Invalid data type for tag %s"));
+    assert_eq!(tracker.current_cumulated(), 0);
+
+    // 4. Coalesced out-of-line read saves syscalls, handles large Byte/Ascii direct move, and falls
+    // back cleanly to per-entry when one payload hits EOF.
+    let mut coal_io = MemoryIo::new("coalesce");
+    classic.write_to(&mut coal_io).unwrap();
+    let big_ascii = format!("{}\0", "Z".repeat(5000));
+    let mut coal_tags = BTreeMap::new();
+    coal_tags.insert(TIFFTAG_ARTIST as u16, TagValue::Ascii(b"artist_payload\0".to_vec()));
+    coal_tags.insert(TIFFTAG_SOFTWARE as u16, TagValue::Ascii(big_ascii.clone().into_bytes()));
+    write_ifd(&mut coal_io, &classic, 8, &coal_tags, 0, false, &mut tracker).unwrap();
+    let (mut cio, read_calls, _) = CountingIo::new(coal_io.as_slice().to_vec());
+    let mut parsed_coal = read_ifd(
+        &mut cio,
+        &classic,
+        8,
+        &OpenOptions::default(),
+        &OpenMode::parse("r").unwrap(),
+        &mut reg,
+        &mut tracker,
+        &diag,
+    )
+    .unwrap();
+    // 1 call for entry_count + 1 call for entries+next_ifd + 1 coalesced out-of-line batch = 3 reads!
+    assert_eq!(read_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        parsed_coal.values.get(&(TIFFTAG_ARTIST as u16)).unwrap().as_str(),
+        Some("artist_payload")
+    );
+    assert_eq!(
+        parsed_coal.values.get(&(TIFFTAG_SOFTWARE as u16)).unwrap().as_str(),
+        Some(&big_ascii[..5000])
+    );
+    parsed_coal.release_tracked(&mut tracker);
+    assert_eq!(tracker.current_cumulated(), 0);
+
+    // Partial coalesced cluster EOF fallback: truncate trailing payload bytes so Artist (tag 315, last on disk)
+    // warns/ignores while earlier coalesced Software (tag 305) survives!
+    let full_bytes = coal_io.as_slice();
+    let mut trunc_io = MemoryIo::from_vec(full_bytes[..full_bytes.len() - 6].to_vec(), "trunc");
+    let trunc_diag = VecDiagnosticHandler::new();
+    let mut parsed_trunc = read_ifd(
+        &mut trunc_io,
+        &classic,
+        8,
+        &OpenOptions::default(),
+        &OpenMode::parse("r").unwrap(),
+        &mut reg,
+        &mut tracker,
+        &trunc_diag,
+    )
+    .unwrap();
+    assert_eq!(
+        parsed_trunc.values.get(&(TIFFTAG_SOFTWARE as u16)).unwrap().as_str(),
+        Some(&big_ascii[..5000])
+    );
+    assert!(!parsed_trunc.values.contains_key(&(TIFFTAG_ARTIST as u16)));
+    assert!(trunc_diag
+        .warnings()
+        .iter()
+        .any(|w| w.fmt == "IO error during reading of \"%s\"; tag ignored"));
+    parsed_trunc.release_tracked(&mut tracker);
+    assert_eq!(tracker.current_cumulated(), 0);
+
+    // 5. find_raw_ifd_entry & check_classic_end 2^32 boundary vs > 2^32 error.
+    let mut find_io = MemoryIo::from_vec(full_bytes.to_vec(), "find");
+    assert!(find_raw_ifd_entry(&mut find_io, &classic, 8, TIFFTAG_SOFTWARE as u16, &mut tracker)
+        .unwrap()
+        .is_some());
+    assert!(find_raw_ifd_entry(&mut find_io, &classic, 8, TIFFTAG_SUBIFD as u16, &mut tracker)
+        .unwrap()
+        .is_none());
+    assert_eq!(tracker.current_cumulated(), 0);
+    assert!(check_classic_end(CLASSIC_MAX_END, false, "test").is_ok());
+    assert!(matches!(
+        check_classic_end(CLASSIC_MAX_END + 1, false, "test"),
+        Err(TiffError::MaxFileSizeExceeded { .. })
+    ));
+}
+
+#[test]
+fn test_ifd_remaining_coverage_gaps() {
+    use tiff_core::tags::{
+        TIFFTAG_COLORMAP, TIFFTAG_IMAGEDESCRIPTION, TIFFTAG_JPEGTABLES, TIFFTAG_SAMPLEFORMAT,
+        TIFFTAG_SAMPLESPERPIXEL, TIFF_VARIABLE,
+    };
+
+    let classic = TiffHeader::classic(Endian::Little, 8);
+    let big = TiffHeader::big_tiff(Endian::Little, 16);
+    let mut reg = FieldRegistry::core_tiff();
+    let mut tracker = AllocTracker::default();
+    let diag = VecDiagnosticHandler::new();
+
+    // 1. try_tag_value_to_u64_vec & tag_value_to_u64_vec on Short, plus BigTIFF find_raw_ifd_entry out-of-line
+    let (short_u64s, delta) =
+        try_tag_value_to_u64_vec(&TagValue::Short(vec![10, 20]), &mut tracker, "t")
+            .unwrap()
+            .unwrap();
+    assert_eq!(short_u64s, vec![10, 20]);
+    tracker.record_free(delta);
+    assert_eq!(
+        tag_value_to_u64_vec(&TagValue::Short(vec![30, 40])),
+        Some(vec![30, 40])
+    );
+
+    let mut big_io = MemoryIo::new("big_find");
+    big.write_to(&mut big_io).unwrap();
+    let mut big_tags = BTreeMap::new();
+    big_tags.insert(
+        TIFFTAG_IMAGEDESCRIPTION as u16,
+        TagValue::from_str("very_long_bigtiff_out_of_line_desc"),
+    );
+    big_tags.insert(
+        TIFFTAG_STRIPBYTECOUNTS as u16,
+        TagValue::Long8(vec![u64::from(u32::MAX) + 7]),
+    );
+    let big_w = write_ifd(&mut big_io, &big, 16, &big_tags, 0, true, &mut tracker).unwrap();
+    assert_eq!(big_w.deferred_strile_patches[0].data_type, TiffDataType::Long8);
+    let found_big = find_raw_ifd_entry(
+        &mut big_io,
+        &big,
+        16,
+        TIFFTAG_IMAGEDESCRIPTION as u16,
+        &mut tracker,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!found_big.is_inline);
+    assert!(found_big.data_offset >= 16);
+
+    // 2. probe_large_read_end (> 65536 bytes): valid Undefined + truncated EOF warning + Spp valid/invalid
+    let mut large_io = MemoryIo::new("large_read");
+    classic.write_to(&mut large_io).unwrap();
+    let mut large_tags = BTreeMap::new();
+    large_tags.insert(TIFFTAG_SAMPLESPERPIXEL as u16, TagValue::Short(vec![1]));
+    large_tags.insert(TIFFTAG_SAMPLEFORMAT as u16, TagValue::Short(vec![1]));
+    large_tags.insert(TIFFTAG_JPEGTABLES as u16, TagValue::Undefined(vec![0xab; 70_000]));
+    large_tags.insert(TIFFTAG_STRIPOFFSETS as u16, TagValue::Long(vec![]));
+    let lw = write_ifd(&mut large_io, &classic, 8, &large_tags, 0, false, &mut tracker).unwrap();
+    let mut parsed_large = read_ifd(
+        &mut large_io,
+        &classic,
+        lw.ifd_offset,
+        &OpenOptions::default(),
+        &OpenMode::parse("r").unwrap(),
+        &mut reg,
+        &mut tracker,
+        &diag,
+    )
+    .unwrap();
+    assert_eq!(
+        parsed_large
+            .values
+            .get(&(TIFFTAG_JPEGTABLES as u16))
+            .unwrap()
+            .len(),
+        70_000
+    );
+    assert_eq!(parsed_large.cached_strile_offsets.as_deref(), Some(&[][..]));
+    parsed_large.release_tracked(&mut tracker);
+    assert_eq!(tracker.current_cumulated(), 0);
+
+    // Truncated large read -> probe_large_read_end Io warn-and-ignore!
+    let full_large = large_io.into_vec();
+    let mut trunc_large =
+        MemoryIo::from_vec(full_large[..full_large.len() - 10].to_vec(), "trunc_large");
+    let mut p_trunc_l = read_ifd(
+        &mut trunc_large,
+        &classic,
+        8,
+        &OpenOptions::default(),
+        &OpenMode::parse("r").unwrap(),
+        &mut reg,
+        &mut tracker,
+        &diag,
+    )
+    .unwrap();
+    assert!(!p_trunc_l.values.contains_key(&(TIFFTAG_JPEGTABLES as u16)));
+    p_trunc_l.release_tracked(&mut tracker);
+    assert_eq!(tracker.current_cumulated(), 0);
+
+    // 3. entries.try_reserve_vec fail after TableScratch succeeds -> scratch.free()
+    let mut two_tags = BTreeMap::new();
+    two_tags.insert(TIFFTAG_IMAGEWIDTH as u16, TagValue::Long(vec![8]));
+    two_tags.insert(TIFFTAG_IMAGELENGTH as u16, TagValue::Long(vec![8]));
+    let mut two_io = MemoryIo::new("two_scratch");
+    classic.write_to(&mut two_io).unwrap();
+    write_ifd(&mut two_io, &classic, 8, &two_tags, 0, false, &mut tracker).unwrap();
+    let mut scratch_limit = AllocTracker::new(&OpenOptions::new().with_max_single_mem_alloc(48));
+    assert!(matches!(
+        read_ifd(
+            &mut two_io,
+            &classic,
+            8,
+            &OpenOptions::default(),
+            &OpenMode::parse("r").unwrap(),
+            &mut reg,
+            &mut scratch_limit,
+            &diag,
+        ),
+        Err(TiffError::AllocationLimitExceeded { .. })
+    ));
+    assert_eq!(scratch_limit.current_cumulated(), 0);
+
+    // 4. Isolated fetch_single_out_of_line entries separated by > 4096 bytes + > 65536 span:
+    // Byte, Undefined, Ascii without NUL, Ascii with embedded NUL, and Spp wrong count
+    reg.merge_field_info(&[crate::field::FieldInfo {
+        tag: 65401,
+        read_count: TIFF_VARIABLE,
+        write_count: TIFF_VARIABLE,
+        field_type: TiffDataType::Byte,
+        field_bit: crate::field::FIELD_CUSTOM,
+        ok_to_change: true,
+        pass_count: true,
+        name: "CustomByteArr".into(),
+    }])
+    .unwrap();
+
+    let mut iso_buf = vec![0_u8; 80_000];
+    let mut iso_hdr = MemoryIo::new("h");
+    classic.write_to(&mut iso_hdr).unwrap();
+    iso_buf[..8].copy_from_slice(iso_hdr.as_slice());
+
+    // Place payloads far apart (> 4096 gap, and one > 65536 away so coalesced clusters break & hit singles):
+    let off_desc = 1000_u32; // Ascii missing trailing NUL (10 bytes)
+    iso_buf[off_desc as usize..off_desc as usize + 10].copy_from_slice(b"no_nul_asc");
+    let off_soft = 7000_u32; // Ascii with embedded NUL (10 bytes)
+    iso_buf[off_soft as usize..off_soft as usize + 10].copy_from_slice(b"ab\0cd\0ef\0\0");
+    let off_art = 13_000_u32; // Large Byte/Undefined? Use JPEGTABLES (Undefined) & CustomByteArr (Byte)
+    iso_buf[off_art as usize..off_art as usize + 8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    let off_byte = 19_000_u32;
+    iso_buf[off_byte as usize..off_byte as usize + 8].copy_from_slice(&[9, 8, 7, 6, 5, 4, 3, 2]);
+    // Also place a short payload at 19_020 and another at 79_000 (spanning > 65536 from 13_000? Let's span >65536 from 19_000!)
+    let off_far = 79_900_u32; // ColorMap-style or Artist at far offset (span > 65536 from 19_000? Wait: 79900-19000=60900 <= 65536, gap>4096 forces singles anyway!)
+    iso_buf[off_far as usize..off_far as usize + 8].copy_from_slice(b"far_art\0");
+
+    // Put IFD at offset 8 with 5 entries (asc tag order):
+    // 270 ImageDescription, 305 Software, 315 Artist, 347 JPEGTables, 65401 CustomByteArr
+    let ifd_pos = 8usize;
+    iso_buf[ifd_pos..ifd_pos + 2].copy_from_slice(&5_u16.to_le_bytes());
+    let mut push_raw = |idx: usize, tag: u16, dt: u16, cnt: u32, off: u32| {
+        let p = ifd_pos + 2 + idx * 12;
+        iso_buf[p..p + 2].copy_from_slice(&tag.to_le_bytes());
+        iso_buf[p + 2..p + 4].copy_from_slice(&dt.to_le_bytes());
+        iso_buf[p + 4..p + 8].copy_from_slice(&cnt.to_le_bytes());
+        iso_buf[p + 8..p + 12].copy_from_slice(&off.to_le_bytes());
+    };
+    push_raw(0, TIFFTAG_IMAGEDESCRIPTION as u16, 2, 10, off_desc);
+    push_raw(1, TIFFTAG_SOFTWARE as u16, 2, 10, off_soft);
+    push_raw(2, TIFFTAG_ARTIST as u16, 2, 8, off_far);
+    push_raw(3, TIFFTAG_JPEGTABLES as u16, 7, 8, off_art);
+    push_raw(4, 65401, 1, 8, off_byte);
+
+    let iso_diag = VecDiagnosticHandler::new();
+    let mut iso_io = MemoryIo::from_vec(iso_buf, "iso");
+    let mut p_iso = read_ifd(
+        &mut iso_io,
+        &classic,
+        8,
+        &OpenOptions::default(),
+        &OpenMode::parse("r").unwrap(),
+        &mut reg,
+        &mut tracker,
+        &iso_diag,
+    )
+    .unwrap();
+    assert_eq!(
+        p_iso.values.get(&(TIFFTAG_IMAGEDESCRIPTION as u16)).unwrap().as_str(),
+        Some("no_nul_asc")
+    );
+    assert_eq!(p_iso.values.get(&65401).unwrap().len(), 8);
+    assert_eq!(p_iso.values.get(&(TIFFTAG_JPEGTABLES as u16)).unwrap().len(), 8);
+    let iso_warns = iso_diag.warnings();
+    assert!(iso_warns.iter().any(|w| w.fmt.contains("does not end in null byte")));
+    assert!(iso_warns.iter().any(|w| w.fmt.contains("contains null byte in value")));
+    p_iso.release_tracked(&mut tracker);
+    assert_eq!(tracker.current_cumulated(), 0);
+
+    // 5. Coalesced > COALESCE_MAX_SPAN (65536) break + coalesced batch AllocationLimitExceeded & decode AllocationLimitExceeded
+    let mut span_tags = BTreeMap::new();
+    // Two Long arrays placed ~70_000 bytes apart? Better: put one 33_000-byte Undefined and one 33_000-byte Byte (each <= 65536, together > 65536!)
+    span_tags.insert(TIFFTAG_JPEGTABLES as u16, TagValue::Undefined(vec![1; 35_000]));
+    span_tags.insert(65401_u16, TagValue::Byte(vec![2; 35_000]));
+    let mut span_io = MemoryIo::new("span");
+    classic.write_to(&mut span_io).unwrap();
+    write_ifd(&mut span_io, &classic, 8, &span_tags, 0, false, &mut tracker).unwrap();
+    let mut p_span = read_ifd(
+        &mut span_io,
+        &classic,
+        8,
+        &OpenOptions::default(),
+        &OpenMode::parse("r").unwrap(),
+        &mut reg,
+        &mut tracker,
+        &diag,
+    )
+    .unwrap();
+    assert_eq!(p_span.values.len(), 2);
+    p_span.release_tracked(&mut tracker);
+    assert_eq!(tracker.current_cumulated(), 0);
+
+    // Coalesced batch AllocationLimitExceeded in TableScratch::read_span (2 adjacent 100B Long arrays, max_single=150)
+    let mut coal_err_io = MemoryIo::new("coal_err");
+    classic.write_to(&mut coal_err_io).unwrap();
+    let mut coal_err_tags = BTreeMap::new();
+    coal_err_tags.insert(TIFFTAG_ARTIST as u16, TagValue::from_str(&"a".repeat(99)));
+    coal_err_tags.insert(TIFFTAG_COLORMAP as u16, TagValue::Short(vec![1; 50]));
+    write_ifd(&mut coal_err_io, &classic, 8, &coal_err_tags, 0, false, &mut tracker).unwrap();
+    let mut t_batch = AllocTracker::new(&OpenOptions::new().with_max_single_mem_alloc(150));
+    assert!(matches!(
+        read_ifd(
+            &mut coal_err_io,
+            &classic,
+            8,
+            &OpenOptions::default(),
+            &OpenMode::parse("r").unwrap(),
+            &mut reg,
+            &mut t_batch,
+            &diag,
+        ),
+        Err(TiffError::AllocationLimitExceeded { .. })
+    ));
+    assert_eq!(t_batch.current_cumulated(), 0);
+
+    // Decode error inside coalesced batch (decode_non_strile_slice AllocationLimitExceeded at lines 1561-1567)
+    // Cluster size = 200B <= max_single=220, max_cumulated=320: scratch(200) + entries(80) = 280 passes,
+    // decode Artist(100) + ColorMap(100) hits 380 > 320!
+    let mut t_dec = AllocTracker::new(&OpenOptions {
+        max_single_mem_alloc: 220,
+        max_cumulated_mem_alloc: 320,
+        ..OpenOptions::default()
+    });
+    assert!(matches!(
+        read_ifd(
+            &mut coal_err_io,
+            &classic,
+            8,
+            &OpenOptions::default(),
+            &OpenMode::parse("r").unwrap(),
+            &mut reg,
+            &mut t_dec,
+            &diag,
+        ),
+        Err(TiffError::AllocationLimitExceeded { .. })
+    ));
+    assert_eq!(t_dec.current_cumulated(), 0);
+
+    // 6. Odd write_even_padded_payload try_reserve_vec fail -> frees encoded cleanly!
+    let mut pad_fail_io = MemoryIo::new("pad_fail");
+    let mut t_pad = AllocTracker::new(&OpenOptions::new().with_max_cumulated_mem_alloc(25));
+    let mut vec_odd = Vec::new();
+    t_pad.try_reserve_vec(&mut vec_odd, 25, "t").unwrap();
+    vec_odd.resize(25, b'x');
+    assert!(write_even_padded_payload(&mut pad_fail_io, 8, vec_odd, &mut t_pad, "t").is_err());
+    assert_eq!(t_pad.current_cumulated(), 0);
+
+    // 7. FieldCount::Spp wrong count ("Incorrect count") & valid BitsPerSample Spp=3, plus
+    // missing-NUL ASCII allocation failure on append NUL.
+    let mut spp_raw = Vec::new();
+    let mut spp_hdr = MemoryIo::new("h");
+    classic.write_to(&mut spp_hdr).unwrap();
+    spp_raw.extend_from_slice(spp_hdr.as_slice()); // 8
+    spp_raw.extend_from_slice(&3_u16.to_le_bytes()); // count=3
+    // BitsPerSample (258) count=3 when Spp=3
+    spp_raw.extend_from_slice(&(tiff_core::tags::TIFFTAG_BITSPERSAMPLE as u16).to_le_bytes());
+    spp_raw.extend_from_slice(&(TiffDataType::Short.as_u16()).to_le_bytes());
+    spp_raw.extend_from_slice(&3_u32.to_le_bytes());
+    spp_raw.extend_from_slice(&100_u32.to_le_bytes());
+    // SamplesPerPixel (277) = 3
+    spp_raw.extend_from_slice(&(TIFFTAG_SAMPLESPERPIXEL as u16).to_le_bytes());
+    spp_raw.extend_from_slice(&(TiffDataType::Short.as_u16()).to_le_bytes());
+    spp_raw.extend_from_slice(&1_u32.to_le_bytes());
+    spp_raw.extend_from_slice(&3_u16.to_le_bytes());
+    spp_raw.extend_from_slice(&0_u16.to_le_bytes());
+    // MinSampleValue (280) has read_count = FieldCount::Spp; count=2 when Spp=3! -> "Incorrect count"
+    spp_raw.extend_from_slice(&(tiff_core::tags::TIFFTAG_MINSAMPLEVALUE as u16).to_le_bytes());
+    spp_raw.extend_from_slice(&(TiffDataType::Short.as_u16()).to_le_bytes());
+    spp_raw.extend_from_slice(&2_u32.to_le_bytes());
+    spp_raw.extend_from_slice(&1_u16.to_le_bytes());
+    spp_raw.extend_from_slice(&1_u16.to_le_bytes());
+    spp_raw.extend_from_slice(&0_u32.to_le_bytes()); // next_ifd=0
+    spp_raw.resize(120, 0);
+    spp_raw[100..106].copy_from_slice(&[8, 0, 8, 0, 8, 0]);
+    let spp_diag = VecDiagnosticHandler::new();
+    let mut spp_parsed = read_ifd(
+        &mut MemoryIo::from_vec(spp_raw, "spp"),
+        &classic,
+        8,
+        &OpenOptions::default(),
+        &OpenMode::parse("r").unwrap(),
+        &mut reg,
+        &mut tracker,
+        &spp_diag,
+    )
+    .unwrap();
+    assert!(spp_parsed.values.contains_key(&(tiff_core::tags::TIFFTAG_BITSPERSAMPLE as u16)));
+    assert!(!spp_parsed.values.contains_key(&(tiff_core::tags::TIFFTAG_MINSAMPLEVALUE as u16)));
+    spp_parsed.release_tracked(&mut tracker);
+    assert_eq!(tracker.current_cumulated(), 0);
+
+    // 8. Remaining region coverage: StrileArrayLocation Classic 4GiB + BigTIFF probe overflow,
+    // try_tag_value_to_u64_vec alloc errors, TableScratch heap alloc failure, PreservedStrile 4GiB error,
+    // FieldRegistry::empty Notype tag name fallback, and patch_strile_array_with_slot write error.
+    let classic_oob_loc = StrileArrayLocation {
+        tag: TIFFTAG_STRIPOFFSETS as u16,
+        data_type: TiffDataType::Long,
+        count: 4,
+        inline_or_offset: CLASSIC_MAX_OFFSET + 1,
+        is_inline: false,
+        inline_bytes: [0; 8],
+        data_offset: CLASSIC_MAX_OFFSET + 1,
+        is_big_tiff: false,
+    };
+    let mut mem = MemoryIo::from_vec(vec![0; 64], "mem");
+    assert!(matches!(
+        classic_oob_loc.read_element_at(0, &mut mem, Endian::Little),
+        Err(TiffError::MaxFileSizeExceeded { .. })
+    ));
+    assert!(matches!(
+        classic_oob_loc.load_all(&mut mem, Endian::Little, &mut tracker),
+        Err(TiffError::MaxFileSizeExceeded { .. })
+    ));
+
+    let classic_end_loc = StrileArrayLocation {
+        data_offset: CLASSIC_MAX_OFFSET - 1,
+        inline_or_offset: CLASSIC_MAX_OFFSET - 1,
+        ..classic_oob_loc.clone()
+    };
+    assert!(matches!(
+        classic_end_loc.read_element_at(1, &mut mem, Endian::Little),
+        Err(TiffError::MaxFileSizeExceeded { .. })
+    ));
+    assert!(matches!(
+        classic_end_loc.load_all(&mut mem, Endian::Little, &mut tracker),
+        Err(TiffError::MaxFileSizeExceeded { .. })
+    ));
+
+    let big_probe_ovf = StrileArrayLocation {
+        tag: TIFFTAG_STRIPOFFSETS as u16,
+        data_type: TiffDataType::Long8,
+        count: 10_000,
+        inline_or_offset: u64::MAX - 4,
+        is_inline: false,
+        inline_bytes: [0; 8],
+        data_offset: u64::MAX - 4,
+        is_big_tiff: true,
+    };
+    assert!(matches!(
+        big_probe_ovf.load_all(&mut mem, Endian::Little, &mut tracker),
+        Err(TiffError::IntegerOverflow { .. })
+    ));
+
+    // try_tag_value_to_u64_vec reserve limit errors on Short / Long / Long8
+    let mut tiny = AllocTracker::new(&OpenOptions::new().with_max_single_mem_alloc(8));
+    assert!(try_tag_value_to_u64_vec(&TagValue::Short(vec![1; 10]), &mut tiny, "t").is_err());
+    assert!(try_tag_value_to_u64_vec(&TagValue::Long(vec![1; 10]), &mut tiny, "t").is_err());
+    assert!(try_tag_value_to_u64_vec(&TagValue::Long8(vec![1; 10]), &mut tiny, "t").is_err());
+    assert_eq!(tiny.current_cumulated(), 0);
+
+    // TableScratch::read_span heap allocation (> 4096) rejected by tracker
+    assert!(TableScratch::read_span(&mut mem, 0, 5000, &mut tiny).is_err());
+    assert_eq!(tiny.current_cumulated(), 0);
+
+    // Notype defer placeholder with FieldRegistry::empty() uses "Tag <N>" fallback
+    let mut def_raw = Vec::new();
+    let mut hmem = MemoryIo::new("h");
+    classic.write_to(&mut hmem).unwrap();
+    def_raw.extend_from_slice(hmem.as_slice());
+    def_raw.extend_from_slice(&1_u16.to_le_bytes());
+    def_raw.extend_from_slice(&(TIFFTAG_STRIPOFFSETS as u16).to_le_bytes());
+    def_raw.extend_from_slice(&0_u16.to_le_bytes()); // Notype
+    def_raw.extend_from_slice(&0_u32.to_le_bytes());
+    def_raw.extend_from_slice(&0_u32.to_le_bytes());
+    def_raw.extend_from_slice(&0_u32.to_le_bytes());
+    let mut empty_reg = FieldRegistry::empty();
+    assert!(read_ifd(
+        &mut MemoryIo::from_vec(def_raw, "e"),
+        &classic,
+        8,
+        &OpenOptions::default(),
+        &OpenMode::parse("r").unwrap(),
+        &mut empty_reg,
+        &mut tracker,
+        &diag,
+    )
+    .is_err());
+
+    // Isolated non-Byte/Undefined/Ascii single out-of-line entry rejected by max_single_mem_alloc in alloc_bytes
+    let mut long_single_io = MemoryIo::new("ls");
+    classic.write_to(&mut long_single_io).unwrap();
+    let ls_tags = BTreeMap::from([(TIFFTAG_COLORMAP as u16, TagValue::Short(vec![1; 60]))]); // 120B
+    write_ifd(&mut long_single_io, &classic, 8, &ls_tags, 0, false, &mut tracker).unwrap();
+    let mut ls_lim = AllocTracker::new(&OpenOptions::new().with_max_single_mem_alloc(80));
+    assert!(read_ifd(
+        &mut long_single_io,
+        &classic,
+        8,
+        &OpenOptions::default(),
+        &OpenMode::parse("r").unwrap(),
+        &mut reg,
+        &mut ls_lim,
+        &diag,
+    )
+    .is_err());
+    assert_eq!(ls_lim.current_cumulated(), 0);
+
+    // Write Classic IFD PreservedStrile with > 4 GiB offset -> MaxFileSizeExceeded
+    let mut bad_pres = BTreeMap::new();
+    bad_pres.insert(TIFFTAG_STRIPOFFSETS as u16, DiskTagInput::PreservedStrile(&classic_oob_loc));
+    assert!(matches!(
+        write_ifd_with_options(&mut mem, &classic, 8, &bad_pres, 0, false, None, &mut tracker),
+        Err(TiffError::MaxFileSizeExceeded { .. })
+    ));
+    assert_eq!(tracker.current_cumulated(), 0);
+
+    // Classic write_ifd_with_options existing_slots reuse > 4 GiB check
+    let reuse_val = TagValue::from_str("hello_world_long");
+    let mut reuse_bad = BTreeMap::new();
+    reuse_bad.insert(TIFFTAG_IMAGEDESCRIPTION as u16, DiskTagInput::Value(&reuse_val));
+    let bad_slot = BTreeMap::from([(
+        TIFFTAG_IMAGEDESCRIPTION as u16,
+        OnDiskSlot {
+            entry_offset: 10,
+            data_offset: CLASSIC_MAX_OFFSET - 2,
+            byte_len: 100,
+            data_type: TiffDataType::Ascii,
+            is_inline: false,
+        },
+    )]);
+    assert!(matches!(
+        write_ifd_with_options(
+            &mut mem,
+            &classic,
+            8,
+            &reuse_bad,
+            0,
+            false,
+            Some(InPlaceWriteOpts {
+                ifd_offset: 8,
+                existing_capacity: 4,
+                existing_slots: &bad_slot,
+                eof_append_offset: 100,
+            }),
+            &mut tracker,
+        ),
+        Err(TiffError::MaxFileSizeExceeded { .. })
+    ));
+    assert_eq!(tracker.current_cumulated(), 0);
 }
