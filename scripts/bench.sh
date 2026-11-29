@@ -10,7 +10,7 @@ if [ ! -e "$SYS_LIBTIFF" ]; then
     exit 1
 fi
 
-TMP_DIR="$(mktemp -d /tmp/libtiff_rs_bench.XXXXXX)"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/libtiff_rs_bench.XXXXXX")"
 cleanup() {
     rm -rf "$TMP_DIR"
 }

@@ -96,46 +96,19 @@ if [ "$RUN_CAPI_COV" = "1" ]; then
     COV_DIST="$COV_DIR/dist"
     echo "=== Building instrumented libtiff.so.6 and libtiffxx.so.6 ==="
     DIST_DIR="$COV_DIST" \
+    DIST_RPATH=1 \
     ALLOW_UNDEFINED_VERSION="${ALLOW_UNDEFINED_VERSION:-0}" \
     LINK_CODECS="${LINK_CODECS:-1}" \
         "$ROOT/scripts/build_release_libs.sh" debug
 
     EXTRA_OBJECTS+=("$COV_DIST/lib/libtiff.so.6.3.0" "$COV_DIST/lib/libtiffxx.so.6.3.0")
 
-    if [ -x "$ROOT/tests/c_abi/run_tests.sh" ]; then
-        echo "=== Running C ABI tests under coverage instrumentation ==="
-        DIST_DIR="$COV_DIST" LIBTIFF_RS_COV_RUN=1 "$ROOT/tests/c_abi/run_tests.sh"
-    else
-        echo "=== Running C++ tiffxx smoke test under coverage instrumentation ==="
-        SMOKE_CPP="$COV_DIR/smoke_tiffxx.cpp"
-        SMOKE_BIN="$COV_DIR/smoke_tiffxx"
-        cat > "$SMOKE_CPP" <<'EOF'
-#include "tiffio.hxx"
-#include <cassert>
-#include <cstring>
-#include <sstream>
-
-int main() {
-    const char *v = TIFFGetVersion();
-    assert(v != nullptr && std::strstr(v, "4.7.2") != nullptr);
-
-    std::ostringstream oss;
-    std::istringstream iss("data");
-    assert(TIFFStreamOpen(nullptr, &oss) == nullptr);
-    assert(TIFFStreamOpen("mem", static_cast<std::ostream *>(nullptr)) == nullptr);
-    assert(TIFFStreamOpen(nullptr, &iss) == nullptr);
-    assert(TIFFStreamOpen("mem", static_cast<std::istream *>(nullptr)) == nullptr);
-    assert(TIFFStreamOpen("mem", &oss) == nullptr);
-    assert(TIFFStreamOpen("mem", &iss) == nullptr);
-    return 0;
-}
-EOF
-        "$CXX" -std=c++17 -O0 -g -I"$ROOT/include" "$SMOKE_CPP" \
-            -L"$COV_DIST/lib" -ltiffxx -ltiff \
-            -Wl,-rpath,"$COV_DIST/lib" \
-            -o "$SMOKE_BIN"
-        "$SMOKE_BIN"
+    if [ ! -x "$ROOT/tests/c_abi/run_tests.sh" ]; then
+        echo "ERROR: Missing or non-executable C ABI test runner: $ROOT/tests/c_abi/run_tests.sh" >&2
+        exit 1
     fi
+    echo "=== Running C ABI tests under coverage instrumentation ==="
+    DIST_DIR="$COV_DIST" LIBTIFF_RS_COV_RUN=1 "$ROOT/tests/c_abi/run_tests.sh"
 fi
 
 shopt -s nullglob
