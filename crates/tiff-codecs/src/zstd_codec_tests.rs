@@ -82,6 +82,7 @@ extern "C" {
 }
 
 const ZSTD_C_WINDOW_LOG: c_int = 101;
+const ZSTD_C_CHECKSUM_FLAG: c_int = 201;
 const ZSTD_E_CONTINUE: c_int = 0;
 const ZSTD_E_END: c_int = 2;
 
@@ -137,11 +138,18 @@ fn read_all_strips(
 }
 
 fn encode_streaming_zstd_with_window_log(input: &[u8], window_log: i32) -> Vec<u8> {
+    encode_streaming_zstd_opts(input, window_log, false)
+}
+
+fn encode_streaming_zstd_opts(input: &[u8], window_log: i32, checksum: bool) -> Vec<u8> {
     let mut cctx = super::ZstdCCtxGuard::new().unwrap();
     cctx.set_param(ffi::ZSTD_C_COMPRESSION_LEVEL, 19).unwrap();
     // SAFETY: `cctx.ptr` is uniquely owned and `ZSTD_C_WINDOW_LOG` is a valid cParam.
     let rc = unsafe { ffi::ZSTD_CCtx_setParameter(cctx.ptr.as_ptr(), ZSTD_C_WINDOW_LOG, window_log) };
     check_zstd_code(rc, "set windowLog").unwrap();
+    if checksum {
+        cctx.set_param(ZSTD_C_CHECKSUM_FLAG, 1).unwrap();
+    }
 
     // SAFETY: `ZSTD_compressBound` returns a safe upper bound.
     let bound = unsafe { ffi::ZSTD_compressBound(input.len()) } + 256;
@@ -187,6 +195,11 @@ fn version_identity_tags_and_predictors() {
     assert!(codec.supports_predictor());
     assert!(!codec.codec_fields().is_empty());
     assert_eq!(codec.compression_level(), 9);
+    assert_eq!(
+        codec.max_compression_ratio(&dir_snapshot(PREDICTOR_NONE, SAMPLEFORMAT_UINT, 8)),
+        0
+    );
+    assert_eq!(codec.vget_field(TIFFTAG_PREDICTOR), None);
     codec.set_max_ratio(50_000);
 
     // Valid level updates via I32 / U16 / U32
@@ -292,7 +305,12 @@ fn version_identity_tags_and_predictors() {
         ),
         Err(TiffError::Unsupported(_))
     ));
+    assert_eq!(
+        cloned.vget_field(TIFFTAG_PREDICTOR),
+        Some(CodecFieldVal::U16(PREDICTOR_HORIZONTAL))
+    );
     cloned.cleanup();
+    assert_eq!(cloned.vget_field(TIFFTAG_PREDICTOR), None);
 }
 
 #[test]
@@ -341,7 +359,7 @@ fn roundtrip_levels_uniform_and_multiframe() {
     assert_eq!(zn, zeros.len());
     assert_eq!(zout, zeros);
 
-    // Concatenated multi-frame Zstd stream.
+    // Concatenated Zstd frames or trailing garbage: stop cleanly after first complete frame (`tif_zstd.c`).
     let p1 = b"Zstd multi-frame part A! ";
     let p2 = b"Zstd multi-frame part B!";
     let mut f1 = Vec::new();
@@ -351,18 +369,30 @@ fn roundtrip_levels_uniform_and_multiframe() {
     enc.encode_chunk(p2, &mut f2, &chunk_info(p2.len()), &mut tracker)
         .unwrap();
     let combined = [f1.as_slice(), f2.as_slice()].concat();
-    let expected = [p1.as_slice(), p2.as_slice()].concat();
-    let mut multi_out = vec![0u8; expected.len()];
+    let mut multi_out = vec![0u8; p1.len() + p2.len()];
     let mn = dec
         .decode_chunk(
             &combined,
             &mut multi_out,
-            &chunk_info(expected.len()),
+            &chunk_info(p1.len()),
             &mut tracker,
         )
         .unwrap();
-    assert_eq!(mn, expected.len());
-    assert_eq!(multi_out, expected);
+    assert_eq!(mn, p1.len());
+    assert_eq!(&multi_out[..mn], p1);
+
+    let trailing_garbage = [f1.as_slice(), &[0xFF, 0x00, 0x11, 0x22, 0x33]].concat();
+    let mut trail_out = vec![0u8; p1.len() + 16];
+    let tn = dec
+        .decode_chunk(
+            &trailing_garbage,
+            &mut trail_out,
+            &chunk_info(p1.len()),
+            &mut tracker,
+        )
+        .unwrap();
+    assert_eq!(tn, p1.len());
+    assert_eq!(&trail_out[..tn], p1);
 }
 
 #[test]
@@ -391,7 +421,7 @@ fn window_log_max_and_error_guards() {
         .decode_chunk(
             &stream_w22,
             &mut out_tight,
-            &chunk_info(data.len()),
+            &chunk_info(0),
             &mut tight_single,
         )
         .unwrap_err();
@@ -406,9 +436,33 @@ fn window_log_max_and_error_guards() {
     // Tight cumulated limit below 1024 bytes rejects before calling libzstd.
     let mut tight_cum = AllocTracker::new(&OpenOptions::new().with_max_cumulated_mem_alloc(512));
     assert!(matches!(
-        codec.decode_chunk(&stream_w22, &mut out_tight, &chunk_info(data.len()), &mut tight_cum),
+        codec.decode_chunk(&stream_w22, &mut out_tight, &chunk_info(0), &mut tight_cum),
         Err(TiffError::AllocationLimitExceeded {
             cumulated: true,
+            ..
+        })
+    ));
+
+    // Cumulated limit that passes compute_window_log_max (windowLogMax=15=32KiB) yet hits
+    // ZSTD_ERROR_FRAME_PARAMETER_WINDOW_TOO_LARGE inside ZSTD_decompressStream (`rev-cov-s4` P2).
+    let mut tight_cum_win =
+        AllocTracker::new(&OpenOptions::new().with_max_cumulated_mem_alloc(48 * 1024));
+    assert!(matches!(
+        codec.decode_chunk(&stream_w22, &mut out_tight, &chunk_info(0), &mut tight_cum_win),
+        Err(TiffError::AllocationLimitExceeded {
+            cumulated: true,
+            ..
+        })
+    ));
+
+    // Pre-decode tracker.check_limit rejects expected_decoded_bytes exceeding single limit.
+    let mut pre_limit_tracker =
+        AllocTracker::new(&OpenOptions::new().with_max_single_mem_alloc(128));
+    let mut pre_out = vec![0u8; 256];
+    assert!(matches!(
+        codec.decode_chunk(&stream_w22, &mut pre_out, &chunk_info(256), &mut pre_limit_tracker),
+        Err(TiffError::AllocationLimitExceeded {
+            cumulated: false,
             ..
         })
     ));
@@ -435,22 +489,25 @@ fn window_log_max_and_error_guards() {
         .unwrap();
     assert_eq!(n2, data.len());
 
-    // Stream content size exceeds output buffer capacity & check_out_capacity error.
+    // Stream content size exceeds output buffer -> overlong last-strip prefix tolerance!
     let mut single_frame = Vec::new();
     codec
         .encode_chunk(b"1234567890ABCDEF", &mut single_frame, &chunk_info(16), &mut tracker)
         .unwrap();
     let mut small = [0u8; 8];
-    assert!(matches!(
-        codec.decode_chunk(&single_frame, &mut small, &chunk_info(8), &mut tracker),
-        Err(TiffError::Codec { .. })
-    ));
+    assert_eq!(
+        codec
+            .decode_chunk(&single_frame, &mut small, &chunk_info(8), &mut tracker)
+            .unwrap(),
+        8
+    );
+    assert_eq!(&small, b"12345678");
     assert!(matches!(
         codec.decode_chunk(&single_frame, &mut small, &chunk_info(16), &mut tracker),
         Err(TiffError::Codec { .. })
     ));
 
-    // Bomb checks against declared content_size and streaming output.
+    // Bomb checks against declared content_size, streaming output, and exact-ratio probe pass.
     let mut comp_1k = Vec::new();
     let zeros_1k = vec![0u8; 1024];
     codec
@@ -462,11 +519,84 @@ fn window_log_max_and_error_guards() {
         codec.decode_chunk(&comp_1k, &mut out_1k, &chunk_info(0), &mut tracker),
         Err(TiffError::CompressionBomb { .. })
     ));
+    // Padded trailing garbage passes pre-check yet fails post-decode consumed-ratio bomb check.
+    let mut padded_bomb = comp_1k.clone();
+    padded_bomb.extend_from_slice(&[0u8; 200]);
+    codec.set_max_ratio(6);
+    assert!(matches!(
+        codec.decode_chunk(&padded_bomb, &mut out_1k, &chunk_info(0), &mut tracker),
+        Err(TiffError::CompressionBomb { .. })
+    ));
+    codec.set_max_ratio(2);
     assert!(matches!(
         codec.decode_chunk(&stream_w22, &mut out_tight, &chunk_info(0), &mut tracker),
         Err(TiffError::CompressionBomb { .. })
     ));
+    // Exact ratio fit (`cap == exact_bytes.len() < out.len()`) and probing bomb / truncation.
+    let probe_src = vec![0x5Au8; 4096];
+    let mut len_guess = encode_streaming_zstd_with_window_log(&probe_src, 10).len();
+    let (exact_bytes, exact_stream) = loop {
+        let candidate = vec![0x5Au8; len_guess * 100];
+        let stream = encode_streaming_zstd_with_window_log(&candidate, 10);
+        if stream.len() == len_guess {
+            break (candidate, stream);
+        }
+        len_guess = stream.len();
+    };
+    codec.set_max_ratio(100);
+    let mut exact_out = vec![0u8; exact_bytes.len() + 64];
+    let exact_n = codec
+        .decode_chunk(&exact_stream, &mut exact_out, &chunk_info(0), &mut tracker)
+        .unwrap();
+    assert_eq!(exact_n, exact_bytes.len());
+    assert_eq!(&exact_out[..exact_n], &exact_bytes);
+    // Streaming frame where cap < out.len() hits probing when frame exceeds ratio.
+    codec.set_max_ratio(1);
+    assert!(matches!(
+        codec.decode_chunk(&exact_stream, &mut exact_out, &chunk_info(0), &mut tracker),
+        Err(TiffError::CompressionBomb { .. })
+    ));
+    // Exact-cap frame truncated in checksum hits probing with `out_buf.pos == 0` -> Codec error.
+    let mut cs_guess = encode_streaming_zstd_opts(&probe_src, 10, true).len() - 2;
+    let (cs_bytes, cs_stream) = loop {
+        let candidate = vec![0x5Au8; cs_guess * 100];
+        let stream = encode_streaming_zstd_opts(&candidate, 10, true);
+        if stream.len() - 2 == cs_guess {
+            break (candidate, stream);
+        }
+        cs_guess = stream.len() - 2;
+    };
+    codec.set_max_ratio(100);
+    let mut cs_out = vec![0u8; cs_bytes.len() + 64];
+    assert!(matches!(
+        codec.decode_chunk(
+            &cs_stream[..cs_stream.len() - 2],
+            &mut cs_out,
+            &chunk_info(0),
+            &mut tracker
+        ),
+        Err(TiffError::Codec { .. })
+    ));
     codec.set_max_ratio(100_000);
+    // Post-decode tracker.check_limit on both `rc == 0` and overlong output (`windowLog=10` fits `max_single=64KiB`).
+    let stream_100k = encode_streaming_zstd_with_window_log(&vec![0x5Au8; 100 * 1024], 10);
+    let mut post_lim = AllocTracker::new(&OpenOptions::new().with_max_single_mem_alloc(64 * 1024));
+    let mut out_100k = vec![0u8; 100 * 1024];
+    assert!(matches!(
+        codec.decode_chunk(&stream_100k, &mut out_100k, &chunk_info(0), &mut post_lim),
+        Err(TiffError::AllocationLimitExceeded {
+            cumulated: false,
+            ..
+        })
+    ));
+    let mut out_80k = vec![0u8; 80 * 1024];
+    assert!(matches!(
+        codec.decode_chunk(&stream_100k, &mut out_80k, &chunk_info(0), &mut post_lim),
+        Err(TiffError::AllocationLimitExceeded {
+            cumulated: false,
+            ..
+        })
+    ));
 
     // Direct C guard error checks.
     let mut cctx_guard = super::ZstdCCtxGuard::new().unwrap();
@@ -476,12 +606,15 @@ fn window_log_max_and_error_guards() {
     let mut dctx_guard = super::ZstdDCtxGuard::new().unwrap();
     assert!(dctx_guard.prepare(99).is_err());
 
-    // Unknown-content-size stream truncated OR larger than out buffer triggers incomplete error.
+    // Unknown-content-size stream longer than strip fills `out` cleanly; truncated stream still fails!
     let mut small_stream = vec![0u8; 1024];
-    assert!(matches!(
-        codec.decode_chunk(&stream_w22, &mut small_stream, &chunk_info(1024), &mut tracker),
-        Err(TiffError::Codec { .. })
-    ));
+    assert_eq!(
+        codec
+            .decode_chunk(&stream_w22, &mut small_stream, &chunk_info(1024), &mut tracker)
+            .unwrap(),
+        1024
+    );
+    assert_eq!(&small_stream[..], &data[..1024]);
     assert!(matches!(
         codec.decode_chunk(
             &stream_w22[..20],

@@ -54,7 +54,6 @@ const Z_BUF_ERROR: c_int = -5;
 
 const ZLIB_VERSION_CSTR: &CStr = c"1.3.2";
 const DEFLATE_CHUNK_CAP: usize = u32::MAX as usize;
-const DEFLATE_STAGE_LEN: usize = 16 * 1024;
 
 #[repr(C)]
 pub(crate) struct ZStream {
@@ -123,6 +122,7 @@ extern "C" {
         stream_size: c_int,
     ) -> c_int;
     fn deflate(strm: *mut ZStream, flush: c_int) -> c_int;
+    fn deflateBound(strm: *mut ZStream, source_len: c_ulong) -> c_ulong;
     fn deflateReset(strm: *mut ZStream) -> c_int;
     fn deflateEnd(strm: *mut ZStream) -> c_int;
     fn inflateInit_(
@@ -230,24 +230,44 @@ impl DeflateEncoder {
         })
     }
 
-    /// Compresses `input` into `out`, tracking all newly reserved output capacity in `tracker`.
+    /// Returns the worst-case compressed byte bound for `in_len` input bytes.
+    fn stream_compress_bound(stream: &mut ZStream, in_len: usize) -> usize {
+        let clamped = in_len.min(c_ulong::MAX as usize) as c_ulong;
+        // SAFETY: `stream` was successfully initialized by `deflateInit_`.
+        let bound = unsafe { deflateBound(stream, clamped) };
+        usize::try_from(bound).unwrap_or(usize::MAX)
+    }
+
+    /// Compresses `input` directly into `out`'s spare capacity, tracking all newly reserved
+    /// output capacity in `tracker` and truncating `out` back to its prior length on error.
     pub fn compress_into(
         &mut self,
         input: &[u8],
         out: &mut Vec<u8>,
         tracker: &mut AllocTracker,
     ) -> TiffResult<()> {
-        let mut stage = [0_u8; DEFLATE_STAGE_LEN];
-        self.compress_into_with_caps(input, out, tracker, DEFLATE_CHUNK_CAP, &mut stage)
+        self.compress_into_inner(input, out, tracker, DEFLATE_CHUNK_CAP, DEFLATE_CHUNK_CAP)
     }
 
+    #[cfg(test)]
     pub(crate) fn compress_into_with_caps(
         &mut self,
         input: &[u8],
         out: &mut Vec<u8>,
         tracker: &mut AllocTracker,
         in_chunk_cap: usize,
-        stage: &mut [u8],
+        out_chunk_cap: usize,
+    ) -> TiffResult<()> {
+        self.compress_into_inner(input, out, tracker, in_chunk_cap, out_chunk_cap)
+    }
+
+    fn compress_into_inner(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        tracker: &mut AllocTracker,
+        in_chunk_cap: usize,
+        out_chunk_cap: usize,
     ) -> TiffResult<()> {
         const MOD: &str = "zlib_compress";
         if self.needs_reset {
@@ -255,39 +275,65 @@ impl DeflateEncoder {
         }
         self.needs_reset = true;
 
+        let start = out.len();
         let cap = in_chunk_cap.clamp(1, DEFLATE_CHUNK_CAP);
-        let stage_cap = stage.len().min(DEFLATE_CHUNK_CAP);
-        let mut in_off = 0usize;
-        let guard = StreamIoGuard(&mut self.stream);
+        let out_cap = out_chunk_cap.clamp(1, DEFLATE_CHUNK_CAP);
 
-        loop {
-            let in_take = (input.len() - in_off).min(cap);
-            let is_last = in_off + in_take == input.len();
-            let flush = if is_last { Z_FINISH } else { Z_NO_FLUSH };
+        let res = (|| -> TiffResult<()> {
+            let bound = Self::stream_compress_bound(&mut self.stream, input.len());
+            let init_need = bound.min(out_cap);
+            tracker.try_reserve_vec(out, init_need, MOD)?;
 
-            guard.0.next_in = input[in_off..].as_ptr();
-            guard.0.avail_in = in_take as c_uint;
-            guard.0.next_out = stage.as_mut_ptr();
-            guard.0.avail_out = stage_cap as c_uint;
+            let mut in_off = 0usize;
+            let guard = StreamIoGuard(&mut self.stream);
 
-            // SAFETY: `guard.0` is initialized; `next_in` points to `in_take` readable bytes
-            // and `next_out` points to `stage_cap` writable bytes for the duration of `deflate`.
-            let rc = unsafe { deflate(&mut *guard.0, flush) };
-            let consumed = in_take - (guard.0.avail_in as usize);
-            let produced = stage_cap - (guard.0.avail_out as usize);
-            in_off += consumed;
+            loop {
+                if out.spare_capacity_mut().is_empty() {
+                    let rem_bound =
+                        Self::stream_compress_bound(guard.0, input.len() - in_off);
+                    let grow = rem_bound.max(1).min(out_cap);
+                    tracker.try_reserve_vec(out, grow, MOD)?;
+                }
 
-            if produced > 0 {
-                tracker.try_reserve_vec(out, produced, MOD)?;
-                out.extend_from_slice(&stage[..produced]);
+                let spare = out.spare_capacity_mut();
+                let out_avail = spare.len().min(out_cap);
+                let in_take = (input.len() - in_off).min(cap);
+                let is_last = in_off + in_take == input.len();
+                let flush = if is_last { Z_FINISH } else { Z_NO_FLUSH };
+
+                guard.0.next_in = input[in_off..].as_ptr();
+                guard.0.avail_in = in_take as c_uint;
+                guard.0.next_out = spare.as_mut_ptr().cast::<u8>();
+                guard.0.avail_out = out_avail as c_uint;
+
+                // SAFETY: `guard.0` is initialized; `next_in` points to `in_take` readable bytes
+                // and `next_out` points to `out_avail` writable bytes within `out`'s spare capacity.
+                let rc = unsafe { deflate(&mut *guard.0, flush) };
+                let consumed = in_take - (guard.0.avail_in as usize);
+                let produced = out_avail - (guard.0.avail_out as usize);
+                in_off += consumed;
+
+                if produced > 0 {
+                    let new_len = out.len() + produced;
+                    // SAFETY: `deflate` wrote `produced <= out_avail <= spare.len()` initialized
+                    // bytes immediately following `out[..out.len()]`.
+                    unsafe {
+                        out.set_len(new_len);
+                    }
+                }
+
+                match rc {
+                    Z_STREAM_END => return Ok(()),
+                    Z_OK => {}
+                    _ => return Err(z_err(guard.0, "deflate", rc)),
+                }
             }
+        })();
 
-            match rc {
-                Z_STREAM_END => return Ok(()),
-                Z_OK => {}
-                _ => return Err(z_err(guard.0, "deflate", rc)),
-            }
+        if res.is_err() {
+            out.truncate(start);
         }
+        res
     }
 }
 
@@ -349,15 +395,39 @@ impl InflateDecoder {
         out: &mut [u8],
         max_ratio: u64,
     ) -> TiffResult<usize> {
-        self.decompress_bounded_with_cap(input, out, max_ratio, DEFLATE_CHUNK_CAP)
+        self.decompress_bounded_inner(input, out, max_ratio, DEFLATE_CHUNK_CAP, false)
     }
 
+    /// Decompresses `input` directly into `out`, stopping cleanly as soon as the first complete
+    /// `zlib` stream finishes or `out` is completely filled (`out.len() > 0`), while still
+    /// enforcing `max_ratio` (`CompressionBomb`) and failing closed on truncated/corrupt streams.
+    pub(crate) fn decompress_prefix_bounded(
+        &mut self,
+        input: &[u8],
+        out: &mut [u8],
+        max_ratio: u64,
+    ) -> TiffResult<usize> {
+        self.decompress_bounded_inner(input, out, max_ratio, DEFLATE_CHUNK_CAP, true)
+    }
+
+    #[cfg(test)]
     pub(crate) fn decompress_bounded_with_cap(
         &mut self,
         input: &[u8],
         out: &mut [u8],
         max_ratio: u64,
         in_chunk_cap: usize,
+    ) -> TiffResult<usize> {
+        self.decompress_bounded_inner(input, out, max_ratio, in_chunk_cap, false)
+    }
+
+    fn decompress_bounded_inner(
+        &mut self,
+        input: &[u8],
+        out: &mut [u8],
+        max_ratio: u64,
+        in_chunk_cap: usize,
+        allow_overlong: bool,
     ) -> TiffResult<usize> {
         if self.needs_reset {
             self.reset()?;
@@ -403,6 +473,9 @@ impl InflateDecoder {
                 // `next_out` points to the 1-byte `probe` buffer.
                 let rc = unsafe { inflate(&mut *guard.0, flush) };
                 if guard.0.avail_out == 0 {
+                    if allow_overlong && out_off == out.len() && out_off > 0 {
+                        return Ok(out_off);
+                    }
                     let decoded = (out_off as u64).saturating_add(1);
                     return Err(match ratio_limit {
                         Some(lim) if decoded > lim => {
@@ -422,7 +495,7 @@ impl InflateDecoder {
             match rc {
                 Z_STREAM_END => return Ok(out_off),
                 Z_OK => {
-                    if in_off == input.len() && out_avail > 0 && guard.0.avail_out > 0 {
+                    if in_off == input.len() && guard.0.avail_out > 0 {
                         return Err(codec_err("truncated zlib stream".to_owned()));
                     }
                 }
@@ -451,9 +524,11 @@ pub fn zlib_compress(
     level: i32,
     tracker: &mut AllocTracker,
 ) -> TiffResult<Vec<u8>> {
+    let before = tracker.current_cumulated();
     let mut out = Vec::new();
     if let Err(err) = zlib_compress_into(input, level, &mut out, tracker) {
-        tracker.free_vec_bytes(out);
+        let delta = tracker.current_cumulated().saturating_sub(before);
+        tracker.record_free(delta);
         return Err(err);
     }
     Ok(out)

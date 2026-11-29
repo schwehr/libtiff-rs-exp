@@ -40,13 +40,15 @@ fn test_version_and_roundtrip_levels() {
     ] {
         let mut tracker = AllocTracker::default();
         let compressed = zlib_compress(&payload, level, &mut tracker).unwrap();
-        assert_eq!(tracker.current_cumulated(), compressed.len());
+        assert!(compressed.capacity() >= compressed.len());
+        assert_eq!(tracker.current_cumulated(), compressed.capacity());
 
         let mut out = vec![0_u8; payload.len()];
         let n = zlib_decompress_bounded(&compressed, &mut out, 0).unwrap();
         assert_eq!(n, payload.len());
         assert_eq!(out, payload);
-        tracker.free_vec_bytes(compressed);
+        tracker.record_free(compressed.capacity());
+        assert_eq!(tracker.current_cumulated(), 0);
     }
 }
 
@@ -91,11 +93,11 @@ fn test_streaming_encoder_decoder_reuse_and_small_chunks() {
     let mut tracker = AllocTracker::default();
     let mut enc = DeflateEncoder::new(ZLIB_BEST_SPEED).unwrap();
 
-    // Small staging buffer + small input chunk cap exercises multi-round flush & reuse.
-    let mut stage = [0_u8; 64];
-    let mut comp1 = Vec::new();
-    enc.compress_into_with_caps(&input, &mut comp1, &mut tracker, 17, &mut stage)
+    // Small output chunk cap + small input chunk cap exercises multi-round dynamic spare-capacity growth & reuse.
+    let mut comp1 = vec![0x77_u8; 3];
+    enc.compress_into_with_caps(&input, &mut comp1, &mut tracker, 17, 64)
         .unwrap();
+    assert_eq!(&comp1[..3], &[0x77, 0x77, 0x77]);
     assert!(enc.stream.next_in.is_null());
     assert!(enc.stream.next_out.is_null());
     assert_eq!(enc.stream.avail_in, 0);
@@ -109,7 +111,7 @@ fn test_streaming_encoder_decoder_reuse_and_small_chunks() {
     let mut dec = InflateDecoder::new().unwrap();
     let mut out1 = vec![0_u8; input.len()];
     assert_eq!(
-        dec.decompress_bounded_with_cap(&comp1, &mut out1, 0, 19)
+        dec.decompress_bounded_with_cap(&comp1[3..], &mut out1, 0, 19)
             .unwrap(),
         input.len()
     );
@@ -126,6 +128,34 @@ fn test_streaming_encoder_decoder_reuse_and_small_chunks() {
         small.len()
     );
     assert_eq!(out2, small);
+
+    // Prefix decompression tolerates trailing bytes and overlong streams, while rejecting bombs & truncations.
+    let mut trailing = comp2.clone();
+    trailing.extend_from_slice(&[0xff, 0x00, 0xaa, 0x55]);
+    let mut p_out = vec![0_u8; small.len()];
+    assert_eq!(
+        dec.decompress_prefix_bounded(&trailing, &mut p_out, 0)
+            .unwrap(),
+        small.len()
+    );
+    assert_eq!(&p_out, small);
+
+    let mut short_prefix = vec![0_u8; 8];
+    assert_eq!(
+        dec.decompress_prefix_bounded(&comp1[3..], &mut short_prefix, 0)
+            .unwrap(),
+        8
+    );
+    assert_eq!(&short_prefix, &input[..8]);
+
+    let mut bomb_out = vec![0_u8; 4096];
+    let mut zeros_comp = Vec::new();
+    enc.compress_into(&vec![0_u8; 4096], &mut zeros_comp, &mut tracker)
+        .unwrap();
+    assert!(matches!(
+        dec.decompress_prefix_bounded(&zeros_comp, &mut bomb_out, 5),
+        Err(TiffError::CompressionBomb { .. })
+    ));
 }
 
 #[test]
@@ -205,13 +235,12 @@ fn test_invalid_inputs_and_alloc_limits() {
 fn test_drop_premature_stream_does_not_panic() {
     // Partially compress and drop encoder before Z_STREAM_END (deflateEnd returns Z_DATA_ERROR, ignored).
     let mut enc = DeflateEncoder::new(6).unwrap();
-    let mut stage = [0_u8; 8];
     let mut out = Vec::new();
     let opts = OpenOptions::new().with_max_cumulated_mem_alloc(1);
     let mut tracker = AllocTracker::new(&opts);
     let big: Vec<u8> = (0..1024_usize).map(|i| (i * 19) as u8).collect();
     let err = enc
-        .compress_into_with_caps(&big, &mut out, &mut tracker, 512, &mut stage)
+        .compress_into_with_caps(&big, &mut out, &mut tracker, 512, 8)
         .unwrap_err();
     assert!(matches!(err, TiffError::AllocationLimitExceeded { .. }));
     assert!(out.is_empty());
@@ -221,4 +250,27 @@ fn test_drop_premature_stream_does_not_panic() {
     assert_eq!(enc.stream.avail_out, 0);
     assert_eq!(tracker.current_cumulated(), 0);
     drop(enc);
+
+    // Mid-stream OOM truncates partial writes back to `start` without leaving partial compressed bytes.
+    let mut enc2 = DeflateEncoder::new(6).unwrap();
+    let mut prefixed = vec![0xAB_u8; 4];
+    let opts2 = OpenOptions::new().with_max_cumulated_mem_alloc(12);
+    let mut tracker2 = AllocTracker::new(&opts2);
+    let err2 = enc2
+        .compress_into_with_caps(&big, &mut prefixed, &mut tracker2, 512, 8)
+        .unwrap_err();
+    assert!(matches!(err2, TiffError::AllocationLimitExceeded { .. }));
+    assert_eq!(prefixed, vec![0xAB_u8; 4]);
+    let mut zvec = Vec::new();
+    let err3 = zlib_compress(&big, 6, &mut AllocTracker::new(&opts2)).unwrap_err();
+    assert!(matches!(err3, TiffError::AllocationLimitExceeded { .. }));
+    let mut t_zero = AllocTracker::new(&OpenOptions::new().with_max_cumulated_mem_alloc(8));
+    assert!(enc2
+        .compress_into_with_caps(&big, &mut zvec, &mut t_zero, 512, 8)
+        .is_err());
+    assert!(zvec.is_empty());
+    assert_eq!(t_zero.current_cumulated(), 8);
+    t_zero.record_free(zvec.capacity());
+    assert_eq!(t_zero.current_cumulated(), 0);
+    drop(enc2);
 }

@@ -41,8 +41,8 @@ use tiff_io::codec_hooks::{CodecDirSnapshot, CodecFieldVal, NoopCodecIoContext};
 use tiff_io::{FileIo, NoopDiagnosticHandler, TagValue};
 
 use super::{
-    ffi, lzma_ret_label, stream_buffer_bound, LzmaCodec, LzmaStreamGuard, LZMA_PRESET_DEFAULT,
-    LZMA_PRESET_EXTREME,
+    delta_dist_for_bps, ffi, lzma_ret_label, stream_buffer_bound, LzmaCodec, LzmaStreamGuard,
+    LZMA_PRESET_DEFAULT, LZMA_PRESET_EXTREME,
 };
 use crate::codec::{ChunkInfo, CompressionCodec};
 use crate::pipeline::TiffPipeline;
@@ -166,6 +166,11 @@ fn version_layout_tags_and_predictors() {
     assert!(codec.supports_predictor());
     assert!(!codec.codec_fields().is_empty());
     assert_eq!(codec.preset(), LZMA_PRESET_DEFAULT);
+    assert_eq!(
+        codec.max_compression_ratio(&dir_snapshot(PREDICTOR_NONE, SAMPLEFORMAT_UINT, 8)),
+        1
+    );
+    assert_eq!(codec.vget_field(TIFFTAG_PREDICTOR), None);
     codec.set_max_ratio(50_000);
 
     // Valid presets including extreme flag bit as I32/U32/U16
@@ -278,7 +283,12 @@ fn version_layout_tags_and_predictors() {
         ),
         Err(TiffError::Unsupported(_))
     ));
+    assert_eq!(
+        cloned.vget_field(TIFFTAG_PREDICTOR),
+        Some(CodecFieldVal::U16(PREDICTOR_NONE))
+    );
     cloned.cleanup();
+    assert_eq!(cloned.vget_field(TIFFTAG_PREDICTOR), None);
 }
 
 #[test]
@@ -298,11 +308,14 @@ fn roundtrip_presets_uniform_memlimit_and_errors() {
             .unwrap();
         assert_eq!(&compressed[..2], &[0x99, 0x99]);
         let compressed = &compressed[2..];
-        // Verify single .xz stream magic `FD 37 7A 58 5A 00` and CHECK_NONE (`0x00, 0x00`).
+        // Verify single .xz stream magic `FD 37 7A 58 5A 00`, CHECK_NONE (`0x00, 0x00`),
+        // and Delta+LZMA2 filter chain (`flags = 0x01`, `LZMA_FILTER_DELTA = 0x03`).
         assert_eq!(
             &compressed[..8],
             &[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00, 0x00, 0x00]
         );
+        assert_eq!(compressed[13], 0x01);
+        assert_eq!(compressed[14], 0x03);
         let mut out = vec![0u8; payload.len()];
         let n = dec
             .decode_chunk(compressed, &mut out, &chunk_info(payload.len()), &mut tracker)
@@ -310,6 +323,39 @@ fn roundtrip_presets_uniform_memlimit_and_errors() {
         assert_eq!(n, payload.len());
         assert_eq!(out, payload);
     }
+
+    // Verify Delta distance parity with system libtiff.so.6 across BitsPerSample values,
+    // and verify decoding single-filter (easy_encoder) streams as well.
+    assert_eq!(delta_dist_for_bps(1), 1);
+    assert_eq!(delta_dist_for_bps(12), 1);
+    assert_eq!(delta_dist_for_bps(20), 1);
+    for (bps, expected_dist) in [(8u16, 1u8), (16, 2), (24, 3), (32, 4), (64, 8)] {
+        assert_eq!(delta_dist_for_bps(bps), u32::from(expected_dist));
+        let mut ci = chunk_info(payload.len());
+        ci.bits_per_sample = bps;
+        let mut c_bps = Vec::new();
+        enc.encode_chunk(&payload, &mut c_bps, &ci, &mut tracker).unwrap();
+        assert_eq!(c_bps[13], 0x01);
+        assert_eq!(c_bps[14], 0x03);
+        assert_eq!(c_bps[16], expected_dist - 1);
+        let mut out_bps = vec![0u8; payload.len()];
+        assert_eq!(
+            dec.decode_chunk(&c_bps, &mut out_bps, &ci, &mut tracker).unwrap(),
+            payload.len()
+        );
+        assert_eq!(out_bps, payload);
+    }
+
+    let mut single_filter = vec![0u8; payload.len() + 256];
+    let sf_len = super::encode_with_guard(0, &payload, &mut single_filter).unwrap();
+    assert_eq!(single_filter[13], 0x00); // 1 filter (LZMA2 only)
+    let mut sf_out = vec![0u8; payload.len()];
+    assert_eq!(
+        dec.decode_chunk(&single_filter[..sf_len], &mut sf_out, &chunk_info(payload.len()), &mut tracker)
+            .unwrap(),
+        payload.len()
+    );
+    assert_eq!(sf_out, payload);
 
     // Uniform 256 KiB strip roundtrip.
     let zeros = vec![0u8; 256 * 1024];
@@ -367,7 +413,7 @@ fn roundtrip_presets_uniform_memlimit_and_errors() {
         dec.decode_chunk(
             &compressed_p6,
             &mut out_tight,
-            &chunk_info(payload.len()),
+            &chunk_info(0),
             &mut exhausted
         ),
         Err(TiffError::AllocationLimitExceeded {
@@ -384,12 +430,66 @@ fn roundtrip_presets_uniform_memlimit_and_errors() {
         .unwrap_err();
     assert!(matches!(err_default_limit, TiffError::Codec { .. }));
 
-    // Output buffer smaller than stream content hits LZMA_OK -> Codec error.
+    // Trailing garbage after LZMA_STREAM_END is ignored cleanly (`tif_lzma.c` parity).
+    let mut trailing = compressed_p6.clone();
+    trailing.extend_from_slice(&[0xFF, 0x00, 0x12, 0x34, 0x56]);
+    let mut trail_out = vec![0u8; payload.len() + 32];
+    assert_eq!(
+        dec.decode_chunk(&trailing, &mut trail_out, &chunk_info(payload.len()), &mut tracker)
+            .unwrap(),
+        payload.len()
+    );
+    assert_eq!(&trail_out[..payload.len()], &payload[..]);
+
+    // Stream longer than strip fills `out` cleanly before end-of-stream (`tif_lzma.c` parity).
     let mut small = vec![0u8; 512];
+    assert_eq!(
+        dec.decode_chunk(&compressed_p6, &mut small, &chunk_info(512), &mut tracker)
+            .unwrap(),
+        512
+    );
+    assert_eq!(&small[..], &payload[..512]);
+
+    // Pre-decode tracker.check_limit rejects expected_decoded_bytes exceeding single limit.
+    let mut pre_lim = AllocTracker::new(&OpenOptions::new().with_max_single_mem_alloc(128));
     assert!(matches!(
-        dec.decode_chunk(&compressed_p6, &mut small, &chunk_info(512), &mut tracker),
-        Err(TiffError::Codec { .. })
+        dec.decode_chunk(&compressed_p6, &mut small, &chunk_info(256), &mut pre_lim),
+        Err(TiffError::AllocationLimitExceeded {
+            cumulated: false,
+            ..
+        })
     ));
+
+    // Post-decode tracker.check_limit(produced) when preset-0 decoder memusage (~330 KiB) fits
+    // within max_single (2 MiB) yet produced (3 MiB) exceeds max_single (`expected_decoded_bytes == 0`).
+    let big_zeros = vec![0u8; 3 * 1024 * 1024];
+    enc.vset_field(TIFFTAG_LZMAPRESET, CodecFieldVal::U32(0)).unwrap();
+    let mut comp_big_zeros = Vec::new();
+    enc.encode_chunk(&big_zeros, &mut comp_big_zeros, &chunk_info(big_zeros.len()), &mut tracker)
+        .unwrap();
+    enc.vset_field(TIFFTAG_LZMAPRESET, CodecFieldVal::U32(6)).unwrap();
+    let mut post_lim = AllocTracker::new(&OpenOptions::new().with_max_single_mem_alloc(2 * 1024 * 1024));
+    let mut big_zero_out = vec![0u8; 3 * 1024 * 1024];
+    assert!(matches!(
+        dec.decode_chunk(&comp_big_zeros, &mut big_zero_out, &chunk_info(0), &mut post_lim),
+        Err(TiffError::AllocationLimitExceeded {
+            cumulated: false,
+            ..
+        })
+    ));
+    let mut big_zero_overlong = vec![0u8; 2_500_000];
+    assert!(matches!(
+        dec.decode_chunk(&comp_big_zeros, &mut big_zero_overlong, &chunk_info(0), &mut post_lim),
+        Err(TiffError::AllocationLimitExceeded {
+            cumulated: false,
+            ..
+        })
+    ));
+
+    // memlimit == u64::MAX must saturate without overflow panic (`rev-sec-s4` #9).
+    let dummy_guard = LzmaStreamGuard::new();
+    let err_sat = LzmaCodec::memlimit_exceeded_err(&dummy_guard, u64::MAX, false, &tracker);
+    assert!(matches!(err_sat, TiffError::Codec { .. }));
 
     // Corrupt / truncated stream -> Codec error (including LZMA_DATA_ERROR / LZMA_FORMAT_ERROR).
     let mut corrupt = compressed_p6.clone();
@@ -435,6 +535,60 @@ fn roundtrip_presets_uniform_memlimit_and_errors() {
         matches!(bomb_res, Err(TiffError::CompressionBomb { .. })),
         "expected CompressionBomb, got {bomb_res:?}"
     );
+    // Padded trailing garbage passes pre-check yet fails post-decode consumed-ratio bomb check.
+    let mut padded_bomb = zcomp.clone();
+    padded_bomb.extend_from_slice(&[0u8; 300]);
+    dec.set_max_ratio(1000);
+    assert!(matches!(
+        dec.decode_chunk(&padded_bomb, &mut zout, &chunk_info(0), &mut tracker),
+        Err(TiffError::CompressionBomb { .. })
+    ));
+    // Exact-ratio and truncated probe_over_ratio_limit paths.
+    let probe_src = vec![0x33u8; 4096];
+    let mut probe_comp = Vec::new();
+    enc.vset_field(TIFFTAG_LZMAPRESET, CodecFieldVal::U32(0)).unwrap();
+    enc.encode_chunk(&probe_src, &mut probe_comp, &chunk_info(probe_src.len()), &mut tracker)
+        .unwrap();
+    let exact_bytes = vec![0x33u8; probe_comp.len() * 50];
+    let mut exact_comp = Vec::new();
+    enc.encode_chunk(&exact_bytes, &mut exact_comp, &chunk_info(exact_bytes.len()), &mut tracker)
+        .unwrap();
+    assert_eq!(exact_comp.len(), probe_comp.len());
+    dec.set_max_ratio(50);
+    let mut exact_out = vec![0u8; exact_bytes.len() + 64];
+    assert_eq!(
+        dec.decode_chunk(&exact_comp, &mut exact_out, &chunk_info(0), &mut tracker)
+            .unwrap(),
+        exact_bytes.len()
+    );
+    assert_eq!(&exact_out[..exact_bytes.len()], &exact_bytes);
+    dec.set_max_ratio(1);
+    assert!(matches!(
+        dec.decode_chunk(&exact_comp, &mut exact_out, &chunk_info(0), &mut tracker),
+        Err(TiffError::CompressionBomb { .. })
+    ));
+    let mut trunc_guess = probe_comp.len() - 2;
+    let (trunc_bytes, trunc_comp) = loop {
+        let candidate = vec![0x33u8; trunc_guess * 50];
+        let mut comp = Vec::new();
+        enc.encode_chunk(&candidate, &mut comp, &chunk_info(candidate.len()), &mut tracker)
+            .unwrap();
+        if comp.len() - 2 == trunc_guess {
+            break (candidate, comp);
+        }
+        trunc_guess = comp.len() - 2;
+    };
+    dec.set_max_ratio(50);
+    let mut tp_out = vec![0u8; trunc_bytes.len() + 64];
+    assert!(matches!(
+        dec.decode_chunk(
+            &trunc_comp[..trunc_comp.len() - 2],
+            &mut tp_out,
+            &chunk_info(0),
+            &mut tracker
+        ),
+        Err(TiffError::Codec { .. })
+    ));
     dec.set_max_ratio(100_000);
 
     // Tight tracker during encode_chunk.
@@ -452,6 +606,8 @@ fn roundtrip_presets_uniform_memlimit_and_errors() {
     }
     let mut guard = LzmaStreamGuard::new();
     assert!(guard.init_easy_encoder(99).is_err());
+    assert!(guard.init_delta_lzma2_encoder(99, 1).is_err());
+    assert!(guard.init_delta_lzma2_encoder(0, 999).is_err());
     assert!(guard.init_stream_decoder(1024, 0xFFFF).is_err());
     let mut enc_guard = LzmaStreamGuard::new();
     enc_guard.init_easy_encoder(0).unwrap();

@@ -29,19 +29,19 @@
 //! `LZMA_PRESET_EXTREME` bit) and decodes with strict `memlimit` and
 //! `CompressionBombGuard` bounds via RAII `Drop` guards (`lzma_end`).
 
-use std::ffi::{c_char, c_uint, CStr};
-use std::mem::{align_of, offset_of, size_of};
+use std::ffi::{c_char, c_uint, c_void, CStr};
+use std::fmt;
+use std::mem::{align_of, offset_of, size_of, MaybeUninit};
 use std::ptr::{null, null_mut};
 
 use tiff_core::alloc::AllocTracker;
 use tiff_core::error::{TiffError, TiffResult};
-use tiff_core::tags::{
-    COMPRESSION_LZMA, PREDICTOR_NONE, SAMPLEFORMAT_IEEEFP, TIFFTAG_LZMAPRESET, TIFFTAG_PREDICTOR,
-};
+use tiff_core::tags::{COMPRESSION_LZMA, SAMPLEFORMAT_IEEEFP, TIFFTAG_LZMAPRESET, TIFFTAG_PREDICTOR};
 use tiff_io::codec_hooks::{CodecDirSnapshot, CodecFieldVal, CodecIoContext};
 use tiff_io::field::{codec_fields_for_scheme, FieldDescriptor};
 
 use crate::codec::{check_out_capacity, ChunkInfo, CompressionBombGuard, CompressionCodec};
+use crate::deflate::{clamp_output_limit, encode_to_spare};
 use crate::predictor::PredictorKind;
 
 /// Default LZMA preset matching `LZMA_PRESET_DEFAULT` (`6`) in upstream `tif_lzma.c`.
@@ -57,6 +57,8 @@ const LZMA_PRESET_MAX_LEVEL: u32 = 9;
 const DEFAULT_DECODE_MEMLIMIT: u64 = 128 * 1024 * 1024;
 /// Default compression bomb ratio limit (accommodates legitimate uniform strips under LZMA2).
 const DEFAULT_MAX_BOMB_RATIO: u64 = 100_000;
+/// Upstream LibTIFF `TIFFGetMaxCompressionRatio` value for LZMA (`1`).
+const TIFF_LZMA_MAX_COMPRESSION_RATIO: u64 = 1;
 
 pub(crate) mod ffi {
     use std::ffi::{c_char, c_uint, c_void};
@@ -68,6 +70,108 @@ pub(crate) mod ffi {
 
     pub(crate) const LZMA_FINISH: c_uint = 3;
     pub(crate) const LZMA_CHECK_NONE: c_uint = 0;
+
+    pub(crate) const LZMA_FILTER_DELTA: u64 = 0x03;
+    pub(crate) const LZMA_FILTER_LZMA2: u64 = 0x21;
+    pub(crate) const LZMA_VLI_UNKNOWN: u64 = u64::MAX;
+    pub(crate) const LZMA_DELTA_TYPE_BYTE: c_uint = 0;
+    pub(crate) const LZMA_DELTA_DIST_MIN: u32 = 1;
+    pub(crate) const LZMA_DELTA_DIST_MAX: u32 = 256;
+
+    /// Exact ABI-compatible `lzma_filter` layout from `<lzma/filter.h>`.
+    #[repr(C)]
+    pub(crate) struct LzmaFilter {
+        pub(crate) id: u64,
+        pub(crate) options: *mut c_void,
+    }
+
+    /// Exact ABI-compatible `lzma_options_delta` layout from `<lzma/delta.h>`.
+    #[repr(C)]
+    pub(crate) struct LzmaOptionsDelta {
+        pub(crate) type_: c_uint,
+        pub(crate) dist: u32,
+        pub(crate) reserved_int1: u32,
+        pub(crate) reserved_int2: u32,
+        pub(crate) reserved_int3: u32,
+        pub(crate) reserved_int4: u32,
+        pub(crate) reserved_ptr1: *mut c_void,
+        pub(crate) reserved_ptr2: *mut c_void,
+    }
+
+    impl LzmaOptionsDelta {
+        pub(crate) const fn zeroed() -> Self {
+            Self {
+                type_: 0,
+                dist: 0,
+                reserved_int1: 0,
+                reserved_int2: 0,
+                reserved_int3: 0,
+                reserved_int4: 0,
+                reserved_ptr1: null_mut(),
+                reserved_ptr2: null_mut(),
+            }
+        }
+    }
+
+    /// Exact ABI-compatible `lzma_options_lzma` layout from `<lzma/lzma12.h>`.
+    #[repr(C)]
+    pub(crate) struct LzmaOptionsLzma {
+        pub(crate) dict_size: u32,
+        pub(crate) preset_dict: *const u8,
+        pub(crate) preset_dict_size: u32,
+        pub(crate) lc: u32,
+        pub(crate) lp: u32,
+        pub(crate) pb: u32,
+        pub(crate) mode: c_uint,
+        pub(crate) nice_len: u32,
+        pub(crate) mf: c_uint,
+        pub(crate) depth: u32,
+        pub(crate) ext_flags: u32,
+        pub(crate) ext_size_low: u32,
+        pub(crate) ext_size_high: u32,
+        pub(crate) reserved_int4: u32,
+        pub(crate) reserved_int5: u32,
+        pub(crate) reserved_int6: u32,
+        pub(crate) reserved_int7: u32,
+        pub(crate) reserved_int8: u32,
+        pub(crate) reserved_enum1: c_uint,
+        pub(crate) reserved_enum2: c_uint,
+        pub(crate) reserved_enum3: c_uint,
+        pub(crate) reserved_enum4: c_uint,
+        pub(crate) reserved_ptr1: *mut c_void,
+        pub(crate) reserved_ptr2: *mut c_void,
+    }
+
+    impl LzmaOptionsLzma {
+        pub(crate) const fn zeroed() -> Self {
+            Self {
+                dict_size: 0,
+                preset_dict: null(),
+                preset_dict_size: 0,
+                lc: 0,
+                lp: 0,
+                pb: 0,
+                mode: 0,
+                nice_len: 0,
+                mf: 0,
+                depth: 0,
+                ext_flags: 0,
+                ext_size_low: 0,
+                ext_size_high: 0,
+                reserved_int4: 0,
+                reserved_int5: 0,
+                reserved_int6: 0,
+                reserved_int7: 0,
+                reserved_int8: 0,
+                reserved_enum1: 0,
+                reserved_enum2: 0,
+                reserved_enum3: 0,
+                reserved_enum4: 0,
+                reserved_ptr1: null_mut(),
+                reserved_ptr2: null_mut(),
+            }
+        }
+    }
 
     /// Exact ABI-compatible `lzma_stream` layout from `<lzma/base.h>`.
     #[repr(C)]
@@ -121,9 +225,16 @@ pub(crate) mod ffi {
     extern "C" {
         pub(crate) fn lzma_version_number() -> u32;
         pub(crate) fn lzma_version_string() -> *const c_char;
+        pub(crate) fn lzma_lzma_preset(options: *mut LzmaOptionsLzma, preset: u32) -> u8;
+        #[cfg(test)]
         pub(crate) fn lzma_easy_encoder(
             strm: *mut LzmaStream,
             preset: u32,
+            check: c_uint,
+        ) -> c_uint;
+        pub(crate) fn lzma_stream_encoder(
+            strm: *mut LzmaStream,
+            filters: *const LzmaFilter,
             check: c_uint,
         ) -> c_uint;
         pub(crate) fn lzma_stream_decoder(
@@ -140,6 +251,27 @@ pub(crate) mod ffi {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
+    assert!(size_of::<ffi::LzmaFilter>() == 16);
+    assert!(align_of::<ffi::LzmaFilter>() == 8);
+    assert!(offset_of!(ffi::LzmaFilter, id) == 0);
+    assert!(offset_of!(ffi::LzmaFilter, options) == 8);
+
+    assert!(size_of::<ffi::LzmaOptionsDelta>() == 40);
+    assert!(align_of::<ffi::LzmaOptionsDelta>() == 8);
+    assert!(offset_of!(ffi::LzmaOptionsDelta, type_) == 0);
+    assert!(offset_of!(ffi::LzmaOptionsDelta, dist) == 4);
+
+    assert!(size_of::<ffi::LzmaOptionsLzma>() == 112);
+    assert!(align_of::<ffi::LzmaOptionsLzma>() == 8);
+    assert!(offset_of!(ffi::LzmaOptionsLzma, dict_size) == 0);
+    assert!(offset_of!(ffi::LzmaOptionsLzma, lc) == 20);
+    assert!(offset_of!(ffi::LzmaOptionsLzma, lp) == 24);
+    assert!(offset_of!(ffi::LzmaOptionsLzma, pb) == 28);
+    assert!(offset_of!(ffi::LzmaOptionsLzma, mode) == 32);
+    assert!(offset_of!(ffi::LzmaOptionsLzma, nice_len) == 36);
+    assert!(offset_of!(ffi::LzmaOptionsLzma, mf) == 40);
+    assert!(offset_of!(ffi::LzmaOptionsLzma, depth) == 44);
+
     assert!(size_of::<ffi::LzmaStream>() == 136);
     assert!(align_of::<ffi::LzmaStream>() == 8);
     assert!(offset_of!(ffi::LzmaStream, next_in) == 0);
@@ -163,63 +295,137 @@ const _: () = {
 };
 
 /// RAII wrapper ensuring `lzma_end` runs on every scope exit or unwind.
+///
+/// The underlying `lzma_stream` is heap-pinned in a `Box` so its address remains
+/// stable across Rust moves while reused across strips/tiles.
 pub(crate) struct LzmaStreamGuard {
-    stream: ffi::LzmaStream,
+    stream: Box<ffi::LzmaStream>,
 }
+
+// SAFETY: `LzmaStreamGuard` exclusively owns its heap-pinned `lzma_stream` and all
+// `liblzma` internal allocations; `liblzma` holds no thread-local state.
+unsafe impl Send for LzmaStreamGuard {}
 
 impl LzmaStreamGuard {
     pub(crate) fn new() -> Self {
         Self {
-            stream: ffi::LzmaStream::zeroed(),
+            stream: Box::new(ffi::LzmaStream::zeroed()),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn init_easy_encoder(&mut self, preset: u32) -> TiffResult<()> {
-        // SAFETY: `self.stream` is initialized to `LZMA_STREAM_INIT` (`zeroed`) and remains pinned
-        // by `&mut self` for the `lzma_easy_encoder` initialization call.
-        let ret = unsafe { ffi::lzma_easy_encoder(&mut self.stream, preset, ffi::LZMA_CHECK_NONE) };
+        // SAFETY: `self.stream` is heap-pinned (`Box`) and initialized to `LZMA_STREAM_INIT`.
+        let ret = unsafe { ffi::lzma_easy_encoder(&mut *self.stream, preset, ffi::LZMA_CHECK_NONE) };
         if ret != ffi::LZMA_OK {
             return Err(lzma_error(ret, "lzma_easy_encoder"));
         }
         Ok(())
     }
 
+    pub(crate) fn init_delta_lzma2_encoder(
+        &mut self,
+        preset: u32,
+        delta_dist: u32,
+    ) -> TiffResult<()> {
+        let mut opt_lzma = ffi::LzmaOptionsLzma::zeroed();
+        // SAFETY: `opt_lzma` is zero-initialized and populated by `lzma_lzma_preset`.
+        if unsafe { ffi::lzma_lzma_preset(&mut opt_lzma, preset) } != 0 {
+            return Err(TiffError::InvalidTagValue {
+                tag: TIFFTAG_LZMAPRESET,
+                message: format!("invalid LZMA preset 0x{preset:08x}"),
+            });
+        }
+        let mut opt_delta = ffi::LzmaOptionsDelta {
+            type_: ffi::LZMA_DELTA_TYPE_BYTE,
+            dist: delta_dist,
+            ..ffi::LzmaOptionsDelta::zeroed()
+        };
+        let filters = [
+            ffi::LzmaFilter {
+                id: ffi::LZMA_FILTER_DELTA,
+                options: (&mut opt_delta as *mut ffi::LzmaOptionsDelta).cast::<c_void>(),
+            },
+            ffi::LzmaFilter {
+                id: ffi::LZMA_FILTER_LZMA2,
+                options: (&mut opt_lzma as *mut ffi::LzmaOptionsLzma).cast::<c_void>(),
+            },
+            ffi::LzmaFilter {
+                id: ffi::LZMA_VLI_UNKNOWN,
+                options: null_mut(),
+            },
+        ];
+        // SAFETY: `self.stream` is heap-pinned and `filters` is valid and `LZMA_VLI_UNKNOWN`-
+        // terminated; `lzma_stream_encoder` copies filter options internally during setup.
+        let ret = unsafe {
+            ffi::lzma_stream_encoder(&mut *self.stream, filters.as_ptr(), ffi::LZMA_CHECK_NONE)
+        };
+        if ret != ffi::LZMA_OK {
+            return Err(lzma_error(ret, "lzma_stream_encoder"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn init_stream_decoder(&mut self, memlimit: u64, flags: u32) -> TiffResult<()> {
-        // SAFETY: `self.stream` is initialized to `LZMA_STREAM_INIT` (`zeroed`).
-        let ret = unsafe { ffi::lzma_stream_decoder(&mut self.stream, memlimit, flags) };
+        // SAFETY: `self.stream` is heap-pinned (`Box`) and valid for `lzma_stream_decoder`.
+        let ret = unsafe { ffi::lzma_stream_decoder(&mut *self.stream, memlimit, flags) };
         if ret != ffi::LZMA_OK {
             return Err(lzma_error(ret, "lzma_stream_decoder"));
         }
         Ok(())
     }
 
-    fn code_finish(&mut self, input: &[u8], out: &mut [u8]) -> (c_uint, usize) {
+    fn code_finish_raw(
+        &mut self,
+        input: &[u8],
+        out_ptr: *mut u8,
+        out_len: usize,
+    ) -> (c_uint, usize, usize) {
         self.stream.next_in = input.as_ptr();
         self.stream.avail_in = input.len();
-        self.stream.next_out = out.as_mut_ptr();
-        self.stream.avail_out = out.len();
-        // SAFETY: `self.stream` was initialized via `lzma_easy_encoder` or `lzma_stream_decoder`;
-        // `input` and `out` are disjoint valid slices for the duration of this synchronous call.
-        let ret = unsafe { ffi::lzma_code(&mut self.stream, ffi::LZMA_FINISH) };
-        let written = out.len().saturating_sub(self.stream.avail_out);
+        self.stream.next_out = out_ptr;
+        self.stream.avail_out = out_len;
+        // SAFETY: `self.stream` was initialized via `lzma_*_encoder` or `lzma_stream_decoder`;
+        // `input` and `out_ptr..out_ptr + out_len` are disjoint valid buffers.
+        let ret = unsafe { ffi::lzma_code(&mut *self.stream, ffi::LZMA_FINISH) };
+        let written = out_len.saturating_sub(self.stream.avail_out);
+        let consumed = input.len().saturating_sub(self.stream.avail_in);
         self.stream.next_in = null();
         self.stream.avail_in = 0;
         self.stream.next_out = null_mut();
         self.stream.avail_out = 0;
-        (ret, written)
+        (ret, written, consumed)
     }
 
-    pub(crate) fn finish_encode(&mut self, input: &[u8], out: &mut [u8]) -> TiffResult<usize> {
-        let (ret, written) = self.code_finish(input, out);
+    fn finish_encode_raw(
+        &mut self,
+        input: &[u8],
+        out_ptr: *mut u8,
+        out_len: usize,
+    ) -> TiffResult<usize> {
+        let (ret, written, _) = self.code_finish_raw(input, out_ptr, out_len);
         if ret != ffi::LZMA_STREAM_END {
             return Err(lzma_error(ret, "lzma_code(encode)"));
         }
         Ok(written)
     }
 
+    fn finish_encode_uninit(
+        &mut self,
+        input: &[u8],
+        out: &mut [MaybeUninit<u8>],
+    ) -> TiffResult<usize> {
+        self.finish_encode_raw(input, out.as_mut_ptr().cast::<u8>(), out.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_encode(&mut self, input: &[u8], out: &mut [u8]) -> TiffResult<usize> {
+        self.finish_encode_raw(input, out.as_mut_ptr(), out.len())
+    }
+
     pub(crate) fn memusage(&self) -> u64 {
         // SAFETY: `self.stream` is a valid initialized `lzma_stream`.
-        unsafe { ffi::lzma_memusage(&self.stream) }
+        unsafe { ffi::lzma_memusage(&*self.stream) }
     }
 }
 
@@ -228,7 +434,7 @@ impl Drop for LzmaStreamGuard {
         // SAFETY: `lzma_end` is safe to call on any `LzmaStream` initialized via `zeroed()` or
         // an `lzma_*_encoder`/`lzma_*_decoder` initializer, and frees all internal state once.
         unsafe {
-            ffi::lzma_end(&mut self.stream);
+            ffi::lzma_end(&mut *self.stream);
         }
     }
 }
@@ -267,18 +473,54 @@ pub(crate) fn stream_buffer_bound(in_len: usize) -> TiffResult<usize> {
     Ok(bound)
 }
 
+#[cfg(test)]
 pub(crate) fn encode_with_guard(preset: u32, input: &[u8], out: &mut [u8]) -> TiffResult<usize> {
     let mut guard = LzmaStreamGuard::new();
     guard.init_easy_encoder(preset)?;
     guard.finish_encode(input, out)
 }
 
+pub(crate) fn delta_dist_for_bps(bits_per_sample: u16) -> u32 {
+    if bits_per_sample != 0 && bits_per_sample.is_multiple_of(8) {
+        u32::from(bits_per_sample / 8)
+            .clamp(ffi::LZMA_DELTA_DIST_MIN, ffi::LZMA_DELTA_DIST_MAX)
+    } else {
+        ffi::LZMA_DELTA_DIST_MIN
+    }
+}
+
 /// TIFF LZMA2 (`COMPRESSION_LZMA` = 34925) `.xz` compression and decompression codec.
-#[derive(Debug, Clone)]
 pub struct LzmaCodec {
     preset: u32,
-    predictor: u16,
+    predictor: Option<u16>,
     max_ratio: u64,
+    enc_stream: Option<LzmaStreamGuard>,
+    dec_stream: Option<LzmaStreamGuard>,
+}
+
+impl fmt::Debug for LzmaCodec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LzmaCodec")
+            .field("preset", &self.preset)
+            .field("predictor", &self.predictor)
+            .field("max_ratio", &self.max_ratio)
+            .field("has_enc_stream", &self.enc_stream.is_some())
+            .field("has_dec_stream", &self.dec_stream.is_some())
+            .finish()
+    }
+}
+
+impl Clone for LzmaCodec {
+    fn clone(&self) -> Self {
+        Self {
+            preset: self.preset,
+            predictor: self.predictor,
+            max_ratio: self.max_ratio,
+            // Re-create stateful contexts lazily per clone rather than sharing raw streams.
+            enc_stream: None,
+            dec_stream: None,
+        }
+    }
 }
 
 impl Default for LzmaCodec {
@@ -292,9 +534,17 @@ impl LzmaCodec {
     pub fn new() -> Self {
         Self {
             preset: LZMA_PRESET_DEFAULT,
-            predictor: PREDICTOR_NONE,
+            predictor: None,
             max_ratio: DEFAULT_MAX_BOMB_RATIO,
+            enc_stream: None,
+            dec_stream: None,
         }
+    }
+
+    /// Returns the upstream `TIFFGetMaxCompressionRatio` bound for LZMA (`1`).
+    #[allow(dead_code)]
+    pub(crate) fn max_compression_ratio(&self, _dir: &CodecDirSnapshot) -> u64 {
+        TIFF_LZMA_MAX_COMPRESSION_RATIO
     }
 
     /// Returns the runtime `liblzma` version number (`lzma_version_number()`).
@@ -373,7 +623,7 @@ impl LzmaCodec {
         Ok((budget as u64, true))
     }
 
-    fn validate_dir_predictor(&mut self, dir: &CodecDirSnapshot) -> TiffResult<()> {
+    fn validate_dir_predictor(&self, dir: &CodecDirSnapshot) -> TiffResult<()> {
         let kind = PredictorKind::from_u16(dir.predictor)?;
         let supported = match kind {
             PredictorKind::None => true,
@@ -392,8 +642,48 @@ impl LzmaCodec {
                 dir.bits_per_sample
             )));
         }
-        self.predictor = dir.predictor;
         Ok(())
+    }
+
+    fn memlimit_exceeded_err(
+        guard: &LzmaStreamGuard,
+        memlimit: u64,
+        limited_by_tracker: bool,
+        tracker: &AllocTracker,
+    ) -> TiffError {
+        let needed = guard.memusage().min(usize::MAX as u64) as usize;
+        let requested = needed.max((memlimit.min(usize::MAX as u64) as usize).saturating_add(1));
+        if limited_by_tracker {
+            Self::alloc_limit_error(tracker, requested)
+        } else {
+            TiffError::Codec {
+                scheme: COMPRESSION_LZMA,
+                message: format!(
+                    "LZMA decoder memory usage ({needed} bytes) exceeds limit ({memlimit} bytes)"
+                ),
+            }
+        }
+    }
+
+    fn probe_over_ratio_limit(
+        guard: &mut LzmaStreamGuard,
+        tail_in: &[u8],
+        produced: usize,
+        cap: usize,
+    ) -> TiffResult<usize> {
+        let mut probe = [0_u8; 1];
+        let (p_ret, p_written, p_consumed) = guard.code_finish_raw(tail_in, probe.as_mut_ptr(), 1);
+        if p_written > 0 {
+            return Err(TiffError::CompressionBomb {
+                decoded: (produced as u64).saturating_add(1),
+                limit: cap as u64,
+            });
+        }
+        if p_ret == ffi::LZMA_STREAM_END {
+            Ok(p_consumed)
+        } else {
+            Err(lzma_error(p_ret, "lzma_code(decode)"))
+        }
     }
 }
 
@@ -447,7 +737,7 @@ impl CompressionCodec for LzmaCodec {
                     message: "expected valid predictor integer".to_string(),
                 })?;
                 PredictorKind::from_u16(pred)?;
-                self.predictor = pred;
+                self.predictor = Some(pred);
                 Ok(true)
             }
             _ => Ok(false),
@@ -457,7 +747,7 @@ impl CompressionCodec for LzmaCodec {
     fn vget_field(&self, tag: u32) -> Option<CodecFieldVal> {
         match tag {
             TIFFTAG_LZMAPRESET => Some(CodecFieldVal::I32(self.preset as i32)),
-            TIFFTAG_PREDICTOR => Some(CodecFieldVal::U16(self.predictor)),
+            TIFFTAG_PREDICTOR => self.predictor.map(CodecFieldVal::U16),
             _ => None,
         }
     }
@@ -482,6 +772,7 @@ impl CompressionCodec for LzmaCodec {
         tracker: &mut AllocTracker,
     ) -> TiffResult<usize> {
         check_out_capacity(self.scheme(), self.name(), out.len(), chunk.expected_decoded_bytes)?;
+        tracker.check_limit(chunk.expected_decoded_bytes, "LzmaCodec::decode_chunk")?;
         if input.is_empty() {
             return if out.is_empty() && chunk.expected_decoded_bytes == 0 {
                 Ok(0)
@@ -498,38 +789,43 @@ impl CompressionCodec for LzmaCodec {
             chunk.expected_decoded_bytes.max(out.len()),
         );
         bomb_guard.check_output(input.len(), chunk.expected_decoded_bytes as u64)?;
+        let cap = clamp_output_limit(out.len(), input.len(), self.max_ratio);
 
         let (memlimit, limited_by_tracker) = Self::compute_decode_memlimit(tracker)?;
-        let mut guard = LzmaStreamGuard::new();
+        let guard = self.dec_stream.get_or_insert_with(LzmaStreamGuard::new);
         guard.init_stream_decoder(memlimit, 0)?;
 
-        let (ret, produced) = guard.code_finish(input, out);
+        let (ret, produced, mut consumed) =
+            guard.code_finish_raw(input, out[..cap].as_mut_ptr(), cap);
         match ret {
-            ffi::LZMA_STREAM_END => {
-                bomb_guard.check_output(input.len(), produced as u64)?;
-                tracker.check_limit(produced, "LzmaCodec::decode_chunk")?;
-                Ok(produced)
-            }
+            ffi::LZMA_STREAM_END => {}
             ffi::LZMA_MEMLIMIT_ERROR => {
-                let needed = guard.memusage().min(usize::MAX as u64) as usize;
-                let requested = needed.max(memlimit as usize + 1);
-                if limited_by_tracker {
-                    Err(Self::alloc_limit_error(tracker, requested))
+                return Err(Self::memlimit_exceeded_err(
+                    guard,
+                    memlimit,
+                    limited_by_tracker,
+                    tracker,
+                ));
+            }
+            ffi::LZMA_OK => {
+                if produced == out.len() && !out.is_empty() {
+                    // Overlong last strip filled `out` cleanly before end-of-stream (`tif_lzma.c`).
+                    consumed = input.len();
+                } else if produced == cap && cap < out.len() {
+                    consumed +=
+                        Self::probe_over_ratio_limit(guard, &input[consumed..], produced, cap)?;
                 } else {
-                    Err(TiffError::Codec {
+                    return Err(TiffError::Codec {
                         scheme: COMPRESSION_LZMA,
-                        message: format!(
-                            "LZMA decoder memory usage ({needed} bytes) exceeds limit ({memlimit} bytes)"
-                        ),
-                    })
+                        message: "truncated LZMA stream".to_string(),
+                    });
                 }
             }
-            ffi::LZMA_OK => Err(TiffError::Codec {
-                scheme: COMPRESSION_LZMA,
-                message: "LZMA decompressed data exceeds output buffer capacity".to_string(),
-            }),
-            other => Err(lzma_error(other, "lzma_code(decode)")),
+            other => return Err(lzma_error(other, "lzma_code(decode)")),
         }
+        bomb_guard.check_output(consumed, produced as u64)?;
+        tracker.check_limit(produced, "LzmaCodec::decode_chunk")?;
+        Ok(produced)
     }
 
     fn setup_encode(&mut self, dir: &CodecDirSnapshot) -> TiffResult<()> {
@@ -544,20 +840,24 @@ impl CompressionCodec for LzmaCodec {
         &mut self,
         input: &[u8],
         out: &mut Vec<u8>,
-        _chunk: &ChunkInfo,
+        chunk: &ChunkInfo,
         tracker: &mut AllocTracker,
     ) -> TiffResult<()> {
         let bound = stream_buffer_bound(input.len())?;
-        let start = out.len();
-        tracker.try_reserve_vec(out, bound, "LzmaCodec::encode_chunk")?;
-        out.resize(start + bound, 0);
-
-        let written = encode_with_guard(self.preset, input, &mut out[start..])?;
-        out.truncate(start + written);
-        Ok(())
+        let preset = self.preset;
+        let delta_dist = delta_dist_for_bps(chunk.bits_per_sample);
+        let guard = self.enc_stream.get_or_insert_with(LzmaStreamGuard::new);
+        guard.init_delta_lzma2_encoder(preset, delta_dist)?;
+        encode_to_spare(out, bound, tracker, "LzmaCodec::encode_chunk", &mut |spare| {
+            guard.finish_encode_uninit(input, spare)
+        })
     }
 
-    fn cleanup(&mut self) {}
+    fn cleanup(&mut self) {
+        self.predictor = None;
+        self.enc_stream = None;
+        self.dec_stream = None;
+    }
 
     fn clone_codec(&self) -> Box<dyn CompressionCodec> {
         Box::new(self.clone())
