@@ -75,13 +75,23 @@ unsafe fn emit_overflow_diag(
     unsafe { emit_diagnostic_for_handle(tif, &diag) };
 }
 
+unsafe fn handle_module_name(tif: *mut TiffHandle) -> String {
+    if tif.is_null() {
+        return "libtiff".to_owned();
+    }
+    // SAFETY: Caller guarantees non-null `tif` points to a live `TiffHandle`.
+    unsafe { CStr::from_ptr((&*tif).filename_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// C ABI `_TIFFmalloc`: allocates `s` bytes via libc `malloc`, returning null for `s <= 0`.
 ///
 /// # Safety
 ///
 /// Non-null returned pointers must be freed via `_TIFFfree` or resized via `_TIFFrealloc`.
 #[no_mangle]
-pub unsafe extern "C" fn _TIFFmalloc(s: TmsizeT) -> *mut c_void {
+pub unsafe extern "C-unwind" fn _TIFFmalloc(s: TmsizeT) -> *mut c_void {
     ffi_guard_ptr(|| {
         if s <= 0 {
             return null_mut();
@@ -97,7 +107,7 @@ pub unsafe extern "C" fn _TIFFmalloc(s: TmsizeT) -> *mut c_void {
 ///
 /// Non-null returned pointers must be freed via `_TIFFfree` or resized via `_TIFFrealloc`.
 #[no_mangle]
-pub unsafe extern "C" fn _TIFFcalloc(nmemb: TmsizeT, siz: TmsizeT) -> *mut c_void {
+pub unsafe extern "C-unwind" fn _TIFFcalloc(nmemb: TmsizeT, siz: TmsizeT) -> *mut c_void {
     ffi_guard_ptr(|| {
         if nmemb <= 0 || siz <= 0 {
             return null_mut();
@@ -113,7 +123,7 @@ pub unsafe extern "C" fn _TIFFcalloc(nmemb: TmsizeT, siz: TmsizeT) -> *mut c_voi
 ///
 /// `p` must be null or previously returned by `_TIFFmalloc`/`_TIFFcalloc`/`_TIFFrealloc` and not yet freed.
 #[no_mangle]
-pub unsafe extern "C" fn _TIFFrealloc(p: *mut c_void, s: TmsizeT) -> *mut c_void {
+pub unsafe extern "C-unwind" fn _TIFFrealloc(p: *mut c_void, s: TmsizeT) -> *mut c_void {
     ffi_guard_ptr(|| {
         if s < 0 {
             return null_mut();
@@ -134,7 +144,7 @@ pub unsafe extern "C" fn _TIFFrealloc(p: *mut c_void, s: TmsizeT) -> *mut c_void
 ///
 /// `p` must be null or a live allocation returned by `_TIFF*alloc` and not previously freed.
 #[no_mangle]
-pub unsafe extern "C" fn _TIFFfree(p: *mut c_void) {
+pub unsafe extern "C-unwind" fn _TIFFfree(p: *mut c_void) {
     ffi_guard_void(|| {
         // SAFETY: Caller guarantees `p` is null or allocated by libc allocator.
         unsafe { free(p) };
@@ -147,7 +157,7 @@ pub unsafe extern "C" fn _TIFFfree(p: *mut c_void) {
 ///
 /// When `p` is non-null and `c > 0`, `[p, p + c)` must be valid writable memory.
 #[no_mangle]
-pub unsafe extern "C" fn _TIFFmemset(p: *mut c_void, v: c_int, c: TmsizeT) {
+pub unsafe extern "C-unwind" fn _TIFFmemset(p: *mut c_void, v: c_int, c: TmsizeT) {
     ffi_guard_void(|| {
         if p.is_null() || c <= 0 {
             return;
@@ -163,7 +173,7 @@ pub unsafe extern "C" fn _TIFFmemset(p: *mut c_void, v: c_int, c: TmsizeT) {
 ///
 /// When `d` and `s` are non-null and `c > 0`, `[s, s + c)` must be readable and `[d, d + c)` writable.
 #[no_mangle]
-pub unsafe extern "C" fn _TIFFmemcpy(d: *mut c_void, s: *const c_void, c: TmsizeT) {
+pub unsafe extern "C-unwind" fn _TIFFmemcpy(d: *mut c_void, s: *const c_void, c: TmsizeT) {
     ffi_guard_void(|| {
         if d.is_null() || s.is_null() || c <= 0 || std::ptr::eq(d, s) {
             return;
@@ -179,7 +189,7 @@ pub unsafe extern "C" fn _TIFFmemcpy(d: *mut c_void, s: *const c_void, c: Tmsize
 ///
 /// When `p1` and `p2` are non-null and `c > 0`, both must point to at least `c` readable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn _TIFFmemcmp(
+pub unsafe extern "C-unwind" fn _TIFFmemcmp(
     p1: *const c_void,
     p2: *const c_void,
     c: TmsizeT,
@@ -213,14 +223,16 @@ pub unsafe extern "C" fn _TIFFmemcmp(
 /// Non-null `tif` must be a valid [`TiffHandle`], `buffer` must be null or a live `_TIFF*alloc`
 /// pointer, and non-null `what` must be a valid NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn _TIFFCheckRealloc(
+pub unsafe extern "C-unwind" fn _TIFFCheckRealloc(
     tif: *mut TiffHandle,
     buffer: *mut c_void,
     nmemb: TmsizeT,
     elem_size: TmsizeT,
     what: *const c_char,
 ) -> *mut c_void {
-    ffi_guard_ptr(|| {
+    let mut pending_limit: Option<Diagnostic> = None;
+    let mut pending_fail: Option<Diagnostic> = None;
+    let cp = ffi_guard_ptr(|| {
         let mut cp = null_mut();
         if let Ok(total) = multiply_ssize(nmemb, elem_size, "alloc") {
             let total_usize = total as usize;
@@ -231,17 +243,12 @@ pub unsafe extern "C" fn _TIFFCheckRealloc(
                 0
             };
             if single_limit > 0 && total_usize > single_limit {
-                let tif_mod = if !tif.is_null() {
-                    // SAFETY: `tif` checked non-null.
-                    unsafe { (&*tif).filename.borrow().to_string_lossy().into_owned() }
-                } else {
-                    "libtiff".to_owned()
-                };
-                let limit_err =
-                    TiffError::single_alloc_limit(tif_mod, total_usize, single_limit);
-                let diag = limit_err.to_diagnostic();
-                // SAFETY: `tif` checked by `emit_diagnostic_for_handle`.
-                unsafe { emit_diagnostic_for_handle(tif, &diag) };
+                // SAFETY: `single_limit > 0` implies `tif` is non-null.
+                let tif_mod = unsafe { handle_module_name(tif) };
+                pending_limit = Some(
+                    TiffError::single_alloc_limit(tif_mod, total_usize, single_limit)
+                        .to_diagnostic(),
+                );
             } else {
                 // SAFETY: `total > 0`; `buffer` is null or libc-allocated.
                 cp = unsafe { realloc(buffer, total_usize) };
@@ -249,12 +256,8 @@ pub unsafe extern "C" fn _TIFFCheckRealloc(
         }
 
         if cp.is_null() {
-            let tif_mod = if !tif.is_null() {
-                // SAFETY: `tif` checked non-null.
-                unsafe { (&*tif).filename.borrow().to_string_lossy().into_owned() }
-            } else {
-                "libtiff".to_owned()
-            };
+            // SAFETY: Caller guarantees valid `tif` handle when non-null.
+            let tif_mod = unsafe { handle_module_name(tif) };
             let what_str = if what.is_null() {
                 "<unknown>".to_owned()
             } else {
@@ -263,7 +266,7 @@ pub unsafe extern "C" fn _TIFFCheckRealloc(
                     .to_string_lossy()
                     .into_owned()
             };
-            let diag = Diagnostic::error(
+            pending_fail = Some(Diagnostic::error(
                 tif_mod,
                 FMT_ALLOC_FAILED_ELEMENTS,
                 vec![
@@ -271,12 +274,19 @@ pub unsafe extern "C" fn _TIFFCheckRealloc(
                     DiagArg::I64(nmemb as i64),
                     DiagArg::I64(elem_size as i64),
                 ],
-            );
-            // SAFETY: `tif` checked by `emit_diagnostic_for_handle`.
-            unsafe { emit_diagnostic_for_handle(tif, &diag) };
+            ));
         }
         cp
-    })
+    });
+    if let Some(diag) = pending_limit {
+        // SAFETY: Dispatched outside `catch_unwind` so throwing C++ handlers unwind cleanly.
+        unsafe { emit_diagnostic_for_handle(tif, &diag) };
+    }
+    if let Some(diag) = pending_fail {
+        // SAFETY: Dispatched outside `catch_unwind` so throwing C++ handlers unwind cleanly.
+        unsafe { emit_diagnostic_for_handle(tif, &diag) };
+    }
+    cp
 }
 
 /// C ABI `_TIFFCheckMalloc`: checked allocation equivalent to `_TIFFCheckRealloc(tif, NULL, ...)`.
@@ -285,7 +295,7 @@ pub unsafe extern "C" fn _TIFFCheckRealloc(
 ///
 /// Non-null `tif` must be a valid [`TiffHandle`], and non-null `what` must be a NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn _TIFFCheckMalloc(
+pub unsafe extern "C-unwind" fn _TIFFCheckMalloc(
     tif: *mut TiffHandle,
     nmemb: TmsizeT,
     elem_size: TmsizeT,
@@ -301,7 +311,7 @@ pub unsafe extern "C" fn _TIFFCheckMalloc(
 ///
 /// Non-null `tif` must be a valid [`TiffHandle`] and non-null `module` a valid NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn _TIFFMultiply32(
+pub unsafe extern "C-unwind" fn _TIFFMultiply32(
     tif: *mut TiffHandle,
     first: u32,
     second: u32,
@@ -327,7 +337,7 @@ pub unsafe extern "C" fn _TIFFMultiply32(
 ///
 /// Non-null `tif` must be a valid [`TiffHandle`] and non-null `module` a valid NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn _TIFFMultiply64(
+pub unsafe extern "C-unwind" fn _TIFFMultiply64(
     tif: *mut TiffHandle,
     first: u64,
     second: u64,
@@ -353,7 +363,7 @@ pub unsafe extern "C" fn _TIFFMultiply64(
 ///
 /// Non-null `tif` must be a valid [`TiffHandle`] and non-null `module` a valid NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn _TIFFAdd64(
+pub unsafe extern "C-unwind" fn _TIFFAdd64(
     tif: *mut TiffHandle,
     first: u64,
     second: u64,
@@ -379,7 +389,7 @@ pub unsafe extern "C" fn _TIFFAdd64(
 ///
 /// Non-null `tif` must be a valid [`TiffHandle`] and non-null `module` a valid NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn _TIFFMultiplySSize(
+pub unsafe extern "C-unwind" fn _TIFFMultiplySSize(
     tif: *mut TiffHandle,
     first: TmsizeT,
     second: TmsizeT,
@@ -405,7 +415,7 @@ pub unsafe extern "C" fn _TIFFMultiplySSize(
 ///
 /// Non-null `tif` must be a valid [`TiffHandle`] and non-null `module` a valid NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn _TIFFAddSSize(
+pub unsafe extern "C-unwind" fn _TIFFAddSSize(
     tif: *mut TiffHandle,
     first: TmsizeT,
     second: TmsizeT,
@@ -431,7 +441,7 @@ pub unsafe extern "C" fn _TIFFAddSSize(
 ///
 /// Non-null `tif` must be a valid [`TiffHandle`] and non-null `module` a valid NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn _TIFFCastUInt64ToSSize(
+pub unsafe extern "C-unwind" fn _TIFFCastUInt64ToSSize(
     tif: *mut TiffHandle,
     val: u64,
     module: *const c_char,
@@ -456,7 +466,7 @@ pub unsafe extern "C" fn _TIFFCastUInt64ToSSize(
 ///
 /// Non-null `tif` must be a valid [`TiffHandle`] and non-null `module` a valid NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn _TIFFCastUInt64ToUInt32(
+pub unsafe extern "C-unwind" fn _TIFFCastUInt64ToUInt32(
     tif: *mut TiffHandle,
     val: u64,
     module: *const c_char,
@@ -481,7 +491,7 @@ pub unsafe extern "C" fn _TIFFCastUInt64ToUInt32(
 ///
 /// Non-null `tif` must be a valid [`TiffHandle`] and non-null `module` a valid NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn _TIFFComputeRowOffset(
+pub unsafe extern "C-unwind" fn _TIFFComputeRowOffset(
     tif: *mut TiffHandle,
     row_size: TmsizeT,
     row: u32,
@@ -507,7 +517,7 @@ pub unsafe extern "C" fn _TIFFComputeRowOffset(
 ///
 /// Non-null `tif`/`_module` pointers, if provided, are unused and not dereferenced.
 #[no_mangle]
-pub unsafe extern "C" fn _TIFFComputeBitOffset(
+pub unsafe extern "C-unwind" fn _TIFFComputeBitOffset(
     _tif: *mut TiffHandle,
     pixel: u32,
     spp: u16,
@@ -523,7 +533,7 @@ pub unsafe extern "C" fn _TIFFComputeBitOffset(
 ///
 /// Non-null `tif`/`_module` pointers, if provided, are unused and not dereferenced.
 #[no_mangle]
-pub unsafe extern "C" fn _TIFFComputeRowSize64(
+pub unsafe extern "C-unwind" fn _TIFFComputeRowSize64(
     _tif: *mut TiffHandle,
     width: u32,
     spp: u16,
@@ -535,6 +545,6 @@ pub unsafe extern "C" fn _TIFFComputeRowSize64(
 
 /// C ABI `_TIFFClampDoubleToUInt32`: clamps `double` to `[0, UINT32_MAX]` matching upstream 4.7.2.
 #[no_mangle]
-pub extern "C" fn _TIFFClampDoubleToUInt32(val: f64) -> u32 {
+pub extern "C-unwind" fn _TIFFClampDoubleToUInt32(val: f64) -> u32 {
     ffi_guard_val(u32::MAX, || clamp_double_to_u32(val))
 }

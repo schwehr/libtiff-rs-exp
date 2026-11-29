@@ -32,15 +32,15 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::Once;
 
 use crate::handle::{
-    ffi_guard_void, TIFFErrorHandler, TIFFErrorHandlerExt, TIFFErrorHandlerExtR, ThandleT,
-    TiffHandle,
+    ffi_guard_val, ffi_guard_void, TIFFErrorHandler, TIFFErrorHandlerExt, TIFFErrorHandlerExtR,
+    ThandleT, TiffHandle,
 };
 
 #[cfg(test)]
 #[path = "error_ffi_tests.rs"]
 mod error_ffi_tests;
 
-extern "C" {
+extern "C-unwind" {
     fn libtiff_rs_default_error_handler(module: *const c_char, fmt: *const c_char, ap: *mut c_void);
     fn libtiff_rs_default_warning_handler(
         module: *const c_char,
@@ -92,11 +92,13 @@ fn opt_fn_to_ptr<F>(opt: Option<F>) -> *mut c_void {
 ///
 /// If `handler` is `Some`, it must remain valid for the duration it is installed globally.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSetErrorHandler(handler: TIFFErrorHandler) -> TIFFErrorHandler {
-    ensure_defaults_initialized();
-    let prev = GLOBAL_ERROR_HANDLER.swap(opt_fn_to_ptr(handler), Ordering::AcqRel);
-    // SAFETY: Pointer came from `TIFFErrorHandler` slot.
-    unsafe { ptr_to_opt_fn(prev) }
+pub unsafe extern "C-unwind" fn TIFFSetErrorHandler(handler: TIFFErrorHandler) -> TIFFErrorHandler {
+    ffi_guard_val(None, || {
+        ensure_defaults_initialized();
+        let prev = GLOBAL_ERROR_HANDLER.swap(opt_fn_to_ptr(handler), Ordering::AcqRel);
+        // SAFETY: Pointer came from `TIFFErrorHandler` slot.
+        unsafe { ptr_to_opt_fn(prev) }
+    })
 }
 
 /// C ABI `TIFFSetErrorHandlerExt`: sets the global extended error handler (`thandle_t`).
@@ -105,13 +107,15 @@ pub unsafe extern "C" fn TIFFSetErrorHandler(handler: TIFFErrorHandler) -> TIFFE
 ///
 /// If `handler` is `Some`, it must remain valid for the duration it is installed globally.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSetErrorHandlerExt(
+pub unsafe extern "C-unwind" fn TIFFSetErrorHandlerExt(
     handler: TIFFErrorHandlerExt,
 ) -> TIFFErrorHandlerExt {
-    ensure_defaults_initialized();
-    let prev = GLOBAL_ERROR_HANDLER_EXT.swap(opt_fn_to_ptr(handler), Ordering::AcqRel);
-    // SAFETY: Pointer came from `TIFFErrorHandlerExt` slot.
-    unsafe { ptr_to_opt_fn(prev) }
+    ffi_guard_val(None, || {
+        ensure_defaults_initialized();
+        let prev = GLOBAL_ERROR_HANDLER_EXT.swap(opt_fn_to_ptr(handler), Ordering::AcqRel);
+        // SAFETY: Pointer came from `TIFFErrorHandlerExt` slot.
+        unsafe { ptr_to_opt_fn(prev) }
+    })
 }
 
 /// C ABI `TIFFSetWarningHandler`: sets the global warning handler and returns the previous one.
@@ -120,11 +124,13 @@ pub unsafe extern "C" fn TIFFSetErrorHandlerExt(
 ///
 /// If `handler` is `Some`, it must remain valid for the duration it is installed globally.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSetWarningHandler(handler: TIFFErrorHandler) -> TIFFErrorHandler {
-    ensure_defaults_initialized();
-    let prev = GLOBAL_WARNING_HANDLER.swap(opt_fn_to_ptr(handler), Ordering::AcqRel);
-    // SAFETY: Pointer came from `TIFFErrorHandler` slot.
-    unsafe { ptr_to_opt_fn(prev) }
+pub unsafe extern "C-unwind" fn TIFFSetWarningHandler(handler: TIFFErrorHandler) -> TIFFErrorHandler {
+    ffi_guard_val(None, || {
+        ensure_defaults_initialized();
+        let prev = GLOBAL_WARNING_HANDLER.swap(opt_fn_to_ptr(handler), Ordering::AcqRel);
+        // SAFETY: Pointer came from `TIFFErrorHandler` slot.
+        unsafe { ptr_to_opt_fn(prev) }
+    })
 }
 
 /// C ABI `TIFFSetWarningHandlerExt`: sets the global extended warning handler (`thandle_t`).
@@ -133,49 +139,59 @@ pub unsafe extern "C" fn TIFFSetWarningHandler(handler: TIFFErrorHandler) -> TIF
 ///
 /// If `handler` is `Some`, it must remain valid for the duration it is installed globally.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSetWarningHandlerExt(
+pub unsafe extern "C-unwind" fn TIFFSetWarningHandlerExt(
     handler: TIFFErrorHandlerExt,
 ) -> TIFFErrorHandlerExt {
-    ensure_defaults_initialized();
-    let prev = GLOBAL_WARNING_HANDLER_EXT.swap(opt_fn_to_ptr(handler), Ordering::AcqRel);
-    // SAFETY: Pointer came from `TIFFErrorHandlerExt` slot.
-    unsafe { ptr_to_opt_fn(prev) }
+    ffi_guard_val(None, || {
+        ensure_defaults_initialized();
+        let prev = GLOBAL_WARNING_HANDLER_EXT.swap(opt_fn_to_ptr(handler), Ordering::AcqRel);
+        // SAFETY: Pointer came from `TIFFErrorHandlerExt` slot.
+        unsafe { ptr_to_opt_fn(prev) }
+    })
 }
 
 /// Internal C shim accessor returning the active global `TIFFErrorHandler`.
 #[no_mangle]
-pub extern "C" fn libtiff_rs_get_error_handler() -> TIFFErrorHandler {
-    ensure_defaults_initialized();
-    let ptr = GLOBAL_ERROR_HANDLER.load(Ordering::Acquire);
-    // SAFETY: `ptr` stores `Option<fn>` compatible with `TIFFErrorHandler`.
-    unsafe { transmute::<*mut c_void, TIFFErrorHandler>(ptr) }
+pub extern "C-unwind" fn libtiff_rs_get_error_handler() -> TIFFErrorHandler {
+    ffi_guard_val(None, || {
+        ensure_defaults_initialized();
+        let ptr = GLOBAL_ERROR_HANDLER.load(Ordering::Acquire);
+        // SAFETY: `ptr` stores `Option<fn>` compatible with `TIFFErrorHandler`.
+        unsafe { transmute::<*mut c_void, TIFFErrorHandler>(ptr) }
+    })
 }
 
 /// Internal C shim accessor returning the active global `TIFFErrorHandlerExt`.
 #[no_mangle]
-pub extern "C" fn libtiff_rs_get_error_handler_ext() -> TIFFErrorHandlerExt {
-    ensure_defaults_initialized();
-    let ptr = GLOBAL_ERROR_HANDLER_EXT.load(Ordering::Acquire);
-    // SAFETY: `ptr` stores `Option<fn>` compatible with `TIFFErrorHandlerExt`.
-    unsafe { ptr_to_opt_fn(ptr) }
+pub extern "C-unwind" fn libtiff_rs_get_error_handler_ext() -> TIFFErrorHandlerExt {
+    ffi_guard_val(None, || {
+        ensure_defaults_initialized();
+        let ptr = GLOBAL_ERROR_HANDLER_EXT.load(Ordering::Acquire);
+        // SAFETY: `ptr` stores `Option<fn>` compatible with `TIFFErrorHandlerExt`.
+        unsafe { ptr_to_opt_fn(ptr) }
+    })
 }
 
 /// Internal C shim accessor returning the active global `TIFFWarningHandler`.
 #[no_mangle]
-pub extern "C" fn libtiff_rs_get_warning_handler() -> TIFFErrorHandler {
-    ensure_defaults_initialized();
-    let ptr = GLOBAL_WARNING_HANDLER.load(Ordering::Acquire);
-    // SAFETY: `ptr` stores `Option<fn>` compatible with `TIFFErrorHandler`.
-    unsafe { ptr_to_opt_fn(ptr) }
+pub extern "C-unwind" fn libtiff_rs_get_warning_handler() -> TIFFErrorHandler {
+    ffi_guard_val(None, || {
+        ensure_defaults_initialized();
+        let ptr = GLOBAL_WARNING_HANDLER.load(Ordering::Acquire);
+        // SAFETY: `ptr` stores `Option<fn>` compatible with `TIFFErrorHandler`.
+        unsafe { ptr_to_opt_fn(ptr) }
+    })
 }
 
 /// Internal C shim accessor returning the active global `TIFFWarningHandlerExt`.
 #[no_mangle]
-pub extern "C" fn libtiff_rs_get_warning_handler_ext() -> TIFFErrorHandlerExt {
-    ensure_defaults_initialized();
-    let ptr = GLOBAL_WARNING_HANDLER_EXT.load(Ordering::Acquire);
-    // SAFETY: `ptr` stores `Option<fn>` compatible with `TIFFErrorHandlerExt`.
-    unsafe { ptr_to_opt_fn(ptr) }
+pub extern "C-unwind" fn libtiff_rs_get_warning_handler_ext() -> TIFFErrorHandlerExt {
+    ffi_guard_val(None, || {
+        ensure_defaults_initialized();
+        let ptr = GLOBAL_WARNING_HANDLER_EXT.load(Ordering::Acquire);
+        // SAFETY: `ptr` stores `Option<fn>` compatible with `TIFFErrorHandlerExt`.
+        unsafe { ptr_to_opt_fn(ptr) }
+    })
 }
 
 /// Internal C shim accessor extracting per-handle `ExtR` handler, user data, and `clientdata`
@@ -185,7 +201,7 @@ pub extern "C" fn libtiff_rs_get_warning_handler_ext() -> TIFFErrorHandlerExt {
 ///
 /// If non-null, `tif`, `out_handler`, `out_user_data`, and `out_clientdata` must be valid.
 #[no_mangle]
-pub unsafe extern "C" fn libtiff_rs_handle_diag_extract(
+pub unsafe extern "C-unwind" fn libtiff_rs_handle_diag_extract(
     tif: *mut TiffHandle,
     is_error: c_int,
     out_handler: *mut TIFFErrorHandlerExtR,

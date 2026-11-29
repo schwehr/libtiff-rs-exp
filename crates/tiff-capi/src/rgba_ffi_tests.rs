@@ -87,7 +87,7 @@ struct DiagCapture {
     warnings: Vec<String>,
 }
 
-unsafe extern "C" fn test_extr_error(
+unsafe extern "C-unwind" fn test_extr_error(
     _tif: *mut TiffHandle,
     ud: *mut c_void,
     module: *const c_char,
@@ -115,7 +115,7 @@ unsafe extern "C" fn test_extr_error(
     }
 }
 
-unsafe extern "C" fn test_extr_warn(
+unsafe extern "C-unwind" fn test_extr_warn(
     _tif: *mut TiffHandle,
     ud: *mut c_void,
     module: *const c_char,
@@ -924,7 +924,7 @@ fn test_custom_get_override_and_custom_put_chaining() {
 
     static HOOK_CTX: Mutex<usize> = Mutex::new(0);
 
-    unsafe extern "C" fn my_custom_get(
+    unsafe extern "C-unwind" fn my_custom_get(
         img: *mut CTiffRgbaImage,
         raster: *mut u32,
         w: u32,
@@ -949,7 +949,7 @@ fn test_custom_get_override_and_custom_put_chaining() {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe extern "C" fn my_put_contig(
+    unsafe extern "C-unwind" fn my_put_contig(
         img: *mut CTiffRgbaImage,
         cp: *mut u32,
         x: u32,
@@ -994,7 +994,7 @@ fn test_custom_get_override_and_custom_put_chaining() {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe extern "C" fn my_put_separate(
+    unsafe extern "C-unwind" fn my_put_separate(
         img: *mut CTiffRgbaImage,
         cp: *mut u32,
         x: u32,
@@ -1395,7 +1395,7 @@ fn test_reentrant_hooks_fallback_put_variants_and_null_guards() {
 
     static SAVED_SEP: Mutex<TileSeparateRoutine> = Mutex::new(None);
     #[allow(clippy::too_many_arguments)]
-    unsafe extern "C" fn reentrant_end_sep_put(
+    unsafe extern "C-unwind" fn reentrant_end_sep_put(
         img: *mut CTiffRgbaImage,
         cp: *mut u32,
         x: u32,
@@ -1445,14 +1445,21 @@ fn test_reentrant_hooks_fallback_put_variants_and_null_guards() {
         (*img).put.separate = Some(reentrant_end_sep_put);
         // Fails because reentrant_end_sep_put triggered chained_err via null cp!
         assert_eq!(TIFFRGBAImageGet(img, out.as_mut_ptr(), 2, 1), 0);
-        // State was finalized by StateRestorer on drop due to re-entrant End; subsequent Get fails cleanly.
+        // StateRestorer::drop cleared C buffer pointers (`#7`); subsequent Get fails cleanly via global handler.
+        assert!((*img).redcmap.is_null() && (*img).bwmap.is_null() && (*img).palmap.is_null());
+        assert!((*img).ycbcr.is_null() && (*img).cielab.is_null() && (*img).bitdepth16_to_8.is_null());
         assert_eq!(TIFFRGBAImageGet(img, out.as_mut_ptr(), 2, 1), 0);
+        // Ended/unregistered non-null `img` with dummy `get`/`put` routes via global error handler (`#7`).
+        let mut stale_img: CTiffRgbaImage = std::mem::zeroed();
+        stale_img.get = Some(c_default_rgba_get);
+        stale_img.put.contig = Some(c_default_put_contig);
+        assert_eq!(TIFFRGBAImageGet(&raw mut stale_img, out.as_mut_ptr(), 0, 0), 0);
     }
 
     // 2. Direct c_default_rgba_get when put is None + chained error from c_default_put_contig
     static SAVED_CONTIG: Mutex<TileContigRoutine> = Mutex::new(None);
     #[allow(clippy::too_many_arguments)]
-    unsafe extern "C" fn err_contig_put(
+    unsafe extern "C-unwind" fn err_contig_put(
         img: *mut CTiffRgbaImage,
         cp: *mut u32,
         x: u32,

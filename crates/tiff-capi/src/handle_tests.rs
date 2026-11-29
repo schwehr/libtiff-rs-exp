@@ -47,7 +47,7 @@ struct CapturedDiag {
 
 static CAPTURE_STATE: Mutex<Option<(ThreadId, usize)>> = Mutex::new(None);
 
-unsafe extern "C" fn capture_extr_handler(
+unsafe extern "C-unwind" fn capture_extr_handler(
     _tif: *mut TiffHandle,
     ud: *mut c_void,
     module: *const c_char,
@@ -80,7 +80,7 @@ unsafe extern "C" fn capture_extr_handler(
     }
 }
 
-unsafe extern "C" fn capture_global_handler(
+unsafe extern "C-unwind" fn capture_global_handler(
     module: *const c_char,
     fmt: *const c_char,
     ap: *mut c_void,
@@ -173,7 +173,7 @@ fn test_c_struct_defaults_field_info_and_open_opts() {
     unsafe {
         assert_eq!((tm.vsetfield.unwrap())(null_mut(), 0, null_mut()), 0);
         assert_eq!((tm.vgetfield.unwrap())(null_mut(), 0, null_mut()), 0);
-        (tm.printdir.unwrap())(null_mut(), null_mut(), 0);
+        assert!(tm.printdir.is_none());
 
         let parsed = fi_ok.to_field_info().unwrap();
         assert_eq!(parsed.tag, 65001);
@@ -209,7 +209,8 @@ fn test_dir_scratch_arena_field_cache_and_extender_stack() {
     assert_eq!(p1, p2);
     fcache.invalidate();
     let p3 = fcache.get_or_insert(exif_desc);
-    assert_ne!(p1, p3);
+    assert_eq!(p1, p3);
+    assert_eq!(fcache.retired_count(), 0);
 
     let mut reg_a = FieldRegistry::standard();
     let mut reg_b = FieldRegistry::standard();
@@ -225,11 +226,25 @@ fn test_dir_scratch_arena_field_cache_and_extender_stack() {
         arena.clear();
         assert_eq!(arena.chunk_count(), 0);
 
+        // Per-tag arena slots (`free_tag` only frees that tag's allocations) and empty strile cache.
+        let p_t1 = arena.alloc_copy_slice_for_tag(100, &[1_u32, 2, 3]);
+        assert!(!p_t1.is_null());
+        let p_t2 = arena.alloc_copy_slice_for_tag(200, &[40_u32, 50]);
+        arena.free_tag(100);
+        assert_eq!(std::slice::from_raw_parts(p_t2, 2), &[40, 50]);
+        assert!(arena.store_strile_cache(273, 1, &[], 0).is_null());
+        arena.clear();
+
         assert_eq!((*p1).field_tag, TIFFTAG_EXIFIFD);
         assert!(!(*p1).field_subfields.is_null());
         assert!((*(*p1).field_subfields).count > 0);
         assert_eq!((*p3).field_tag, TIFFTAG_EXIFIFD);
         assert_eq!(CStr::from_ptr((*p3).field_name).to_str().unwrap(), "EXIFIFDOffset");
+        let mut modified = exif_desc.clone();
+        modified.name = std::borrow::Cow::Borrowed("EXIFRenamed");
+        let p_rep = fcache.get_or_insert(&modified);
+        assert_ne!(p_rep, p1);
+        assert_eq!(fcache.retired_count(), 1);
         fcache.clear_all();
 
         assert!(active_extender_registry(h_a).is_none());
@@ -253,7 +268,7 @@ fn test_client_io_ops_and_tiff_handle_slots() {
         fail_close: bool,
         fail_size: bool,
     }
-    unsafe extern "C" fn mock_read(cd: ThandleT, buf: *mut c_void, len: TmsizeT) -> TmsizeT {
+    unsafe extern "C-unwind" fn mock_read(cd: ThandleT, buf: *mut c_void, len: TmsizeT) -> TmsizeT {
         // SAFETY: `cd` points to live `MockTarget` and `buf` is valid for `len` bytes.
         unsafe {
             let m = &mut *(cd as *mut MockTarget);
@@ -266,7 +281,7 @@ fn test_client_io_ops_and_tiff_handle_slots() {
             avail as TmsizeT
         }
     }
-    unsafe extern "C" fn mock_write(cd: ThandleT, buf: *mut c_void, len: TmsizeT) -> TmsizeT {
+    unsafe extern "C-unwind" fn mock_write(cd: ThandleT, buf: *mut c_void, len: TmsizeT) -> TmsizeT {
         // SAFETY: `cd` points to live `MockTarget` and `buf` is valid for `len` bytes.
         unsafe {
             let m = &mut *(cd as *mut MockTarget);
@@ -286,7 +301,7 @@ fn test_client_io_ops_and_tiff_handle_slots() {
             len
         }
     }
-    unsafe extern "C" fn mock_seek(cd: ThandleT, off: ToffT, origin: c_int) -> ToffT {
+    unsafe extern "C-unwind" fn mock_seek(cd: ThandleT, off: ToffT, origin: c_int) -> ToffT {
         // SAFETY: `cd` points to live `MockTarget`.
         let m = unsafe { &mut *(cd as *mut MockTarget) };
         let base = match origin {
@@ -302,17 +317,17 @@ fn test_client_io_ops_and_tiff_handle_slots() {
         m.pos = next as usize;
         next as u64
     }
-    unsafe extern "C" fn mock_close(cd: ThandleT) -> c_int {
+    unsafe extern "C-unwind" fn mock_close(cd: ThandleT) -> c_int {
         // SAFETY: `cd` points to live `MockTarget`.
         let m = unsafe { &*(cd as *const MockTarget) };
         if m.fail_close { -1 } else { 0 }
     }
-    unsafe extern "C" fn mock_size(cd: ThandleT) -> ToffT {
+    unsafe extern "C-unwind" fn mock_size(cd: ThandleT) -> ToffT {
         // SAFETY: `cd` points to live `MockTarget`.
         let m = unsafe { &*(cd as *const MockTarget) };
         if m.fail_size { u64::MAX } else { m.data.len() as u64 }
     }
-    unsafe extern "C" fn bad_rw(_: ThandleT, _: *mut c_void, _: TmsizeT) -> TmsizeT {
+    unsafe extern "C-unwind" fn bad_rw(_: ThandleT, _: *mut c_void, _: TmsizeT) -> TmsizeT {
         -1
     }
 
@@ -363,7 +378,7 @@ fn test_client_io_ops_and_tiff_handle_slots() {
     assert!(bad_ops.write(&[1]).is_err());
     assert!(bad_ops.seek(u64::MAX, SeekOrigin::Start).is_err());
 
-    unsafe extern "C" fn over_rw(_: ThandleT, _: *mut c_void, len: TmsizeT) -> TmsizeT {
+    unsafe extern "C-unwind" fn over_rw(_: ThandleT, _: *mut c_void, len: TmsizeT) -> TmsizeT {
         len.saturating_add(1)
     }
     let mut over_ops = CClientIoOps::new(
@@ -461,9 +476,32 @@ fn test_client_io_ops_and_tiff_handle_slots() {
 
         (*handle).cur_row.set(42);
         (*handle).dir_arena.borrow_mut().alloc_c_str("temp");
+        (*handle).dir_arena.borrow_mut().alloc_raw(4096, 8);
+        let _ = (*handle)
+            .dir_arena
+            .borrow_mut()
+            .alloc_copy_slice_for_tag::<u16>(700, &[]);
         (*handle).reset_dir_caches();
         assert_eq!((*handle).cur_row.get(), u32::MAX);
         assert_eq!((*handle).dir_arena.borrow().chunk_count(), 0);
+
+        // Cover `FieldCache` subfield cleanup (`arr.fields`) and null `free_cached_storage`.
+        let sub_desc = tiff_io::field::FieldRegistry::standard()
+            .find_field(TIFFTAG_EXIFIFD, TiffDataType::Notype)
+            .cloned()
+            .expect("ExifIFD descriptor");
+        let parent_with_subs = tiff_io::field::FieldDescriptor {
+            sub_fields: Some(vec![sub_desc]),
+            ..tiff_io::field::FieldRegistry::standard()
+                .find_field(TIFFTAG_EXIFIFD, TiffDataType::Notype)
+                .cloned()
+                .unwrap()
+        };
+        let mut fc = FieldCache::new();
+        let cached_sub = fc.get_or_insert(&parent_with_subs);
+        assert!(!(*cached_sub).field_subfields.is_null());
+        drop(fc);
+        free_cached_storage(null_mut());
 
         drop(Box::from_raw(handle));
     }
@@ -504,8 +542,22 @@ fn test_capi_diagnostic_dispatch_all_arg_shapes_and_ffi_guards() {
 
     // SAFETY: Serialized via `DIAG_HANDLER_TEST_LOCK`; `cap` and `handle` stay valid until cleanup.
     unsafe {
+        struct GlobalHandlerGuard {
+            prev_err: TIFFErrorHandler,
+            prev_warn: TIFFErrorHandler,
+        }
+        impl Drop for GlobalHandlerGuard {
+            fn drop(&mut self) {
+                // SAFETY: Always restores prior global handlers even if assertions panic.
+                unsafe {
+                    let _ = crate::error_ffi::TIFFSetErrorHandler(self.prev_err);
+                    let _ = crate::error_ffi::TIFFSetWarningHandler(self.prev_warn);
+                }
+            }
+        }
         let prev_err = crate::error_ffi::TIFFSetErrorHandler(Some(capture_global_handler));
         let prev_warn = crate::error_ffi::TIFFSetWarningHandler(Some(capture_global_handler));
+        let _handler_guard = GlobalHandlerGuard { prev_err, prev_warn };
         *CAPTURE_STATE.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((std::thread::current().id(), &raw mut cap as usize));
         let _cap_guard = CaptureResetGuard;
@@ -590,14 +642,52 @@ fn test_capi_diagnostic_dispatch_all_arg_shapes_and_ffi_guards() {
             assert_eq!(cap.last_msg, expected);
         }
 
-        // Also test emit_error when error itself produces empty module ("Unsupported" has empty module).
+        // Also test emit_error when error itself produces empty module, set_filename/Drop,
+        // borrow_pipe conflict, release_tracked_bytes via active pipe, and ffi_guard_result panic fallback.
         let prev_err_fallback = Diagnostic::error("", "empty_mod", vec![]);
         emit_diagnostic_for_handle(handle, &prev_err_fallback);
+        (*handle).emit_error("FallbackEmptyMod", &TiffError::InvalidIfd("bad ifd".into()));
+        assert!(!(*handle).set_filename(c"renamed.tif").is_null());
+        assert_eq!(
+            ffi_guard_result(handle, "GuardMod", -1, |_| -> TiffResult<c_int> {
+                panic!("boom_res")
+            }),
+            -1
+        );
+        {
+            let _held = (*handle).pipe.borrow_mut();
+            assert!((*handle).borrow_pipe("BMod").is_err());
+            assert!((*handle).borrow_pipe_mut("BMod").is_err());
+        }
+
+        // Cover `release_tracked_bytes` & `invalidate_strile_caches` while `pipe` is active.
+        let active_pipe = tiff_codecs::pipeline::TiffPipeline::open(
+            Box::new(tiff_io::stream::MemoryIo::new("tracked.tif")),
+            "w",
+        )
+        .expect("open tracked");
+        *(*handle).pipe.borrow_mut() = Some(active_pipe);
+        let gen = (*handle).dir_gen.get();
+        let tracked_ptr = (*handle).dir_arena.borrow_mut().store_strile_cache(
+            tiff_core::tags::TIFFTAG_STRIPOFFSETS,
+            gen,
+            &[8_u64, 16_u64],
+            16,
+        );
+        assert!(!tracked_ptr.is_null());
+        (*handle).invalidate_strile_caches();
+        let _tracked2 = (*handle).dir_arena.borrow_mut().store_strile_cache(
+            tiff_core::tags::TIFFTAG_STRIPBYTECOUNTS,
+            gen,
+            &[4_u64],
+            8,
+        );
+        (*handle).reset_dir_caches();
+        *(*handle).pipe.borrow_mut() = None;
 
         drop(Box::from_raw(handle));
         drop(_cap_guard);
-        let _ = crate::error_ffi::TIFFSetErrorHandler(prev_err);
-        let _ = crate::error_ffi::TIFFSetWarningHandler(prev_warn);
+        drop(_handler_guard);
     }
 
     // FFI panic guards return safe fallback defaults.
@@ -610,10 +700,36 @@ fn test_capi_diagnostic_dispatch_all_arg_shapes_and_ffi_guards() {
     let _: TiffResult<()> = Ok(());
     let _ = CString::new("x");
 
-    unsafe extern "C" fn sample_c_extender(tif: *mut TiffHandle) {
+    static CHAIN_HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static SAVED_PREV_VGET: Mutex<TIFFVGetMethod> = Mutex::new(None);
+    unsafe extern "C-unwind" fn chaining_vget(
+        tif: *mut TiffHandle,
+        tag: u32,
+        ap: *mut c_void,
+    ) -> c_int {
+        CHAIN_HOOK_CALLS.fetch_add(1, Ordering::SeqCst);
+        let prev = *SAVED_PREV_VGET.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `prev` was saved from `tag_methods` before overriding and cannot self-loop (`F1`).
+        unsafe { prev.unwrap()(tif, tag, ap) }
+    }
+    unsafe extern "C-unwind" fn sample_c_extender(tif: *mut TiffHandle) {
         if let Some(reg_ptr) = active_extender_registry(tif) {
             // SAFETY: Pushed by `make_c_doc_tag_extender` with unique `&mut FieldRegistry`.
             let _ = unsafe { &mut *reg_ptr };
+        }
+        // Verify chaining across repeated `default_directory` calls resets `tag_methods` cleanly (`F1`).
+        // SAFETY: `tif` is a live `TiffHandle`.
+        unsafe {
+            let tm = &mut *(*tif).tag_methods.get();
+            assert!(tm.printdir.is_none());
+            *SAVED_PREV_VGET.lock().unwrap_or_else(|e| e.into_inner()) = tm.vgetfield;
+            tm.vgetfield = Some(chaining_vget);
+        }
+    }
+    struct ExtenderRestoreGuard(TIFFExtendProc);
+    impl Drop for ExtenderRestoreGuard {
+        fn drop(&mut self) {
+            let _ = set_c_tag_extender(self.0);
         }
     }
     let slot = Arc::new(AtomicUsize::new(0));
@@ -627,7 +743,7 @@ fn test_capi_diagnostic_dispatch_all_arg_shapes_and_ffi_guards() {
         HandleOpenOpts::default(),
         None,
     );
-    let prev_ext = set_c_tag_extender(Some(sample_c_extender));
+    let _ext_guard = ExtenderRestoreGuard(set_c_tag_extender(Some(sample_c_extender)));
     assert!(get_c_tag_extender().is_some());
     let doc_ext = make_c_doc_tag_extender(Arc::clone(&slot));
     let mut reg = FieldRegistry::core_tiff();
@@ -638,9 +754,15 @@ fn test_capi_diagnostic_dispatch_all_arg_shapes_and_ffi_guards() {
     };
     doc_ext(&mut reg, &ident).expect("null ptr slot no-ops");
     slot.store(&mut dummy_handle as *mut TiffHandle as usize, Ordering::Release);
-    doc_ext(&mut reg, &ident).expect("bound extender executes");
-    let _ = set_c_tag_extender(prev_ext);
-    if prev_ext.is_none() {
-        assert!(get_c_tag_extender().is_none());
-    }
+    doc_ext(&mut reg, &ident).expect("first bound extender executes");
+    doc_ext(&mut reg, &ident).expect("second bound extender resets tag_methods before call");
+    // Chained `vgetfield` points to default shim, NOT `chaining_vget` again!
+    let chained = *SAVED_PREV_VGET.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(chained.is_some());
+    assert!(!std::ptr::fn_addr_eq(
+        chained.unwrap(),
+        chaining_vget as unsafe extern "C-unwind" fn(*mut TiffHandle, u32, *mut c_void) -> c_int
+    ));
+    drop(_ext_guard);
+    assert!(get_c_tag_extender().is_none());
 }

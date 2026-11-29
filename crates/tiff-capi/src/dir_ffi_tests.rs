@@ -418,20 +418,25 @@ fn test_custom_exif_gps_and_deferred_striles() {
     // SAFETY: Reclaim writer `tif`.
     drop(unsafe { Box::from_raw(tif) });
 
-    // Read EXIF, GPS, and Custom directories back cleanly.
+    // Read EXIF, GPS, and Custom directories back cleanly (`F27`: preserve `TIFFCurrentDirectory == 0`).
     let rtif = open_shared_handle(buf, "r");
     // SAFETY: Valid `rtif`.
-    assert_eq!(unsafe { TIFFReadEXIFDirectory(rtif, exif_off) }, 1);
-    // SAFETY: Valid `rtif`.
-    assert_eq!(unsafe { TIFFReadGPSDirectory(rtif, gps_off) }, 1);
-    assert_eq!(
-        // SAFETY: Valid `rtif` and `custom_arr`.
-        unsafe { TIFFReadCustomDirectory(rtif, custom_off, &raw const custom_arr) },
-        1
-    );
-    {
-        // SAFETY: Valid `rtif`.
-        let h = unsafe { &*rtif };
+    unsafe {
+        assert_eq!(TIFFCurrentDirectory(rtif), 0);
+        // `F3`/`F28`: `TIFFGetStrile*WithErr` initializes `*pb_err = 1` on OOB without noisy error.
+        let mut serr = 0;
+        assert_eq!(TIFFGetStrileOffsetWithErr(rtif, 99, &raw mut serr), 0);
+        assert_eq!(serr, 1);
+        serr = 0;
+        assert_eq!(TIFFGetStrileByteCountWithErr(rtif, 99, &raw mut serr), 0);
+        assert_eq!(serr, 1);
+        assert_eq!(TIFFReadEXIFDirectory(rtif, exif_off), 1);
+        assert_eq!(TIFFCurrentDirectory(rtif), 0);
+        assert_eq!(TIFFReadGPSDirectory(rtif, gps_off), 1);
+        assert_eq!(TIFFCurrentDirectory(rtif), 0);
+        assert_eq!(TIFFReadCustomDirectory(rtif, custom_off, &raw const custom_arr), 1);
+        assert_eq!(TIFFCurrentDirectory(rtif), 0);
+        let h = &*rtif;
         let p = h.pipe.borrow();
         let val = p
             .as_ref()
@@ -439,6 +444,10 @@ fn test_custom_exif_gps_and_deferred_striles() {
             .get_field(65010)
             .and_then(|v| v.as_u32());
         assert_eq!(val, Some(777));
+        drop(p);
+        // `F28`: `TIFFSetSubDirectory(0)` silently returns `0` and resets `TIFFCurrentDirectory` to `TIFF_NON_EXISTENT_DIR_NUMBER`.
+        assert_eq!(TIFFSetSubDirectory(rtif, 0), 0);
+        assert_eq!(TIFFCurrentDirectory(rtif), TIFF_NON_EXISTENT_DIR_NUMBER);
     }
     // SAFETY: Reclaim `rtif`.
     drop(unsafe { Box::from_raw(rtif) });
@@ -626,8 +635,8 @@ fn test_write_check_setup_strips_and_error_paths() {
     // SAFETY: Valid `rtif`.
     unsafe {
         assert_eq!(TIFFWriteCheck(rtif, 0, c"test_mod".as_ptr()), 0);
-        assert_eq!(TIFFWriteDirectory(rtif), 0);
-        assert_eq!(TIFFCheckpointDirectory(rtif), 0);
+        assert_eq!(TIFFWriteDirectory(rtif), 1);
+        assert_eq!(TIFFCheckpointDirectory(rtif), 1);
         assert_eq!(TIFFRewriteDirectory(rtif), 0);
         assert_eq!(TIFFDeferStrileArrayWriting(rtif), 0);
         assert_eq!(TIFFForceStrileArrayWriting(rtif), 0);
@@ -805,6 +814,20 @@ fn test_write_check_setup_strips_and_error_paths() {
     assert_eq!(unsafe { TIFFCreateDirectory(ftif) }, -1);
     // SAFETY: Reclaim `ftif`.
     drop(unsafe { Box::from_raw(ftif) });
+
+    // Re-entrant borrow guard coverage on directory operations while `pipe` is borrowed.
+    {
+        // SAFETY: `wtif` has a live `TiffHandle`.
+        let _held = unsafe { &*wtif }.pipe.borrow_mut();
+        // SAFETY: Intentional re-entrancy checks verify safe fallback/error handling.
+        unsafe {
+            TIFFFreeDirectory(wtif);
+            assert_eq!(TIFFLastDirectory(wtif), 0);
+            assert_eq!(TIFFSetSubDirectory(wtif, 0), 0);
+            assert_eq!(TIFFNumberOfDirectories(wtif), 0);
+            assert_eq!(TIFFWriteDirectory(wtif), 0);
+        }
+    }
 
     // Cleared pipeline (`pipe = None`) returns safe defaults on every dir_ffi symbol.
     {

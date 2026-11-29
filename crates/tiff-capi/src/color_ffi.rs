@@ -53,7 +53,7 @@ const _: () = assert!(size_of::<c_int>() == size_of::<i32>());
 /// When non-null, `cielab` must point to writable storage for `CTiffCieLabToRgb`, `display` to a
 /// readable `CTiffDisplay`, and `ref_white` to 3 readable `f32` values.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFCIELabToRGBInit(
+pub unsafe extern "C-unwind" fn TIFFCIELabToRGBInit(
     cielab: *mut CTiffCieLabToRgb,
     display: *const CTiffDisplay,
     ref_white: *mut f32,
@@ -84,7 +84,7 @@ pub unsafe extern "C" fn TIFFCIELabToRGBInit(
 ///
 /// When non-null, `cielab` must be initialized and `x`/`y`/`z` must be writable floats.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFCIELabToXYZ(
+pub unsafe extern "C-unwind" fn TIFFCIELabToXYZ(
     cielab: *mut CTiffCieLabToRgb,
     l: u32,
     a: i32,
@@ -121,7 +121,7 @@ pub unsafe extern "C" fn TIFFCIELabToXYZ(
 ///
 /// When non-null, `cielab` must be initialized and `r`/`g`/`b` must be writable `u32` slots.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFXYZToRGB(
+pub unsafe extern "C-unwind" fn TIFFXYZToRGB(
     cielab: *mut CTiffCieLabToRgb,
     x: f32,
     y: f32,
@@ -160,7 +160,7 @@ pub unsafe extern "C" fn TIFFXYZToRGB(
 /// When non-null, `ycbcr` must point to a buffer sized per `tiffio.h` (`roundup(sizeof, sizeof(long))`
 /// plus trailing LUTs), `luma` to 3 floats, and `ref_black_white` to 6 floats.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFYCbCrToRGBInit(
+pub unsafe extern "C-unwind" fn TIFFYCbCrToRGBInit(
     ycbcr: *mut CTiffYCbCrToRgb,
     luma: *mut f32,
     ref_black_white: *mut f32,
@@ -225,7 +225,7 @@ pub unsafe extern "C" fn TIFFYCbCrToRGBInit(
 /// When non-null, `ycbcr` must have been initialized by `TIFFYCbCrToRGBInit` and `r`/`g`/`b` must
 /// be writable `u32` slots.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFYCbCrtoRGB(
+pub unsafe extern "C-unwind" fn TIFFYCbCrtoRGB(
     ycbcr: *mut CTiffYCbCrToRgb,
     y: u32,
     cb: i32,
@@ -278,25 +278,25 @@ pub unsafe extern "C" fn TIFFYCbCrtoRGB(
 
 /// C ABI `LogL16toY`: converts 16-bit signed SGI LogL to CIE luminance Y.
 #[no_mangle]
-pub extern "C" fn LogL16toY(l16: c_int) -> f64 {
+pub extern "C-unwind" fn LogL16toY(l16: c_int) -> f64 {
     ffi_guard_val(0.0, || logl16_to_y(l16))
 }
 
 /// C ABI `LogL10toY`: converts 10-bit SGI LogL to CIE luminance Y.
 #[no_mangle]
-pub extern "C" fn LogL10toY(l10: c_int) -> f64 {
+pub extern "C-unwind" fn LogL10toY(l10: c_int) -> f64 {
     ffi_guard_val(0.0, || logl10_to_y(l10))
 }
 
 /// C ABI `LogL16fromY`: converts CIE luminance Y to 16-bit signed SGI LogL.
 #[no_mangle]
-pub extern "C" fn LogL16fromY(y: f64, em: c_int) -> c_int {
+pub extern "C-unwind" fn LogL16fromY(y: f64, em: c_int) -> c_int {
     ffi_guard_int(|| logl16_from_y(y, em))
 }
 
 /// C ABI `LogL10fromY`: converts CIE luminance Y to 10-bit SGI LogL (`0..=1023`).
 #[no_mangle]
-pub extern "C" fn LogL10fromY(y: f64, em: c_int) -> c_int {
+pub extern "C-unwind" fn LogL10fromY(y: f64, em: c_int) -> c_int {
     ffi_guard_int(|| logl10_from_y(y, em))
 }
 
@@ -306,7 +306,7 @@ pub extern "C" fn LogL10fromY(y: f64, em: c_int) -> c_int {
 ///
 /// When non-null, `xyz` must point to 3 readable `f32`s and `rgb` to 3 writable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn XYZtoRGB24(xyz: *mut f32, rgb: *mut u8) {
+pub unsafe extern "C-unwind" fn XYZtoRGB24(xyz: *mut f32, rgb: *mut u8) {
     ffi_guard_void(|| {
         if xyz.is_null() || rgb.is_null() {
             return;
@@ -327,7 +327,7 @@ pub unsafe extern "C" fn XYZtoRGB24(xyz: *mut f32, rgb: *mut u8) {
 ///
 /// Non-null `u` and `v` pointers must be valid writable `f64` destinations.
 #[no_mangle]
-pub unsafe extern "C" fn uv_decode(u: *mut f64, v: *mut f64, ind: c_int) -> c_int {
+pub unsafe extern "C-unwind" fn uv_decode(u: *mut f64, v: *mut f64, ind: c_int) -> c_int {
     ffi_guard_neg1(|| match core_uv_decode(ind) {
         Some((du, dv)) => {
             if !u.is_null() {
@@ -346,7 +346,7 @@ pub unsafe extern "C" fn uv_decode(u: *mut f64, v: *mut f64, ind: c_int) -> c_in
 
 /// C ABI `uv_encode`: encodes CIE 1976 `(u', v')` chromaticity into a 14-bit code.
 #[no_mangle]
-pub extern "C" fn uv_encode(u: f64, v: f64, em: c_int) -> c_int {
+pub extern "C-unwind" fn uv_encode(u: f64, v: f64, em: c_int) -> c_int {
     ffi_guard_neg1(|| core_uv_encode(u, v, em))
 }
 
@@ -356,7 +356,7 @@ pub extern "C" fn uv_encode(u: f64, v: f64, em: c_int) -> c_int {
 ///
 /// Non-null `xyz` must point to 3 writable `f32` elements.
 #[no_mangle]
-pub unsafe extern "C" fn LogLuv24toXYZ(encoded: u32, xyz: *mut f32) {
+pub unsafe extern "C-unwind" fn LogLuv24toXYZ(encoded: u32, xyz: *mut f32) {
     ffi_guard_void(|| {
         if xyz.is_null() {
             return;
@@ -373,7 +373,7 @@ pub unsafe extern "C" fn LogLuv24toXYZ(encoded: u32, xyz: *mut f32) {
 ///
 /// Non-null `xyz` must point to 3 writable `f32` elements.
 #[no_mangle]
-pub unsafe extern "C" fn LogLuv32toXYZ(encoded: u32, xyz: *mut f32) {
+pub unsafe extern "C-unwind" fn LogLuv32toXYZ(encoded: u32, xyz: *mut f32) {
     ffi_guard_void(|| {
         if xyz.is_null() {
             return;
@@ -390,7 +390,7 @@ pub unsafe extern "C" fn LogLuv32toXYZ(encoded: u32, xyz: *mut f32) {
 ///
 /// Non-null `xyz` must point to 3 readable `f32` elements.
 #[no_mangle]
-pub unsafe extern "C" fn LogLuv24fromXYZ(xyz: *mut f32, em: c_int) -> u32 {
+pub unsafe extern "C-unwind" fn LogLuv24fromXYZ(xyz: *mut f32, em: c_int) -> u32 {
     ffi_guard_val(0, || {
         if xyz.is_null() {
             return 0;
@@ -407,7 +407,7 @@ pub unsafe extern "C" fn LogLuv24fromXYZ(xyz: *mut f32, em: c_int) -> u32 {
 ///
 /// Non-null `xyz` must point to 3 readable `f32` elements.
 #[no_mangle]
-pub unsafe extern "C" fn LogLuv32fromXYZ(xyz: *mut f32, em: c_int) -> u32 {
+pub unsafe extern "C-unwind" fn LogLuv32fromXYZ(xyz: *mut f32, em: c_int) -> u32 {
     ffi_guard_val(0, || {
         if xyz.is_null() {
             return 0;

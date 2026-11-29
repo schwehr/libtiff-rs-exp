@@ -25,31 +25,40 @@
 //! Tag, field-info, tag-method, and C variadic bridge FFI entry points.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
 use std::ptr::{self, NonNull};
 use std::slice;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use tiff_core::error::{DiagArg, Diagnostic, TiffError, TiffResult};
 use tiff_core::tags::{
-    TiffDataType, EXTRASAMPLE_ASSOCALPHA, PHOTOMETRIC_PALETTE, SAMPLEFORMAT_IEEEFP,
-    SAMPLEFORMAT_INT, SAMPLEFORMAT_UINT, SAMPLEFORMAT_VOID, TIFFTAG_BITSPERSAMPLE,
-    TIFFTAG_COLORMAP, TIFFTAG_DATATYPE, TIFFTAG_DOTRANGE, TIFFTAG_EXTRASAMPLES,
-    TIFFTAG_INKNAMES, TIFFTAG_MATTEING, TIFFTAG_NUMBEROFINKS, TIFFTAG_PERSAMPLE, TIFFTAG_PHOTOMETRIC, TIFFTAG_SAMPLEFORMAT, TIFFTAG_SAMPLESPERPIXEL,
-    TIFFTAG_SMAXSAMPLEVALUE, TIFFTAG_SMINSAMPLEVALUE, TIFFTAG_STRIPBYTECOUNTS,
-    TIFFTAG_STRIPOFFSETS, TIFFTAG_SUBIFD, TIFFTAG_TILEBYTECOUNTS, TIFFTAG_TILEOFFSETS,
-    TIFFTAG_TRANSFERFUNCTION,
+    TiffDataType, EXTRASAMPLE_ASSOCALPHA, EXTRASAMPLE_UNASSALPHA, FILLORDER_LSB2MSB,
+    FILLORDER_MSB2LSB, ORIENTATION_LEFTBOT, ORIENTATION_TOPLEFT, PHOTOMETRIC_PALETTE,
+    PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE, RESUNIT_CENTIMETER, RESUNIT_NONE,
+    SAMPLEFORMAT_COMPLEXIEEEFP, SAMPLEFORMAT_IEEEFP, SAMPLEFORMAT_INT, SAMPLEFORMAT_UINT,
+    SAMPLEFORMAT_VOID, TIFFTAG_BITSPERSAMPLE, TIFFTAG_COLORMAP, TIFFTAG_COMPRESSION,
+    TIFFTAG_DATATYPE, TIFFTAG_DOTRANGE, TIFFTAG_EXTRASAMPLES, TIFFTAG_FAXFILLFUNC,
+    TIFFTAG_FILLORDER, TIFFTAG_IMAGELENGTH, TIFFTAG_IMAGEWIDTH, TIFFTAG_INKNAMES,
+    TIFFTAG_JPEGQUALITY, TIFFTAG_LZMAPRESET, TIFFTAG_MATTEING, TIFFTAG_NUMBEROFINKS,
+    TIFFTAG_ORIENTATION, TIFFTAG_PERSAMPLE, TIFFTAG_PHOTOMETRIC, TIFFTAG_PIXARLOGDATAFMT,
+    TIFFTAG_PLANARCONFIG,
+    TIFFTAG_PREDICTOR, TIFFTAG_RESOLUTIONUNIT, TIFFTAG_ROWSPERSTRIP, TIFFTAG_SAMPLEFORMAT,
+    TIFFTAG_SAMPLESPERPIXEL, TIFFTAG_SGILOGDATAFMT, TIFFTAG_SGILOGENCODE, TIFFTAG_SMAXSAMPLEVALUE,
+    TIFFTAG_SMINSAMPLEVALUE, TIFFTAG_STRIPBYTECOUNTS, TIFFTAG_STRIPOFFSETS, TIFFTAG_SUBIFD,
+    TIFFTAG_TILEBYTECOUNTS, TIFFTAG_TILEDEPTH, TIFFTAG_TILELENGTH, TIFFTAG_TILEOFFSETS,
+    TIFFTAG_TILEWIDTH, TIFFTAG_TRANSFERFUNCTION, TIFFTAG_WEBP_LEVEL, TIFFTAG_XRESOLUTION,
+    TIFFTAG_YRESOLUTION, TIFFTAG_ZSTD_LEVEL,
 };
 use tiff_io::field::{
     exif_fields, gps_fields, FieldCount, FieldDescriptor, FieldInfo, SetGetFieldType,
 };
+use tiff_io::stream::OpenAccess;
 use tiff_io::tag_value::TagValue;
 
+use crate::codec_ffi::registered_codec_init;
 use crate::handle::{
-    self, ffi_guard_const_ptr, ffi_guard_int, ffi_guard_neg1, ffi_guard_ptr, ffi_guard_val,
-    ffi_guard_void, CTiffField, CTiffFieldArray, CTiffFieldInfo, CTiffTagMethods, TIFFExtendProc,
-    TiffHandle,
+    self, ffi_guard_const_ptr, ffi_guard_int, ffi_guard_ptr, ffi_guard_val, ffi_guard_void,
+    CTiffField, CTiffFieldArray, CTiffFieldInfo, CTiffTagMethods, TIFFExtendProc, TiffHandle,
 };
 
 const TAG_MODULE: &str = "TIFFSetField";
@@ -87,6 +96,7 @@ const LRS_ARG_SAMPLE_EXTREME_SCALAR: c_int = 21;
 const LRS_ARG_SAMPLE_EXTREME_ARRAY: c_int = 22;
 const LRS_ARG_MATTEING: c_int = 23;
 const LRS_ARG_DATATYPE: c_int = 24;
+const LRS_ARG_FAXFILLFUNC: c_int = 25;
 
 const LRS_ELEM_NONE: c_int = 0;
 const LRS_ELEM_ASCII: c_int = 1;
@@ -148,6 +158,7 @@ impl Default for LibtiffRsArgValue {
 fn setget_sizes(raw: c_int) -> (c_int, c_int) {
     use SetGetFieldType as S;
     let table: &[(SetGetFieldType, c_int, c_int)] = &[
+        (S::Undefined, 1, 0),
         (S::Ascii, 1, 0),
         (S::Uint8, 1, 0),
         (S::Sint8, 1, 0),
@@ -159,9 +170,9 @@ fn setget_sizes(raw: c_int) -> (c_int, c_int) {
         (S::Sint64, 8, 0),
         (S::Float, 4, 0),
         (S::Double, 8, 0),
-        (S::Ifd8, 4, 0),
+        (S::Ifd8, 8, 0),
         (S::Int, c_int::try_from(std::mem::size_of::<c_int>()).unwrap_or(4), 0),
-        (S::Uint16Pair, 2, 0),
+        (S::Uint16Pair, 4, 0),
         (S::C0Ascii, 1, 0),
         (S::C0Uint8, 1, 0),
         (S::C0Sint8, 1, 0),
@@ -198,6 +209,7 @@ fn setget_sizes(raw: c_int) -> (c_int, c_int) {
         (S::C32Float, 4, 4),
         (S::C32Double, 8, 4),
         (S::C32Ifd8, 8, 4),
+        (S::Other, 1, 0),
     ];
     for &(sg, elem_sz, cnt_sz) in table {
         if raw == sg as c_int {
@@ -205,29 +217,6 @@ fn setget_sizes(raw: c_int) -> (c_int, c_int) {
         }
     }
     (0, 0)
-}
-
-static PERSAMPLE_HANDLES: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
-
-fn persample_set() -> &'static Mutex<HashSet<usize>> {
-    PERSAMPLE_HANDLES.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-fn is_persample(tif: *const TiffHandle) -> bool {
-    persample_set()
-        .lock()
-        .map(|g| g.contains(&(tif as usize)))
-        .unwrap_or(false)
-}
-
-fn set_persample(tif: *const TiffHandle, enabled: bool) {
-    if let Ok(mut g) = persample_set().lock() {
-        if enabled {
-            g.insert(tif as usize);
-        } else {
-            g.remove(&(tif as usize));
-        }
-    }
 }
 
 struct SyncFieldArrayPtr(*const CTiffFieldArray);
@@ -286,12 +275,75 @@ fn build_static_field_array(array_type: c_int, specs: &[FieldDescriptor]) -> Syn
     SyncFieldArrayPtr(Box::into_raw(arr))
 }
 
-fn emit_handle_error(handle: &TiffHandle, module: &str, err: &TiffError) {
-    handle.emit_error(module, err);
+enum TagDiag {
+    Error(&'static str, TiffError),
+    Diag(Diagnostic),
 }
 
-fn emit_unknown_tag_error(handle: &TiffHandle, tag: u32) {
-    let diag = Diagnostic::error(
+struct TagOutcome<T> {
+    value: T,
+    diags: Vec<TagDiag>,
+}
+
+impl<T> TagOutcome<T> {
+    fn ok(value: T) -> Self {
+        Self {
+            value,
+            diags: Vec::new(),
+        }
+    }
+
+    fn with_diag(value: T, diag: TagDiag) -> Self {
+        Self {
+            value,
+            diags: vec![diag],
+        }
+    }
+
+    fn with_diags(value: T, diags: Vec<TagDiag>) -> Self {
+        Self { value, diags }
+    }
+}
+
+fn checked_c_byte_len(
+    count: usize,
+    elem_size: usize,
+    module: &'static str,
+) -> TiffResult<usize> {
+    count
+        .checked_mul(elem_size)
+        .filter(|&b| b <= isize::MAX as usize)
+        .ok_or_else(|| TiffError::integer_overflow(module))
+}
+
+unsafe fn tag_guard_outcome<T>(
+    tif: *mut TiffHandle,
+    default_err: T,
+    f: impl FnOnce(&TiffHandle) -> TagOutcome<T>,
+) -> T {
+    let outcome = ffi_guard_val(None, || {
+        // SAFETY: Caller passes null or a valid live `TiffHandle`.
+        let handle = unsafe { tif.as_ref() }?;
+        Some(f(handle))
+    });
+    let Some(outcome) = outcome else {
+        return default_err;
+    };
+    if !outcome.diags.is_empty() {
+        // SAFETY: Checked `tif` non-null and live above; `RefCell` borrows already ended.
+        let handle = unsafe { &*tif };
+        for d in outcome.diags {
+            match d {
+                TagDiag::Error(module, err) => handle.emit_error(module, &err),
+                TagDiag::Diag(diag) => handle.emit_diag(&diag),
+            }
+        }
+    }
+    outcome.value
+}
+
+fn unknown_tag_diag(tag: u32) -> TagDiag {
+    TagDiag::Diag(Diagnostic::error(
         TAG_MODULE,
         "%s: Unknown tag %u (0x%x)",
         vec![
@@ -299,8 +351,16 @@ fn emit_unknown_tag_error(handle: &TiffHandle, tag: u32) {
             DiagArg::U32(tag),
             DiagArg::U32(tag),
         ],
-    );
-    handle.emit_diag(&diag);
+    ))
+}
+
+fn handle_display_name(handle: &TiffHandle) -> String {
+    let p = handle.filename_ptr();
+    if p.is_null() {
+        return "TIFF".to_owned();
+    }
+    // SAFETY: `filename_ptr` always returns a valid NUL-terminated C string.
+    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
 }
 
 fn lookup_descriptor(
@@ -315,7 +375,7 @@ fn lookup_descriptor(
         let reg = unsafe { &*reg_ptr };
         return reg.find_field(tag, dt).cloned();
     }
-    let pipe_ref = handle.pipe.borrow();
+    let pipe_ref = handle.pipe.try_borrow().ok()?;
     pipe_ref
         .as_ref()
         .and_then(|pipe| pipe.doc().find_field(tag, dt).cloned())
@@ -331,14 +391,17 @@ fn lookup_descriptor_by_name(
         let reg = unsafe { &*reg_ptr };
         return reg.field_with_name(name).cloned();
     }
-    let pipe_ref = handle.pipe.borrow();
+    let pipe_ref = handle.pipe.try_borrow().ok()?;
     pipe_ref
         .as_ref()
         .and_then(|pipe| pipe.doc().field_with_name(name).cloned())
 }
 
 fn cache_descriptor(handle: &TiffHandle, desc: &FieldDescriptor) -> *const CTiffField {
-    handle.field_cache.borrow_mut().get_or_insert(desc)
+    let Ok(mut fc) = handle.field_cache.try_borrow_mut() else {
+        return ptr::null();
+    };
+    fc.get_or_insert(desc)
 }
 
 /// Returns a mutable pointer to `tif`'s `TIFFTagMethods` hook table.
@@ -347,7 +410,9 @@ fn cache_descriptor(handle: &TiffHandle, desc: &FieldDescriptor) -> *const CTiff
 ///
 /// `tif` must be null or a valid pointer to a live [`TiffHandle`].
 #[no_mangle]
-pub unsafe extern "C" fn TIFFAccessTagMethods(tif: *mut TiffHandle) -> *mut CTiffTagMethods {
+pub unsafe extern "C-unwind" fn TIFFAccessTagMethods(
+    tif: *mut TiffHandle,
+) -> *mut CTiffTagMethods {
     ffi_guard_ptr(|| {
         // SAFETY: Caller passes null or a valid live `TiffHandle`.
         let Some(handle) = (unsafe { tif.as_ref() }) else {
@@ -363,46 +428,71 @@ pub unsafe extern "C" fn TIFFAccessTagMethods(tif: *mut TiffHandle) -> *mut CTif
 ///
 /// `tif` must be null or a valid pointer to a live [`TiffHandle`].
 #[no_mangle]
-pub unsafe extern "C" fn TIFFUnsetField(tif: *mut TiffHandle, tag: u32) -> c_int {
-    ffi_guard_int(|| {
-        // SAFETY: Caller passes null or a valid live `TiffHandle`.
-        let Some(handle) = (unsafe { tif.as_ref() }) else {
-            return 0;
-        };
-        if tag == TIFFTAG_PERSAMPLE {
-            set_persample(tif, false);
-            handle.dir_arena.borrow_mut().clear();
-            return 1;
-        }
-        let unset_ok = {
-            let mut pipe_ref = handle.pipe.borrow_mut();
-            let Some(pipe) = pipe_ref.as_mut() else {
-                return 0;
+pub unsafe extern "C-unwind" fn TIFFUnsetField(tif: *mut TiffHandle, tag: u32) -> c_int {
+    // SAFETY: Caller passes null or valid live `TiffHandle`; diagnostics emit outside `catch_unwind`.
+    unsafe {
+        tag_guard_outcome(tif, 0, |handle| {
+            if tag == TIFFTAG_PERSAMPLE {
+                handle.persample.set(false);
+                handle.free_tag_cache(tag);
+                return TagOutcome::ok(1);
+            }
+            if lookup_descriptor(handle, tif, tag, TiffDataType::Notype).is_none() {
+                return TagOutcome::with_diag(
+                    0,
+                    TagDiag::Diag(Diagnostic::warning(
+                        "TIFFFieldWithTag",
+                        "Warning, unknown tag 0x%x",
+                        vec![DiagArg::U32(tag)],
+                    )),
+                );
+            }
+            let mut pipe_ref = match handle.borrow_pipe_mut("TIFFUnsetField") {
+                Ok(g) => g,
+                Err(err) => return TagOutcome::with_diag(0, TagDiag::Error("TIFFUnsetField", err)),
             };
-            pipe.unset_field(tag)
-        };
-        if unset_ok {
-            handle.dir_arena.borrow_mut().clear();
-            1
-        } else {
-            0
-        }
-    })
+            let Some(pipe) = pipe_ref.as_mut() else {
+                return TagOutcome::ok(0);
+            };
+            let _ = pipe.unset_field(tag);
+            handle.sync_doc_flags_from_doc(pipe.doc(), true);
+            drop(pipe_ref);
+            match tag {
+                TIFFTAG_FAXFILLFUNC => handle.fax_fill_func.set(ptr::null()),
+                TIFFTAG_SGILOGDATAFMT => handle.sgilog_datafmt_explicit.set(false),
+                TIFFTAG_PIXARLOGDATAFMT => handle.pixarlog_datafmt_explicit.set(false),
+                TIFFTAG_TILEWIDTH
+                | TIFFTAG_TILELENGTH
+                | TIFFTAG_TILEDEPTH
+                | TIFFTAG_ROWSPERSTRIP
+                | TIFFTAG_IMAGEWIDTH
+                | TIFFTAG_IMAGELENGTH => handle.invalidate_strile_caches(),
+                _ => {}
+            }
+            handle.free_tag_cache(tag);
+            TagOutcome::ok(1)
+        })
+    }
 }
 
-/// Returns the number of tags defined in `tif`'s active field registry.
+/// Returns the number of tags defined in `tif`'s active custom tag list.
 ///
 /// # Safety
 ///
 /// `tif` must be null or a valid pointer to a live [`TiffHandle`].
 #[no_mangle]
-pub unsafe extern "C" fn TIFFGetTagListCount(tif: *mut TiffHandle) -> c_int {
+pub unsafe extern "C-unwind" fn TIFFGetTagListCount(tif: *mut TiffHandle) -> c_int {
     ffi_guard_int(|| {
         // SAFETY: Caller passes null or a valid live `TiffHandle`.
         let Some(handle) = (unsafe { tif.as_ref() }) else {
             return 0;
         };
-        let pipe_ref = handle.pipe.borrow();
+        if handle::active_extender_registry(tif).is_some() {
+            return 0;
+        }
+        let Ok(pipe_ref) = handle.pipe.try_borrow() else {
+            return 0;
+        };
         let Some(pipe) = pipe_ref.as_ref() else {
             return 0;
         };
@@ -416,16 +506,21 @@ pub unsafe extern "C" fn TIFFGetTagListCount(tif: *mut TiffHandle) -> c_int {
 ///
 /// `tif` must be null or a valid pointer to a live [`TiffHandle`].
 #[no_mangle]
-pub unsafe extern "C" fn TIFFGetTagListEntry(tif: *mut TiffHandle, tag_index: c_int) -> u32 {
+pub unsafe extern "C-unwind" fn TIFFGetTagListEntry(
+    tif: *mut TiffHandle,
+    tag_index: c_int,
+) -> u32 {
     ffi_guard_val(u32::MAX, || {
         // SAFETY: Caller passes null or a valid live `TiffHandle`.
         let Some(handle) = (unsafe { tif.as_ref() }) else {
             return u32::MAX;
         };
-        if tag_index < 0 {
+        if tag_index < 0 || handle::active_extender_registry(tif).is_some() {
             return u32::MAX;
         }
-        let pipe_ref = handle.pipe.borrow();
+        let Ok(pipe_ref) = handle.pipe.try_borrow() else {
+            return u32::MAX;
+        };
         let Some(pipe) = pipe_ref.as_ref() else {
             return u32::MAX;
         };
@@ -445,80 +540,98 @@ pub unsafe extern "C" fn TIFFGetTagListEntry(tif: *mut TiffHandle, tag_index: c_
 /// `tif` must be null or a valid [`TiffHandle`], and when `n > 0`, `info` must point to `n`
 /// valid [`CTiffFieldInfo`] elements with NUL-terminated names.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFMergeFieldInfo(
+pub unsafe extern "C-unwind" fn TIFFMergeFieldInfo(
     tif: *mut TiffHandle,
     info: *const CTiffFieldInfo,
     n: u32,
 ) -> c_int {
-    ffi_guard_neg1(|| {
-        // SAFETY: Caller passes null or a valid live `TiffHandle`.
-        let Some(handle) = (unsafe { tif.as_ref() }) else {
-            return -1;
-        };
-        if n == 0 {
-            return 0;
-        }
-        if info.is_null() {
-            let err = TiffError::InvalidTagValue {
-                tag: 0,
-                message: "TIFFMergeFieldInfo: null info pointer with non-zero count".to_owned(),
-            };
-            emit_handle_error(handle, "TIFFMergeFieldInfo", &err);
-            return -1;
-        }
-        // SAFETY: Caller promises `info` points to `n` valid `CTiffFieldInfo` entries.
-        let raw_slice = unsafe { slice::from_raw_parts(info, n as usize) };
-        let mut parsed: Vec<FieldInfo> = Vec::with_capacity(raw_slice.len());
-        for entry in raw_slice {
-            // SAFETY: Caller supplies valid `CTiffFieldInfo` descriptors with NUL-terminated names.
-            match unsafe { entry.to_field_info() } {
-                Ok(fi) => parsed.push(fi),
-                Err(err) => {
-                    emit_handle_error(handle, "TIFFMergeFieldInfo", &err);
-                    return -1;
+    // SAFETY: Caller passes null or valid live `TiffHandle`; diagnostics emit outside `catch_unwind`.
+    unsafe {
+        tag_guard_outcome(tif, -1, |handle| {
+            if n == 0 {
+                return TagOutcome::ok(0);
+            }
+            if info.is_null() {
+                return TagOutcome::with_diag(
+                    -1,
+                    TagDiag::Error(
+                        "TIFFMergeFieldInfo",
+                        TiffError::InvalidTagValue {
+                            tag: 0,
+                            message: "TIFFMergeFieldInfo: null info pointer with non-zero count"
+                                .to_owned(),
+                        },
+                    ),
+                );
+            }
+            let n_usize = n as usize;
+            if let Err(err) = checked_c_byte_len(
+                n_usize,
+                std::mem::size_of::<CTiffFieldInfo>(),
+                "TIFFMergeFieldInfo",
+            ) {
+                return TagOutcome::with_diag(-1, TagDiag::Error("TIFFMergeFieldInfo", err));
+            }
+            // SAFETY: Caller promises `info` points to `n` valid `CTiffFieldInfo` entries within `isize::MAX` bytes.
+            let raw_slice = slice::from_raw_parts(info, n_usize);
+            let mut parsed: Vec<FieldInfo> = Vec::with_capacity(raw_slice.len());
+            for entry in raw_slice {
+                match entry.to_field_info() {
+                    Ok(fi) => parsed.push(fi),
+                    Err(err) => return TagOutcome::with_diag(-1, TagDiag::Error("TIFFMergeFieldInfo", err)),
                 }
             }
-        }
 
-        if let Some(reg_ptr) = handle::active_extender_registry(tif) {
-            // SAFETY: Checked `active_extender_registry(tif)` first before borrowing `pipe`
-            // so extender callbacks never encounter a conflicting `RefCell` borrow.
-            let reg = unsafe { &mut *reg_ptr };
-            if let Err(err) = reg.merge_field_info(&parsed) {
-                emit_handle_error(handle, "TIFFMergeFieldInfo", &err);
-                return -1;
+            if let Some(reg_ptr) = handle::active_extender_registry(tif) {
+                // SAFETY: Checked `active_extender_registry(tif)` first before borrowing `pipe`
+                // so extender callbacks never encounter a conflicting `RefCell` borrow.
+                let reg = &mut *reg_ptr;
+                if let Err(err) = reg.merge_field_info(&parsed) {
+                    return TagOutcome::with_diag(-1, TagDiag::Error("TIFFMergeFieldInfo", err));
+                }
+                if let Ok(mut fc) = handle.field_cache.try_borrow_mut() {
+                    fc.invalidate();
+                }
+                return TagOutcome::ok(0);
             }
-            handle.field_cache.borrow_mut().invalidate();
-            return 0;
-        }
 
-        let merge_res = {
-            let mut pipe_ref = handle.pipe.borrow_mut();
-            let Some(pipe) = pipe_ref.as_mut() else {
-                drop(pipe_ref);
-                let err = TiffError::InvalidIfd("handle has no active document".to_owned());
-                emit_handle_error(handle, "TIFFMergeFieldInfo", &err);
-                return -1;
+            let merge_res = {
+                let mut pipe_ref = match handle.borrow_pipe_mut("TIFFMergeFieldInfo") {
+                    Ok(g) => g,
+                    Err(err) => {
+                        return TagOutcome::with_diag(-1, TagDiag::Error("TIFFMergeFieldInfo", err));
+                    }
+                };
+                let Some(pipe) = pipe_ref.as_mut() else {
+                    return TagOutcome::with_diag(
+                        -1,
+                        TagDiag::Error(
+                            "TIFFMergeFieldInfo",
+                            TiffError::InvalidIfd("handle has no active document".to_owned()),
+                        ),
+                    );
+                };
+                pipe.doc_mut().and_then(|doc| doc.merge_field_info(&parsed))
             };
-            pipe.doc_mut().and_then(|doc| doc.merge_field_info(&parsed))
-        };
-        if let Err(err) = merge_res {
-            emit_handle_error(handle, "TIFFMergeFieldInfo", &err);
-            return -1;
-        }
-        handle.field_cache.borrow_mut().invalidate();
-        0
-    })
+            if let Err(err) = merge_res {
+                return TagOutcome::with_diag(-1, TagDiag::Error("TIFFMergeFieldInfo", err));
+            }
+            if let Ok(mut fc) = handle.field_cache.try_borrow_mut() {
+                fc.invalidate();
+            }
+            TagOutcome::ok(0)
+        })
+    }
 }
 
 /// Installs a process-wide tag extender callback and returns the previous extender.
 ///
 /// # Safety
 ///
-/// `extender` must be `None` or a valid `extern "C"` function pointer compatible with
+/// `extender` must be `None` or a valid `extern "C-unwind"` function pointer compatible with
 /// [`TIFFExtendProc`].
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSetTagExtender(extender: TIFFExtendProc) -> TIFFExtendProc {
+pub unsafe extern "C-unwind" fn TIFFSetTagExtender(extender: TIFFExtendProc) -> TIFFExtendProc {
     ffi_guard_val(None, || handle::set_c_tag_extender(extender))
 }
 
@@ -529,7 +642,7 @@ pub unsafe extern "C" fn TIFFSetTagExtender(extender: TIFFExtendProc) -> TIFFExt
 ///
 /// `tif` must be null or a valid pointer to a live [`TiffHandle`].
 #[no_mangle]
-pub unsafe extern "C" fn TIFFFindField(
+pub unsafe extern "C-unwind" fn TIFFFindField(
     tif: *mut TiffHandle,
     tag: u32,
     dt: c_int,
@@ -563,22 +676,26 @@ pub unsafe extern "C" fn TIFFFindField(
 ///
 /// `tif` must be null or a valid pointer to a live [`TiffHandle`].
 #[no_mangle]
-pub unsafe extern "C" fn TIFFFieldWithTag(tif: *mut TiffHandle, tag: u32) -> *const CTiffField {
-    ffi_guard_const_ptr(|| {
-        // SAFETY: Caller passes null or a valid live `TiffHandle`.
-        let Some(handle) = (unsafe { tif.as_ref() }) else {
-            return ptr::null();
-        };
-        if let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype) {
-            return cache_descriptor(handle, &desc);
-        }
-        handle.emit_diag(&Diagnostic::warning(
-            "TIFFFieldWithTag",
-            "Internal error, unknown tag 0x%x",
-            vec![DiagArg::U32(tag)],
-        ));
-        ptr::null()
-    })
+pub unsafe extern "C-unwind" fn TIFFFieldWithTag(
+    tif: *mut TiffHandle,
+    tag: u32,
+) -> *const CTiffField {
+    // SAFETY: Caller passes null or valid live `TiffHandle`; warning emits outside `catch_unwind`.
+    unsafe {
+        tag_guard_outcome(tif, ptr::null(), |handle| {
+            if let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype) {
+                return TagOutcome::ok(cache_descriptor(handle, &desc));
+            }
+            TagOutcome::with_diag(
+                ptr::null(),
+                TagDiag::Diag(Diagnostic::warning(
+                    "TIFFFieldWithTag",
+                    "Warning, unknown tag 0x%x",
+                    vec![DiagArg::U32(tag)],
+                )),
+            )
+        })
+    }
 }
 
 /// Looks up `field_name` in `tif`'s field registry, emitting a warning diagnostic if not found.
@@ -588,30 +705,31 @@ pub unsafe extern "C" fn TIFFFieldWithTag(tif: *mut TiffHandle, tag: u32) -> *co
 /// `tif` must be null or a valid live [`TiffHandle`]; `field_name` must be null or a valid
 /// NUL-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFFieldWithName(
+pub unsafe extern "C-unwind" fn TIFFFieldWithName(
     tif: *mut TiffHandle,
     field_name: *const c_char,
 ) -> *const CTiffField {
-    ffi_guard_const_ptr(|| {
-        // SAFETY: Caller passes null or a valid live `TiffHandle`.
-        let Some(handle) = (unsafe { tif.as_ref() }) else {
-            return ptr::null();
-        };
-        if field_name.is_null() {
-            return ptr::null();
-        }
-        // SAFETY: Caller supplies valid NUL-terminated `field_name` string.
-        let name = unsafe { CStr::from_ptr(field_name) }.to_string_lossy();
-        if let Some(desc) = lookup_descriptor_by_name(handle, tif, &name) {
-            return cache_descriptor(handle, &desc);
-        }
-        handle.emit_diag(&Diagnostic::warning(
-            "TIFFFieldWithName",
-            "Internal error, unknown tag %s",
-            vec![DiagArg::Str(name.into_owned())],
-        ));
-        ptr::null()
-    })
+    // SAFETY: Caller passes null or valid live `TiffHandle`; warning emits outside `catch_unwind`.
+    unsafe {
+        tag_guard_outcome(tif, ptr::null(), |handle| {
+            if field_name.is_null() {
+                return TagOutcome::ok(ptr::null());
+            }
+            // SAFETY: Caller supplies valid NUL-terminated `field_name` string.
+            let name = CStr::from_ptr(field_name).to_string_lossy();
+            if let Some(desc) = lookup_descriptor_by_name(handle, tif, &name) {
+                return TagOutcome::ok(cache_descriptor(handle, &desc));
+            }
+            TagOutcome::with_diag(
+                ptr::null(),
+                TagDiag::Diag(Diagnostic::warning(
+                    "TIFFFieldWithName",
+                    "Warning, unknown tag %s",
+                    vec![DiagArg::Str(name.into_owned())],
+                )),
+            )
+        })
+    }
 }
 
 /// Returns `fip->field_tag`, or `0` if `fip` is null.
@@ -620,7 +738,7 @@ pub unsafe extern "C" fn TIFFFieldWithName(
 ///
 /// `fip` must be null or a valid pointer to a [`CTiffField`].
 #[no_mangle]
-pub unsafe extern "C" fn TIFFFieldTag(fip: *const CTiffField) -> u32 {
+pub unsafe extern "C-unwind" fn TIFFFieldTag(fip: *const CTiffField) -> u32 {
     ffi_guard_val(0, || {
         // SAFETY: Caller passes null or a valid `CTiffField`.
         unsafe { fip.as_ref() }.map_or(0, |f| f.field_tag)
@@ -633,7 +751,7 @@ pub unsafe extern "C" fn TIFFFieldTag(fip: *const CTiffField) -> u32 {
 ///
 /// `fip` must be null or a valid pointer to a [`CTiffField`].
 #[no_mangle]
-pub unsafe extern "C" fn TIFFFieldName(fip: *const CTiffField) -> *const c_char {
+pub unsafe extern "C-unwind" fn TIFFFieldName(fip: *const CTiffField) -> *const c_char {
     ffi_guard_const_ptr(|| {
         // SAFETY: Caller passes null or a valid `CTiffField`.
         unsafe { fip.as_ref() }.map_or(ptr::null(), |f| f.field_name)
@@ -646,7 +764,7 @@ pub unsafe extern "C" fn TIFFFieldName(fip: *const CTiffField) -> *const c_char 
 ///
 /// `fip` must be null or a valid pointer to a [`CTiffField`].
 #[no_mangle]
-pub unsafe extern "C" fn TIFFFieldDataType(fip: *const CTiffField) -> c_int {
+pub unsafe extern "C-unwind" fn TIFFFieldDataType(fip: *const CTiffField) -> c_int {
     ffi_guard_int(|| {
         // SAFETY: Caller passes null or a valid `CTiffField`.
         unsafe { fip.as_ref() }.map_or(0, |f| f.field_type)
@@ -659,7 +777,7 @@ pub unsafe extern "C" fn TIFFFieldDataType(fip: *const CTiffField) -> c_int {
 ///
 /// `fip` must be null or a valid pointer to a [`CTiffField`].
 #[no_mangle]
-pub unsafe extern "C" fn TIFFFieldPassCount(fip: *const CTiffField) -> c_int {
+pub unsafe extern "C-unwind" fn TIFFFieldPassCount(fip: *const CTiffField) -> c_int {
     ffi_guard_int(|| {
         // SAFETY: Caller passes null or a valid `CTiffField`.
         unsafe { fip.as_ref() }.map_or(0, |f| c_int::from(f.field_passcount))
@@ -672,7 +790,7 @@ pub unsafe extern "C" fn TIFFFieldPassCount(fip: *const CTiffField) -> c_int {
 ///
 /// `fip` must be null or a valid pointer to a [`CTiffField`].
 #[no_mangle]
-pub unsafe extern "C" fn TIFFFieldReadCount(fip: *const CTiffField) -> c_int {
+pub unsafe extern "C-unwind" fn TIFFFieldReadCount(fip: *const CTiffField) -> c_int {
     ffi_guard_int(|| {
         // SAFETY: Caller passes null or a valid `CTiffField`.
         unsafe { fip.as_ref() }.map_or(0, |f| c_int::from(f.field_readcount))
@@ -685,7 +803,7 @@ pub unsafe extern "C" fn TIFFFieldReadCount(fip: *const CTiffField) -> c_int {
 ///
 /// `fip` must be null or a valid pointer to a [`CTiffField`].
 #[no_mangle]
-pub unsafe extern "C" fn TIFFFieldWriteCount(fip: *const CTiffField) -> c_int {
+pub unsafe extern "C-unwind" fn TIFFFieldWriteCount(fip: *const CTiffField) -> c_int {
     ffi_guard_int(|| {
         // SAFETY: Caller passes null or a valid `CTiffField`.
         unsafe { fip.as_ref() }.map_or(0, |f| c_int::from(f.field_writecount))
@@ -698,7 +816,7 @@ pub unsafe extern "C" fn TIFFFieldWriteCount(fip: *const CTiffField) -> c_int {
 ///
 /// `fip` must be null or a valid pointer to a [`CTiffField`].
 #[no_mangle]
-pub unsafe extern "C" fn TIFFFieldSetGetSize(fip: *const CTiffField) -> c_int {
+pub unsafe extern "C-unwind" fn TIFFFieldSetGetSize(fip: *const CTiffField) -> c_int {
     ffi_guard_int(|| {
         // SAFETY: Caller passes null or a valid `CTiffField`.
         let Some(f) = (unsafe { fip.as_ref() }) else {
@@ -715,7 +833,7 @@ pub unsafe extern "C" fn TIFFFieldSetGetSize(fip: *const CTiffField) -> c_int {
 ///
 /// `fip` must be null or a valid pointer to a [`CTiffField`].
 #[no_mangle]
-pub unsafe extern "C" fn TIFFFieldSetGetCountSize(fip: *const CTiffField) -> c_int {
+pub unsafe extern "C-unwind" fn TIFFFieldSetGetCountSize(fip: *const CTiffField) -> c_int {
     ffi_guard_int(|| {
         // SAFETY: Caller passes null or a valid `CTiffField`.
         let Some(f) = (unsafe { fip.as_ref() }) else {
@@ -731,31 +849,27 @@ pub unsafe extern "C" fn TIFFFieldSetGetCountSize(fip: *const CTiffField) -> c_i
 ///
 /// `fip` must be null or a valid pointer to a [`CTiffField`].
 #[no_mangle]
-pub unsafe extern "C" fn TIFFFieldIsAnonymous(fip: *const CTiffField) -> c_int {
+pub unsafe extern "C-unwind" fn TIFFFieldIsAnonymous(fip: *const CTiffField) -> c_int {
     ffi_guard_int(|| {
         // SAFETY: Caller passes null or a valid `CTiffField`.
         unsafe { fip.as_ref() }.map_or(0, |f| c_int::try_from(f.field_anonymous).unwrap_or(1))
     })
 }
 
-/// Returns the byte width of TIFF data type `dt`, or `0` for `TIFF_NOTYPE` / unknown types.
+/// Returns the byte width of TIFF data type `dt` (`1` for `TIFF_NOTYPE`, `0` for unknown codes).
 #[no_mangle]
-pub extern "C" fn TIFFDataWidth(dt: c_int) -> c_int {
+pub extern "C-unwind" fn TIFFDataWidth(dt: c_int) -> c_int {
     ffi_guard_int(|| {
-        if dt <= 0 {
+        let Ok(raw) = u32::try_from(dt) else {
             return 0;
-        }
-        u16::try_from(dt)
-            .ok()
-            .and_then(TiffDataType::from_u16)
-            .and_then(|d| c_int::try_from(d.data_width()).ok())
-            .unwrap_or(0)
+        };
+        c_int::try_from(TiffDataType::data_width_from_u32(raw)).unwrap_or(0)
     })
 }
 
 /// Returns a static `TIFFFieldArray` containing all standard EXIF field definitions.
 #[no_mangle]
-pub extern "C" fn _TIFFGetExifFields() -> *const CTiffFieldArray {
+pub extern "C-unwind" fn _TIFFGetExifFields() -> *const CTiffFieldArray {
     ffi_guard_const_ptr(|| {
         EXIF_FIELD_ARRAY
             .get_or_init(|| build_static_field_array(1, &exif_fields()))
@@ -765,7 +879,7 @@ pub extern "C" fn _TIFFGetExifFields() -> *const CTiffFieldArray {
 
 /// Returns a static `TIFFFieldArray` containing all standard GPS IFD field definitions.
 #[no_mangle]
-pub extern "C" fn _TIFFGetGpsFields() -> *const CTiffFieldArray {
+pub extern "C-unwind" fn _TIFFGetGpsFields() -> *const CTiffFieldArray {
     ffi_guard_const_ptr(|| {
         GPS_FIELD_ARRAY
             .get_or_init(|| build_static_field_array(2, &gps_fields()))
@@ -785,14 +899,17 @@ fn decode_ne_vec<T, const W: usize>(raw_bytes: &[u8], from_ne: fn([u8; W]) -> T)
 }
 
 fn raw_ptr_to_tag_value(dt: TiffDataType, count: usize, data: *const c_void) -> Option<TagValue> {
+    if dt == TiffDataType::Notype {
+        return None;
+    }
     if count > 0 && data.is_null() {
         return None;
     }
-    let byte_len = count.checked_mul(dt.data_width() as usize)?;
+    let byte_len = checked_c_byte_len(count, dt.data_width() as usize, TAG_MODULE).ok()?;
     let raw_bytes: &[u8] = if byte_len == 0 {
         &[]
     } else {
-        // SAFETY: Caller promises `count` elements of `dt` (`byte_len` bytes) readable at `data`.
+        // SAFETY: Caller promises `count` elements of `dt` (`byte_len <= isize::MAX` bytes) readable at `data`.
         unsafe { slice::from_raw_parts(data.cast::<u8>(), byte_len) }
     };
     let val = match dt {
@@ -834,64 +951,95 @@ fn raw_ptr_to_tag_value(dt: TiffDataType, count: usize, data: *const c_void) -> 
 /// `tif` must be null or a valid [`TiffHandle`], and `data` must point to `count` elements of
 /// `in_datatype` when `count > 0`.
 #[no_mangle]
-pub unsafe extern "C" fn _TIFFRewriteField(
+pub unsafe extern "C-unwind" fn _TIFFRewriteField(
     tif: *mut TiffHandle,
     tag: u16,
     in_datatype: c_int,
     count: isize,
     data: *mut c_void,
 ) -> c_int {
-    ffi_guard_int(|| {
-        // SAFETY: Caller passes null or a valid live `TiffHandle`.
-        let Some(handle) = (unsafe { tif.as_ref() }) else {
-            return 0;
-        };
-        if count < 0 || in_datatype <= 0 {
-            let err = TiffError::InvalidTagValue {
-                tag: u32::from(tag),
-                message: "invalid count or data type for _TIFFRewriteField".to_owned(),
-            };
-            emit_handle_error(handle, "_TIFFRewriteField", &err);
-            return 0;
-        }
-        let Some(dt) = u16::try_from(in_datatype)
-            .ok()
-            .and_then(TiffDataType::from_u16)
-        else {
-            let err = TiffError::InvalidTagValue {
-                tag: u32::from(tag),
-                message: format!("unknown TIFFDataType {in_datatype}"),
-            };
-            emit_handle_error(handle, "_TIFFRewriteField", &err);
-            return 0;
-        };
-        let Some(val) = raw_ptr_to_tag_value(dt, count as usize, data) else {
-            let err = TiffError::InvalidTagValue {
-                tag: u32::from(tag),
-                message: "null or oversized payload in _TIFFRewriteField".to_owned(),
-            };
-            emit_handle_error(handle, "_TIFFRewriteField", &err);
-            return 0;
-        };
-        let res = {
-            let mut pipe_ref = handle.pipe.borrow_mut();
-            let Some(pipe) = pipe_ref.as_mut() else {
-                drop(pipe_ref);
-                let err = TiffError::InvalidIfd("handle has no active document".to_owned());
-                emit_handle_error(handle, "_TIFFRewriteField", &err);
-                return 0;
-            };
-            pipe.doc_mut()
-                .and_then(|doc| doc.rewrite_field(u32::from(tag), val))
-        };
-        match res {
-            Ok(()) => 1,
-            Err(err) => {
-                emit_handle_error(handle, "_TIFFRewriteField", &err);
-                0
+    // SAFETY: Caller passes null or valid live `TiffHandle`; errors emit outside `catch_unwind`.
+    unsafe {
+        tag_guard_outcome(tif, 0, |handle| {
+            if count < 0 || in_datatype <= 0 {
+                return TagOutcome::with_diag(
+                    0,
+                    TagDiag::Error(
+                        "_TIFFRewriteField",
+                        TiffError::InvalidTagValue {
+                            tag: u32::from(tag),
+                            message: "invalid count or data type for _TIFFRewriteField".to_owned(),
+                        },
+                    ),
+                );
             }
-        }
-    })
+            let Some(dt) = u16::try_from(in_datatype)
+                .ok()
+                .and_then(TiffDataType::from_u16)
+            else {
+                return TagOutcome::with_diag(
+                    0,
+                    TagDiag::Error(
+                        "_TIFFRewriteField",
+                        TiffError::InvalidTagValue {
+                            tag: u32::from(tag),
+                            message: format!("unknown TIFFDataType {in_datatype}"),
+                        },
+                    ),
+                );
+            };
+            let Some(val) = raw_ptr_to_tag_value(dt, count as usize, data) else {
+                return TagOutcome::with_diag(
+                    0,
+                    TagDiag::Error(
+                        "_TIFFRewriteField",
+                        TiffError::InvalidTagValue {
+                            tag: u32::from(tag),
+                            message: "null or oversized payload in _TIFFRewriteField".to_owned(),
+                        },
+                    ),
+                );
+            };
+            let res = {
+                let mut pipe_ref = match handle.borrow_pipe_mut("_TIFFRewriteField") {
+                    Ok(g) => g,
+                    Err(err) => {
+                        return TagOutcome::with_diag(0, TagDiag::Error("_TIFFRewriteField", err));
+                    }
+                };
+                let Some(pipe) = pipe_ref.as_mut() else {
+                    return TagOutcome::with_diag(
+                        0,
+                        TagDiag::Error(
+                            "_TIFFRewriteField",
+                            TiffError::InvalidIfd("handle has no active document".to_owned()),
+                        ),
+                    );
+                };
+                pipe.doc_mut()
+                    .and_then(|doc| doc.rewrite_field(u32::from(tag), val))
+            };
+            match res {
+                Ok(()) => {
+                    let tag_u32 = u32::from(tag);
+                    handle.free_tag_cache(tag_u32);
+                    if is_strile_layout_tag(tag_u32)
+                        || matches!(
+                            tag_u32,
+                            TIFFTAG_STRIPOFFSETS
+                                | TIFFTAG_STRIPBYTECOUNTS
+                                | TIFFTAG_TILEOFFSETS
+                                | TIFFTAG_TILEBYTECOUNTS
+                        )
+                    {
+                        handle.invalidate_strile_caches();
+                    }
+                    TagOutcome::ok(1)
+                }
+                Err(err) => TagOutcome::with_diag(0, TagDiag::Error("_TIFFRewriteField", err)),
+            }
+        })
+    }
 }
 
 fn elem_kind_from_setget(sg: SetGetFieldType) -> c_int {
@@ -914,8 +1062,12 @@ fn elem_kind_from_setget(sg: SetGetFieldType) -> c_int {
 }
 
 fn dir_bps_spp_extra(handle: &TiffHandle) -> (u16, u16, u16, u16) {
-    let pipe_ref = handle.pipe.borrow();
-    let pipe = pipe_ref.as_ref().expect("active pipe checked by caller");
+    let Ok(pipe_ref) = handle.pipe.try_borrow() else {
+        return (1, 1, 0, PHOTOMETRIC_PALETTE);
+    };
+    let Some(pipe) = pipe_ref.as_ref() else {
+        return (1, 1, 0, PHOTOMETRIC_PALETTE);
+    };
     let bps = pipe
         .get_field_defaulted(TIFFTAG_BITSPERSAMPLE)
         .and_then(|v| extract_first_u64(&v))
@@ -943,29 +1095,33 @@ fn classify_descriptor(
     let (bps, spp, extra, _photo) = dir_bps_spp_extra(handle);
     match tag {
         TIFFTAG_COLORMAP => {
-            if bps == 0 || bps >= 32 {
-                return Err(TiffError::InvalidTagValue {
+            let count = (1_u32..=16)
+                .contains(&u32::from(bps))
+                .then(|| 1_u32.checked_shl(u32::from(bps)))
+                .flatten()
+                .ok_or_else(|| TiffError::InvalidTagValue {
                     tag,
                     message: format!("invalid BitsPerSample {bps} for ColorMap"),
-                });
-            }
+                })?;
             return Ok(LibtiffRsFieldPlan {
                 kind: LRS_ARG_COLORMAP,
-                expected_count: 1_u32 << bps,
+                expected_count: count,
                 elem_kind: LRS_ELEM_U16,
             });
         }
         TIFFTAG_TRANSFERFUNCTION => {
-            if bps == 0 || bps >= 32 {
-                return Err(TiffError::InvalidTagValue {
+            let count = (1_u32..=16)
+                .contains(&u32::from(bps))
+                .then(|| 1_u32.checked_shl(u32::from(bps)))
+                .flatten()
+                .ok_or_else(|| TiffError::InvalidTagValue {
                     tag,
                     message: format!("invalid BitsPerSample {bps} for TransferFunction"),
-                });
-            }
+                })?;
             let num_tables = if spp.saturating_sub(extra) > 1 { 3 } else { 1 };
             return Ok(LibtiffRsFieldPlan {
                 kind: LRS_ARG_TRANSFERFUNC,
-                expected_count: 1_u32 << bps,
+                expected_count: count,
                 elem_kind: num_tables,
             });
         }
@@ -986,7 +1142,7 @@ fn classify_descriptor(
             });
         }
         TIFFTAG_SMINSAMPLEVALUE | TIFFTAG_SMAXSAMPLEVALUE => {
-            let ps = is_persample(handle);
+            let ps = handle.persample.get();
             return Ok(LibtiffRsFieldPlan {
                 kind: if ps {
                     LRS_ARG_SAMPLE_EXTREME_ARRAY
@@ -995,6 +1151,13 @@ fn classify_descriptor(
                 },
                 expected_count: u32::from(spp.max(1)),
                 elem_kind: LRS_ELEM_DOUBLE,
+            });
+        }
+        TIFFTAG_FAXFILLFUNC => {
+            return Ok(LibtiffRsFieldPlan {
+                kind: LRS_ARG_FAXFILLFUNC,
+                expected_count: 1,
+                elem_kind: LRS_ELEM_NONE,
             });
         }
         _ => {}
@@ -1125,69 +1288,151 @@ fn classify_descriptor(
     Ok(plan)
 }
 
-/// Computes the C `va_list` plan for `TIFFSetField`, checking tag registration before `va_arg` runs.
+/// Precheck for `TIFFVGetField`: returns `1` iff `tag` is registered in `tif` AND either a
+/// pseudo-tag (`tag >= 65536`) or currently set in the active directory (matching `tif_dir.c`).
 ///
 /// # Safety
 ///
-/// `tif` must be null or a valid [`TiffHandle`], and `out_plan` must be null or writable.
+/// `tif` must be null or a valid pointer to a live [`TiffHandle`].
 #[no_mangle]
-pub unsafe extern "C" fn libtiff_rs_plan_set_field(
+pub unsafe extern "C-unwind" fn libtiff_rs_vget_field_precheck(
     tif: *mut TiffHandle,
     tag: u32,
-    out_plan: *mut LibtiffRsFieldPlan,
 ) -> c_int {
     ffi_guard_int(|| {
         // SAFETY: Caller passes null or a valid live `TiffHandle`.
         let Some(handle) = (unsafe { tif.as_ref() }) else {
             return 0;
         };
-        if out_plan.is_null() || handle.pipe.borrow().is_none() {
+        let Some(_desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype) else {
             return 0;
-        }
-        let special = match tag {
-            TIFFTAG_PERSAMPLE => Some(LibtiffRsFieldPlan {
-                kind: LRS_ARG_PERSAMPLE,
-                expected_count: 1,
-                elem_kind: LRS_ELEM_I32,
-            }),
-            TIFFTAG_MATTEING => Some(LibtiffRsFieldPlan {
-                kind: LRS_ARG_MATTEING,
-                expected_count: 1,
-                elem_kind: LRS_ELEM_U16,
-            }),
-            TIFFTAG_DATATYPE => Some(LibtiffRsFieldPlan {
-                kind: LRS_ARG_DATATYPE,
-                expected_count: 1,
-                elem_kind: LRS_ELEM_U16,
-            }),
-            TIFFTAG_DOTRANGE => Some(LibtiffRsFieldPlan {
-                kind: LRS_ARG_U16_PAIR,
-                expected_count: 2,
-                elem_kind: LRS_ELEM_U16,
-            }),
-            _ => None,
         };
-        if let Some(plan) = special {
-            // SAFETY: Checked `out_plan` non-null above.
-            unsafe { *out_plan = plan };
+        if tag >= 65_536 {
             return 1;
         }
-        let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype) else {
-            emit_unknown_tag_error(handle, tag);
+        if handle
+            .dir_arena
+            .try_borrow()
+            .is_ok_and(|a| a.deferred_pseudo_tags.contains_key(&tag))
+        {
+            return 1;
+        }
+        let Ok(pipe_ref) = handle.pipe.try_borrow() else {
             return 0;
         };
-        match classify_descriptor(handle, tag, &desc) {
-            Ok(plan) => {
-                // SAFETY: Checked `out_plan` non-null above.
-                unsafe { *out_plan = plan };
-                1
+        let Some(pipe) = pipe_ref.as_ref() else {
+            return 0;
+        };
+        let is_set = match tag {
+            TIFFTAG_MATTEING => pipe.get_field(TIFFTAG_EXTRASAMPLES).is_some(),
+            TIFFTAG_DATATYPE => pipe.get_field(TIFFTAG_SAMPLEFORMAT).is_some(),
+            TIFFTAG_STRIPOFFSETS | TIFFTAG_TILEOFFSETS => {
+                let is_tile_tag = tag == TIFFTAG_TILEOFFSETS;
+                is_tile_tag == pipe.doc().current_dir().is_tiled()
+                    && (pipe.get_field(tag).is_some()
+                        || pipe.doc().current_dir().strile_offsets_loc().is_some())
             }
-            Err(err) => {
-                emit_handle_error(handle, TAG_MODULE, &err);
-                0
+            TIFFTAG_STRIPBYTECOUNTS | TIFFTAG_TILEBYTECOUNTS => {
+                let is_tile_tag = tag == TIFFTAG_TILEBYTECOUNTS;
+                is_tile_tag == pipe.doc().current_dir().is_tiled()
+                    && (pipe.get_field(tag).is_some()
+                        || pipe.doc().current_dir().strile_bytecounts_loc().is_some())
             }
-        }
+            _ => pipe.get_field(tag).is_some(),
+        };
+        c_int::from(is_set)
     })
+}
+
+fn reject_if_not_changeable(handle: &TiffHandle, tag: u32, desc: &FieldDescriptor) -> Option<TagDiag> {
+    if tag == TIFFTAG_IMAGELENGTH || desc.ok_to_change {
+        return None;
+    }
+    let name = handle_display_name(handle);
+    Some(TagDiag::Diag(Diagnostic::error(
+        TAG_MODULE,
+        "%s: Cannot modify tag \"%s\" while writing",
+        vec![
+            DiagArg::Str(name),
+            DiagArg::Str(desc.name.as_ref().to_owned()),
+        ],
+    )))
+}
+
+/// Computes the C `va_list` plan for `TIFFSetField`, checking tag registration and `OkToChangeTag`
+/// before `va_arg` runs.
+///
+/// # Safety
+///
+/// `tif` must be null or a valid [`TiffHandle`], and `out_plan` must be null or writable.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn libtiff_rs_plan_set_field(
+    tif: *mut TiffHandle,
+    tag: u32,
+    out_plan: *mut LibtiffRsFieldPlan,
+) -> c_int {
+    // SAFETY: Caller passes null or valid live `TiffHandle`; errors emit outside `catch_unwind`.
+    unsafe {
+        tag_guard_outcome(tif, 0, |handle| {
+            if out_plan.is_null()
+                || handle
+                    .pipe
+                    .try_borrow()
+                    .is_ok_and(|pipe_ref| pipe_ref.is_none())
+            {
+                return TagOutcome::ok(0);
+            }
+            let special = match tag {
+                TIFFTAG_PERSAMPLE => Some(LibtiffRsFieldPlan {
+                    kind: LRS_ARG_PERSAMPLE,
+                    expected_count: 1,
+                    elem_kind: LRS_ELEM_I32,
+                }),
+                TIFFTAG_MATTEING => Some(LibtiffRsFieldPlan {
+                    kind: LRS_ARG_MATTEING,
+                    expected_count: 1,
+                    elem_kind: LRS_ELEM_U16,
+                }),
+                TIFFTAG_DATATYPE => Some(LibtiffRsFieldPlan {
+                    kind: LRS_ARG_DATATYPE,
+                    expected_count: 1,
+                    elem_kind: LRS_ELEM_U16,
+                }),
+                TIFFTAG_DOTRANGE => Some(LibtiffRsFieldPlan {
+                    kind: LRS_ARG_U16_PAIR,
+                    expected_count: 2,
+                    elem_kind: LRS_ELEM_U16,
+                }),
+                _ => None,
+            };
+            if let Some(plan) = special {
+                if tag != TIFFTAG_PERSAMPLE && handle.been_writing.get() {
+                    if let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype) {
+                        if let Some(diag) = reject_if_not_changeable(handle, tag, &desc) {
+                            return TagOutcome::with_diag(0, diag);
+                        }
+                    }
+                }
+                *out_plan = plan;
+                return TagOutcome::ok(1);
+            }
+            let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype) else {
+                return TagOutcome::with_diag(0, unknown_tag_diag(tag));
+            };
+            if handle.been_writing.get() {
+                if let Some(diag) = reject_if_not_changeable(handle, tag, &desc) {
+                    return TagOutcome::with_diag(0, diag);
+                }
+            }
+            match classify_descriptor(handle, tag, &desc) {
+                Ok(plan) => {
+                    *out_plan = plan;
+                    TagOutcome::ok(1)
+                }
+                Err(err) => TagOutcome::with_diag(0, TagDiag::Error(TAG_MODULE, err)),
+            }
+        })
+    }
 }
 
 fn double_to_rational(val: f64) -> Option<(u32, u32)> {
@@ -1237,12 +1482,12 @@ fn double_to_srational(val: f64) -> Option<(i32, i32)> {
 fn f64s_to_tag_value(dt: TiffDataType, vals: &[f64], float_fallback: bool) -> TagValue {
     match dt {
         TiffDataType::Rational => {
-            if let Some(pairs) = vals.iter().map(|&d| double_to_rational(d)).collect() {
+            if let Some(pairs) = vals.iter().map(|&d| double_to_rational(d)).collect::<Option<Vec<_>>>() {
                 return TagValue::Rational(pairs);
             }
         }
         TiffDataType::Srational => {
-            if let Some(pairs) = vals.iter().map(|&d| double_to_srational(d)).collect() {
+            if let Some(pairs) = vals.iter().map(|&d| double_to_srational(d)).collect::<Option<Vec<_>>>() {
                 return TagValue::SRational(pairs);
             }
         }
@@ -1299,22 +1544,329 @@ fn build_i64_tag_value(desc: &FieldDescriptor, v: i64) -> TiffResult<TagValue> {
     Ok(val)
 }
 
-fn apply_set_value(handle: &TiffHandle, tag: u32, val: TagValue) -> c_int {
-    let res = {
-        let mut pipe_ref = handle.pipe.borrow_mut();
-        pipe_ref
-            .as_mut()
-            .expect("active pipe checked by caller")
-            .set_field(tag, val)
+fn is_strile_layout_tag(tag: u32) -> bool {
+    matches!(
+        tag,
+        TIFFTAG_TILEWIDTH
+            | TIFFTAG_TILELENGTH
+            | TIFFTAG_TILEDEPTH
+            | TIFFTAG_ROWSPERSTRIP
+            | TIFFTAG_IMAGEWIDTH
+            | TIFFTAG_IMAGELENGTH
+            | TIFFTAG_SAMPLESPERPIXEL
+            | TIFFTAG_PLANARCONFIG
+    )
+}
+
+fn is_deferred_range_pseudo(tag: u32) -> bool {
+    matches!(
+        tag,
+        TIFFTAG_JPEGQUALITY
+            | TIFFTAG_ZSTD_LEVEL
+            | TIFFTAG_LZMAPRESET
+            | TIFFTAG_WEBP_LEVEL
+            | TIFFTAG_PREDICTOR
+    )
+}
+
+fn validate_and_prepare_set_value(
+    handle: &TiffHandle,
+    tif: *mut TiffHandle,
+    tag: u32,
+    mut val: TagValue,
+    diags: &mut Vec<TagDiag>,
+) -> TiffResult<TagValue> {
+    let (is_readonly, is_big_tiff, old_spp, old_extra) = {
+        let pipe_ref = handle.borrow_pipe(TAG_MODULE)?;
+        let Some(pipe) = pipe_ref.as_ref() else {
+            return Err(TiffError::InvalidIfd("handle has no active document".to_owned()));
+        };
+        let doc = pipe.doc();
+        let ro = doc.mode().access == OpenAccess::Read;
+        let bt = doc.is_big_tiff();
+        let spp = pipe
+            .get_field_defaulted(TIFFTAG_SAMPLESPERPIXEL)
+            .and_then(|v| extract_first_u64(&v))
+            .unwrap_or(1) as u16;
+        let extra = pipe
+            .get_field_defaulted(TIFFTAG_EXTRASAMPLES)
+            .map_or(0, |v| u16::try_from(v.len()).unwrap_or(u16::MAX));
+        (ro, bt, spp, extra)
     };
-    match res {
+
+    if !is_big_tiff {
+        match &val {
+            TagValue::Long8(vs) | TagValue::Ifd8(vs) => {
+                if let Some(&bad) = vs.iter().find(|&&v| v > u64::from(u32::MAX)) {
+                    return Err(TiffError::InvalidTagValue {
+                        tag,
+                        message: format!(
+                            "Bad LONG8 or IFD8 value {bad} for tag {tag} in ClassicTIFF"
+                        ),
+                    });
+                }
+            }
+            TagValue::SLong8(vs) => {
+                if let Some(&bad) = vs
+                    .iter()
+                    .find(|&&v| v < i64::from(i32::MIN) || v > i64::from(i32::MAX))
+                {
+                    return Err(TiffError::InvalidTagValue {
+                        tag,
+                        message: format!(
+                            "Bad SLONG8 value {bad} for tag {tag} in ClassicTIFF"
+                        ),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let custom_non_std = lookup_descriptor(handle, tif, tag, TiffDataType::Notype)
+        .is_some_and(|d| d.field_bit == tiff_io::field::FIELD_CUSTOM);
+    if custom_non_std {
+        return Ok(val);
+    }
+
+    let bad_u32 = |v: u64, name: &str| TiffError::InvalidTagValue {
+        tag,
+        message: format!("Bad value {v} for \"{name}\" tag"),
+    };
+
+    match tag {
+        TIFFTAG_ORIENTATION => {
+            let v = extract_first_u64(&val).unwrap_or(0);
+            if !(u64::from(ORIENTATION_TOPLEFT)..=u64::from(ORIENTATION_LEFTBOT)).contains(&v) {
+                return Err(bad_u32(v, "Orientation"));
+            }
+        }
+        TIFFTAG_FILLORDER => {
+            let v = extract_first_u64(&val).unwrap_or(0);
+            if v != u64::from(FILLORDER_MSB2LSB) && v != u64::from(FILLORDER_LSB2MSB) {
+                return Err(bad_u32(v, "FillOrder"));
+            }
+        }
+        TIFFTAG_SAMPLESPERPIXEL => {
+            let v = extract_first_u64(&val).unwrap_or(0);
+            if v == 0 || v > u64::from(u16::MAX) {
+                return Err(bad_u32(v, "SamplesPerPixel"));
+            }
+            let new_spp = v as u16;
+            if new_spp != old_spp {
+                let mut cancel_smin = false;
+                let mut cancel_smax = false;
+                let mut cancel_tf = false;
+                if let Ok(mut pipe_ref) = handle.pipe.try_borrow_mut() {
+                    if let Some(pipe) = pipe_ref.as_mut() {
+                        if pipe.get_field(TIFFTAG_SMINSAMPLEVALUE).is_some() {
+                            pipe.unset_field(TIFFTAG_SMINSAMPLEVALUE);
+                            cancel_smin = true;
+                        }
+                        if pipe.get_field(TIFFTAG_SMAXSAMPLEVALUE).is_some() {
+                            pipe.unset_field(TIFFTAG_SMAXSAMPLEVALUE);
+                            cancel_smax = true;
+                        }
+                        if pipe.get_field(TIFFTAG_TRANSFERFUNCTION).is_some()
+                            && new_spp.saturating_sub(old_extra) > 1
+                            && old_spp.saturating_sub(old_extra) <= 1
+                        {
+                            pipe.unset_field(TIFFTAG_TRANSFERFUNCTION);
+                            cancel_tf = true;
+                        }
+                    }
+                }
+                if cancel_smin {
+                    handle.free_tag_cache(TIFFTAG_SMINSAMPLEVALUE);
+                    diags.push(TagDiag::Diag(Diagnostic::warning(
+                        TAG_MODULE,
+                        "SamplesPerPixel tag value is changing, but SMinSampleValue tag was read with a different value. Canceling it",
+                        vec![],
+                    )));
+                }
+                if cancel_smax {
+                    handle.free_tag_cache(TIFFTAG_SMAXSAMPLEVALUE);
+                    diags.push(TagDiag::Diag(Diagnostic::warning(
+                        TAG_MODULE,
+                        "SamplesPerPixel tag value is changing, but SMaxSampleValue tag was read with a different value. Canceling it",
+                        vec![],
+                    )));
+                }
+                if cancel_tf {
+                    handle.free_tag_cache(TIFFTAG_TRANSFERFUNCTION);
+                    diags.push(TagDiag::Diag(Diagnostic::warning(
+                        TAG_MODULE,
+                        "SamplesPerPixel tag value is changing, but TransferFunction was read with a different value. Canceling it",
+                        vec![],
+                    )));
+                }
+            }
+        }
+        TIFFTAG_PLANARCONFIG => {
+            let v = extract_first_u64(&val).unwrap_or(0);
+            if v != u64::from(PLANARCONFIG_CONTIG) && v != u64::from(PLANARCONFIG_SEPARATE) {
+                return Err(bad_u32(v, "PlanarConfig"));
+            }
+        }
+        TIFFTAG_RESOLUTIONUNIT => {
+            let v = extract_first_u64(&val).unwrap_or(0);
+            if !(u64::from(RESUNIT_NONE)..=u64::from(RESUNIT_CENTIMETER)).contains(&v) {
+                return Err(bad_u32(v, "ResolutionUnit"));
+            }
+        }
+        TIFFTAG_SAMPLEFORMAT => {
+            let v = extract_first_u64(&val).unwrap_or(0);
+            if !(u64::from(SAMPLEFORMAT_UINT)..=u64::from(SAMPLEFORMAT_COMPLEXIEEEFP)).contains(&v)
+            {
+                return Err(bad_u32(v, "SampleFormat"));
+            }
+        }
+        TIFFTAG_ROWSPERSTRIP => {
+            let v = extract_first_u64(&val).unwrap_or(0);
+            if v == 0 {
+                return Err(bad_u32(v, "RowsPerStrip"));
+            }
+        }
+        TIFFTAG_TILEWIDTH => {
+            let v = extract_first_u64(&val).unwrap_or(0);
+            if v == 0 {
+                return Err(bad_u32(v, "TileWidth"));
+            }
+            if !v.is_multiple_of(16) {
+                if !is_readonly {
+                    return Err(bad_u32(v, "TileWidth"));
+                }
+                let fname = handle_display_name(handle);
+                diags.push(TagDiag::Diag(Diagnostic::warning(
+                    fname,
+                    "Nonstandard tile width %u, convert file",
+                    vec![DiagArg::U32(v as u32)],
+                )));
+            }
+        }
+        TIFFTAG_TILEDEPTH => {
+            let v = extract_first_u64(&val).unwrap_or(0);
+            if v == 0 {
+                return Err(bad_u32(v, "TileDepth"));
+            }
+        }
+        TIFFTAG_XRESOLUTION | TIFFTAG_YRESOLUTION => {
+            if let Some(vals) = extract_f64_vec(&val) {
+                if let Some(&bad) = vals.iter().find(|&&d| !d.is_finite() || d < 0.0) {
+                    return Err(TiffError::InvalidTagValue {
+                        tag,
+                        message: format!("Bad value {bad} for resolution tag"),
+                    });
+                }
+            }
+        }
+        TIFFTAG_EXTRASAMPLES => {
+            let TagValue::Short(ref mut xs) = val else {
+                return Err(TiffError::InvalidTagValue {
+                    tag,
+                    message: "ExtraSamples requires uint16 array".to_owned(),
+                });
+            };
+            if xs.len() >= usize::from(old_spp.max(1)) {
+                return Err(bad_u32(xs.len() as u64, "ExtraSamples"));
+            }
+            for x in xs.iter_mut() {
+                if *x == 999 {
+                    *x = EXTRASAMPLE_UNASSALPHA;
+                } else if *x > EXTRASAMPLE_UNASSALPHA {
+                    return Err(bad_u32(u64::from(*x), "ExtraSamples"));
+                }
+            }
+            let new_extra = xs.len() as u16;
+            let mut cancel_tf = false;
+            if let Ok(mut pipe_ref) = handle.pipe.try_borrow_mut() {
+                if let Some(pipe) = pipe_ref.as_mut() {
+                    if pipe.get_field(TIFFTAG_TRANSFERFUNCTION).is_some()
+                        && old_spp.saturating_sub(new_extra) > 1
+                        && old_spp.saturating_sub(old_extra) <= 1
+                    {
+                        pipe.unset_field(TIFFTAG_TRANSFERFUNCTION);
+                        cancel_tf = true;
+                    }
+                }
+            }
+            if cancel_tf {
+                handle.free_tag_cache(TIFFTAG_TRANSFERFUNCTION);
+                diags.push(TagDiag::Diag(Diagnostic::warning(
+                    TAG_MODULE,
+                    "ExtraSamples tag value is changing, but TransferFunction was read with a different value. Canceling it",
+                    vec![],
+                )));
+            }
+        }
+        _ => {}
+    }
+    Ok(val)
+}
+
+fn apply_set_value_outcome(
+    handle: &TiffHandle,
+    tif: *mut TiffHandle,
+    tag: u32,
+    val: TagValue,
+) -> TagOutcome<c_int> {
+    let mut diags = Vec::new();
+    let val = match validate_and_prepare_set_value(handle, tif, tag, val, &mut diags) {
+        Ok(v) => v,
+        Err(err) => {
+            diags.push(TagDiag::Error(TAG_MODULE, err));
+            return TagOutcome::with_diags(0, diags);
+        }
+    };
+    let set_res = {
+        let mut pipe_ref = match handle.borrow_pipe_mut(TAG_MODULE) {
+            Ok(g) => g,
+            Err(err) => {
+                diags.push(TagDiag::Error(TAG_MODULE, err));
+                return TagOutcome::with_diags(0, diags);
+            }
+        };
+        let Some(pipe) = pipe_ref.as_mut() else {
+            return TagOutcome::with_diags(0, diags);
+        };
+        let res = pipe.set_field(tag, val.clone());
+        if res.is_ok() {
+            handle.sync_doc_flags_from_doc(pipe.doc(), true);
+        }
+        res
+    };
+    match set_res {
         Ok(()) => {
-            handle.dir_arena.borrow_mut().clear();
-            1
+            handle.free_tag_cache(tag);
+            if is_strile_layout_tag(tag) {
+                handle.invalidate_strile_caches();
+            }
+            if tag == TIFFTAG_SGILOGDATAFMT {
+                handle.sgilog_datafmt_explicit.set(true);
+            } else if tag == TIFFTAG_PIXARLOGDATAFMT {
+                handle.pixarlog_datafmt_explicit.set(true);
+            }
+            TagOutcome::with_diags(1, diags)
         }
         Err(err) => {
-            emit_handle_error(handle, TAG_MODULE, &err);
-            0
+            if is_deferred_range_pseudo(tag)
+                && lookup_descriptor(handle, tif, tag, TiffDataType::Notype).is_some()
+            {
+                handle.free_tag_cache(tag);
+                if let Ok(mut arena) = handle.dir_arena.try_borrow_mut() {
+                    arena.deferred_pseudo_tags.insert(tag, val);
+                }
+                if matches!(tag, TIFFTAG_ZSTD_LEVEL | TIFFTAG_WEBP_LEVEL) {
+                    diags.push(TagDiag::Diag(Diagnostic::warning(
+                        TAG_MODULE,
+                        "%s",
+                        vec![DiagArg::Str(err.to_string())],
+                    )));
+                }
+                return TagOutcome::with_diags(1, diags);
+            }
+            diags.push(TagDiag::Error(TAG_MODULE, err));
+            TagOutcome::with_diags(0, diags)
         }
     }
 }
@@ -1355,7 +1907,12 @@ fn extract_f64_vec(val: &TagValue) -> Option<Vec<f64>> {
 }
 
 fn read_tag_value(handle: &TiffHandle, tag: u32, defaulted: bool) -> Option<TagValue> {
-    let pipe_ref = handle.pipe.borrow();
+    if let Ok(arena) = handle.dir_arena.try_borrow() {
+        if let Some(tv) = arena.deferred_pseudo_tags.get(&tag) {
+            return Some(tv.clone());
+        }
+    }
+    let pipe_ref = handle.pipe.try_borrow().ok()?;
     let pipe = pipe_ref.as_ref()?;
     if defaulted {
         pipe.get_field_defaulted(tag).map(Cow::into_owned)
@@ -1377,10 +1934,11 @@ fn c_array_to_tag_value(
         });
     }
     if elem_kind == LRS_ELEM_ASCII {
+        let _ = checked_c_byte_len(count, 1, TAG_MODULE)?;
         let mut bytes = if count == 0 {
             Vec::new()
         } else {
-            // SAFETY: Caller guarantees `count` readable bytes at `ptr`.
+            // SAFETY: Caller guarantees `count <= isize::MAX` readable bytes at `ptr`.
             unsafe { slice::from_raw_parts(ptr.cast::<u8>(), count) }.to_vec()
         };
         if !bytes.ends_with(&[0]) {
@@ -1389,20 +1947,22 @@ fn c_array_to_tag_value(
         return Ok(TagValue::Ascii(bytes));
     }
     if elem_kind == LRS_ELEM_FLOAT {
+        let _ = checked_c_byte_len(count, std::mem::size_of::<f32>(), TAG_MODULE)?;
         let floats = if count == 0 {
             &[]
         } else {
-            // SAFETY: Caller supplies `count` `f32` elements at `ptr`.
+            // SAFETY: Caller supplies `count` `f32` elements at `ptr` within `isize::MAX` bytes.
             unsafe { slice::from_raw_parts(ptr.cast::<f32>(), count) }
         };
         let doubles: Vec<f64> = floats.iter().map(|&f| f64::from(f)).collect();
         return Ok(f64s_to_tag_value(desc.field_type, &doubles, true));
     }
     if elem_kind == LRS_ELEM_DOUBLE {
+        let _ = checked_c_byte_len(count, std::mem::size_of::<f64>(), TAG_MODULE)?;
         let doubles = if count == 0 {
             &[]
         } else {
-            // SAFETY: Caller supplies `count` `f64` elements at `ptr`.
+            // SAFETY: Caller supplies `count` `f64` elements at `ptr` within `isize::MAX` bytes.
             unsafe { slice::from_raw_parts(ptr.cast::<f64>(), count) }
         };
         return Ok(f64s_to_tag_value(desc.field_type, doubles, false));
@@ -1435,78 +1995,66 @@ fn c_array_to_tag_value(
     })
 }
 
-fn alloc_bytes_or_null(
+fn alloc_slice_for_tag_or_null<T: Copy>(
     arena: &mut handle::DirScratchArena,
-    elem_count: usize,
-    elem_ptr: *const u8,
-    byte_len: usize,
-    align: usize,
-) -> Option<(u32, *const c_void)> {
-    let cnt = u32::try_from(elem_count).ok()?;
-    if elem_count == 0 {
-        return Some((0, ptr::null()));
-    }
-    let dst = arena.alloc_raw(byte_len, align);
-    // SAFETY: Caller supplies `byte_len` readable bytes at `elem_ptr`, and `alloc_raw` returns
-    // `byte_len` writable bytes aligned to `align.min(16)`.
-    unsafe { ptr::copy_nonoverlapping(elem_ptr, dst, byte_len) };
-    Some((cnt, dst.cast::<c_void>()))
-}
-
-fn alloc_slice_or_null<T: Copy>(
-    arena: &mut handle::DirScratchArena,
+    tag: u32,
     slice: &[T],
-) -> Option<(u32, *const c_void)> {
-    alloc_bytes_or_null(
-        arena,
-        slice.len(),
-        slice.as_ptr().cast::<u8>(),
-        std::mem::size_of_val(slice),
-        std::mem::align_of::<T>(),
-    )
+) -> (usize, *const c_void) {
+    if slice.is_empty() {
+        return (0, ptr::null());
+    }
+    let ptr = arena.alloc_copy_slice_for_tag(tag, slice).cast::<c_void>();
+    (slice.len(), ptr)
 }
 
 fn tag_value_into_arena(
     arena: &mut handle::DirScratchArena,
+    tag: u32,
     tv: &TagValue,
     elem_kind: c_int,
 ) -> Option<(u32, *const c_void)> {
-    match (elem_kind, tv) {
+    let (len, ptr) = match (elem_kind, tv) {
         (LRS_ELEM_ASCII, TagValue::Ascii(b) | TagValue::Byte(b) | TagValue::Undefined(b)) => {
             let mut bytes = b.clone();
             if !bytes.ends_with(&[0]) {
                 bytes.push(0);
             }
-            alloc_slice_or_null(arena, &bytes)
+            alloc_slice_for_tag_or_null(arena, tag, &bytes)
         }
         (LRS_ELEM_U8, TagValue::Byte(v) | TagValue::Undefined(v) | TagValue::Ascii(v)) => {
-            alloc_slice_or_null(arena, v)
+            alloc_slice_for_tag_or_null(arena, tag, v)
         }
-        (LRS_ELEM_I8, TagValue::SByte(v)) => alloc_slice_or_null(arena, v),
-        (LRS_ELEM_U16, TagValue::Short(v)) => alloc_slice_or_null(arena, v),
+        (LRS_ELEM_I8, TagValue::SByte(v)) => alloc_slice_for_tag_or_null(arena, tag, v),
+        (LRS_ELEM_U16, TagValue::Short(v)) => alloc_slice_for_tag_or_null(arena, tag, v),
         (LRS_ELEM_U16, TagValue::Byte(v)) => {
             let u16s: Vec<u16> = v.iter().map(|&b| u16::from(b)).collect();
-            alloc_slice_or_null(arena, &u16s)
+            alloc_slice_for_tag_or_null(arena, tag, &u16s)
         }
-        (LRS_ELEM_I16, TagValue::SShort(v)) => alloc_slice_or_null(arena, v),
-        (LRS_ELEM_U32, TagValue::Long(v) | TagValue::Ifd(v)) => alloc_slice_or_null(arena, v),
-        (LRS_ELEM_I32, TagValue::SLong(v)) => alloc_slice_or_null(arena, v),
-        (LRS_ELEM_U64, TagValue::Long8(v) | TagValue::Ifd8(v)) => alloc_slice_or_null(arena, v),
+        (LRS_ELEM_I16, TagValue::SShort(v)) => alloc_slice_for_tag_or_null(arena, tag, v),
+        (LRS_ELEM_U32, TagValue::Long(v) | TagValue::Ifd(v)) => {
+            alloc_slice_for_tag_or_null(arena, tag, v)
+        }
+        (LRS_ELEM_I32, TagValue::SLong(v)) => alloc_slice_for_tag_or_null(arena, tag, v),
+        (LRS_ELEM_U64, TagValue::Long8(v) | TagValue::Ifd8(v)) => {
+            alloc_slice_for_tag_or_null(arena, tag, v)
+        }
         (LRS_ELEM_U64, TagValue::Long(v) | TagValue::Ifd(v)) => {
             let u64s: Vec<u64> = v.iter().map(|&x| u64::from(x)).collect();
-            alloc_slice_or_null(arena, &u64s)
+            alloc_slice_for_tag_or_null(arena, tag, &u64s)
         }
-        (LRS_ELEM_I64, TagValue::SLong8(v)) => alloc_slice_or_null(arena, v),
+        (LRS_ELEM_I64, TagValue::SLong8(v)) => alloc_slice_for_tag_or_null(arena, tag, v),
         (LRS_ELEM_FLOAT, _) => {
             let floats: Vec<f32> = extract_f64_vec(tv)?.into_iter().map(|x| x as f32).collect();
-            alloc_slice_or_null(arena, &floats)
+            alloc_slice_for_tag_or_null(arena, tag, &floats)
         }
         (LRS_ELEM_DOUBLE, _) => {
             let doubles = extract_f64_vec(tv)?;
-            alloc_slice_or_null(arena, &doubles)
+            alloc_slice_for_tag_or_null(arena, tag, &doubles)
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    let cnt = u32::try_from(len).ok()?;
+    Some((cnt, ptr))
 }
 
 fn tag_value_to_u64s(tv: &TagValue) -> Option<Vec<u64>> {
@@ -1519,8 +2067,10 @@ fn tag_value_to_u64s(tv: &TagValue) -> Option<Vec<u64>> {
 }
 
 fn load_strile_vec(handle: &TiffHandle, tag: u32) -> TiffResult<Option<Vec<u64>>> {
-    let mut pipe_ref = handle.pipe.borrow_mut();
-    let pipe = pipe_ref.as_mut().expect("active pipe checked by caller");
+    let mut pipe_ref = handle.borrow_pipe_mut("TIFFGetField")?;
+    let pipe = pipe_ref
+        .as_mut()
+        .ok_or_else(|| TiffError::InvalidIfd("handle has no active document".to_owned()))?;
     let is_offset = matches!(tag, TIFFTAG_STRIPOFFSETS | TIFFTAG_TILEOFFSETS);
     let is_tile_tag = matches!(tag, TIFFTAG_TILEOFFSETS | TIFFTAG_TILEBYTECOUNTS);
     if is_tile_tag != pipe.doc().current_dir().is_tiled() {
@@ -1563,51 +2113,80 @@ fn load_strile_vec(handle: &TiffHandle, tag: u32) -> TiffResult<Option<Vec<u64>>
     Ok(Some(vec))
 }
 
-fn set_inknames_impl(handle: &TiffHandle, len: u32, s: *const c_char) -> c_int {
+fn set_inknames_outcome(handle: &TiffHandle, tif: *mut TiffHandle, len: u32, s: *const c_char) -> TagOutcome<c_int> {
     if len == 0 || s.is_null() {
-        let err = TiffError::InvalidTagValue {
-            tag: TIFFTAG_INKNAMES,
-            message: "invalid empty or null InkNames".to_owned(),
-        };
-        emit_handle_error(handle, TAG_MODULE, &err);
-        return 0;
+        return TagOutcome::with_diag(
+            0,
+            TagDiag::Error(
+                TAG_MODULE,
+                TiffError::InvalidTagValue {
+                    tag: TIFFTAG_INKNAMES,
+                    message: "invalid empty or null InkNames".to_owned(),
+                },
+            ),
+        );
     }
-    // SAFETY: Caller supplies `len` valid bytes at `s`.
-    let bytes = unsafe { slice::from_raw_parts(s.cast::<u8>(), len as usize) };
+    let len_usize = match checked_c_byte_len(len as usize, 1, TAG_MODULE) {
+        Ok(b) => b,
+        Err(err) => return TagOutcome::with_diag(0, TagDiag::Error(TAG_MODULE, err)),
+    };
+    // SAFETY: Caller supplies `len` valid bytes (`len <= isize::MAX`) at `s`.
+    let bytes = unsafe { slice::from_raw_parts(s.cast::<u8>(), len_usize) };
     if !bytes.ends_with(&[0]) {
-        let err = TiffError::InvalidTagValue {
-            tag: TIFFTAG_INKNAMES,
-            message: "Invalid InkNames value; no NUL at given buffer end".to_owned(),
-        };
-        emit_handle_error(handle, TAG_MODULE, &err);
-        return 0;
+        return TagOutcome::with_diag(
+            0,
+            TagDiag::Error(
+                TAG_MODULE,
+                TiffError::InvalidTagValue {
+                    tag: TIFFTAG_INKNAMES,
+                    message: "Invalid InkNames value; no NUL at given buffer end".to_owned(),
+                },
+            ),
+        );
     }
     let n_inks = u16::try_from(bytes.iter().filter(|&&b| b == 0).count()).unwrap_or(u16::MAX);
-    let ok = apply_set_value(handle, TIFFTAG_INKNAMES, TagValue::Ascii(bytes.to_vec()));
-    if ok != 0 {
+    let out = apply_set_value_outcome(handle, tif, TIFFTAG_INKNAMES, TagValue::Ascii(bytes.to_vec()));
+    if out.value != 0 {
         let need_num = handle
             .pipe
-            .borrow()
-            .as_ref()
-            .is_some_and(|p| p.get_field(TIFFTAG_NUMBEROFINKS).is_none());
+            .try_borrow()
+            .ok()
+            .and_then(|p| p.as_ref().map(|pipe| pipe.get_field(TIFFTAG_NUMBEROFINKS).is_none()))
+            .unwrap_or(false);
         if need_num {
-            let _ = apply_set_value(handle, TIFFTAG_NUMBEROFINKS, TagValue::Short(vec![n_inks]));
+            let _ = apply_set_value_outcome(
+                handle,
+                tif,
+                TIFFTAG_NUMBEROFINKS,
+                TagValue::Short(vec![n_inks]),
+            );
         }
     }
-    ok
+    out
 }
 
-fn set_colormap_impl(handle: &TiffHandle, arg: &LibtiffRsArgValue) -> c_int {
+fn set_colormap_outcome(
+    handle: &TiffHandle,
+    tif: *mut TiffHandle,
+    arg: &LibtiffRsArgValue,
+) -> TagOutcome<c_int> {
     if arg.p0.is_null() || arg.p1.is_null() || arg.p2.is_null() || arg.count == 0 {
-        let err = TiffError::InvalidTagValue {
-            tag: TIFFTAG_COLORMAP,
-            message: "null or empty ColorMap pointer".to_owned(),
-        };
-        emit_handle_error(handle, TAG_MODULE, &err);
-        return 0;
+        return TagOutcome::with_diag(
+            0,
+            TagDiag::Error(
+                TAG_MODULE,
+                TiffError::InvalidTagValue {
+                    tag: TIFFTAG_COLORMAP,
+                    message: "null or empty ColorMap pointer".to_owned(),
+                },
+            ),
+        );
     }
     let n = arg.count as usize;
-    // SAFETY: Caller passes 3 LUT arrays of `arg.count = 1 << BitsPerSample` `u16`s.
+    if let Err(err) = checked_c_byte_len(n, 3 * std::mem::size_of::<u16>(), TAG_MODULE) {
+        return TagOutcome::with_diag(0, TagDiag::Error(TAG_MODULE, err));
+    }
+    // SAFETY: Caller passes 3 LUT arrays of `arg.count = 1 << BitsPerSample` `u16`s within `isize::MAX` bytes.
     let (rs, gs, bs) = unsafe {
         (
             slice::from_raw_parts(arg.p0.cast::<u16>(), n),
@@ -1615,35 +2194,50 @@ fn set_colormap_impl(handle: &TiffHandle, arg: &LibtiffRsArgValue) -> c_int {
             slice::from_raw_parts(arg.p2.cast::<u16>(), n),
         )
     };
-    let mut combined = Vec::with_capacity(n.saturating_mul(3));
+    let mut combined = Vec::with_capacity(n * 3);
     combined.extend_from_slice(rs);
     combined.extend_from_slice(gs);
     combined.extend_from_slice(bs);
-    apply_set_value(handle, TIFFTAG_COLORMAP, TagValue::Short(combined))
+    apply_set_value_outcome(handle, tif, TIFFTAG_COLORMAP, TagValue::Short(combined))
 }
 
-fn set_transferfunc_impl(handle: &TiffHandle, arg: &LibtiffRsArgValue) -> c_int {
+fn set_transferfunc_outcome(
+    handle: &TiffHandle,
+    tif: *mut TiffHandle,
+    arg: &LibtiffRsArgValue,
+) -> TagOutcome<c_int> {
     if arg.p0.is_null() || arg.count == 0 {
-        let err = TiffError::InvalidTagValue {
-            tag: TIFFTAG_TRANSFERFUNCTION,
-            message: "null or empty TransferFunction array".to_owned(),
-        };
-        emit_handle_error(handle, TAG_MODULE, &err);
-        return 0;
+        return TagOutcome::with_diag(
+            0,
+            TagDiag::Error(
+                TAG_MODULE,
+                TiffError::InvalidTagValue {
+                    tag: TIFFTAG_TRANSFERFUNCTION,
+                    message: "null or empty TransferFunction array".to_owned(),
+                },
+            ),
+        );
     }
     let n = arg.count as usize;
-    let num_tables = arg.elem_kind;
-    let mut combined = Vec::with_capacity(n.saturating_mul(if num_tables == 3 { 3 } else { 1 }));
-    // SAFETY: Caller passes `n` `u16` elements for `p0`.
+    let num_tables = if arg.elem_kind == 3 { 3 } else { 1 };
+    if let Err(err) = checked_c_byte_len(n, num_tables * std::mem::size_of::<u16>(), TAG_MODULE) {
+        return TagOutcome::with_diag(0, TagDiag::Error(TAG_MODULE, err));
+    }
+    let mut combined = Vec::with_capacity(n * num_tables);
+    // SAFETY: Caller passes `n` `u16` elements for `p0` within `isize::MAX` bytes.
     combined.extend_from_slice(unsafe { slice::from_raw_parts(arg.p0.cast::<u16>(), n) });
     if num_tables == 3 {
         if arg.p1.is_null() || arg.p2.is_null() {
-            let err = TiffError::InvalidTagValue {
-                tag: TIFFTAG_TRANSFERFUNCTION,
-                message: "null TransferFunction channel pointer".to_owned(),
-            };
-            emit_handle_error(handle, TAG_MODULE, &err);
-            return 0;
+            return TagOutcome::with_diag(
+                0,
+                TagDiag::Error(
+                    TAG_MODULE,
+                    TiffError::InvalidTagValue {
+                        tag: TIFFTAG_TRANSFERFUNCTION,
+                        message: "null TransferFunction channel pointer".to_owned(),
+                    },
+                ),
+            );
         }
         // SAFETY: Caller passes `n` `u16` elements for `p1` and `p2`.
         unsafe {
@@ -1651,7 +2245,37 @@ fn set_transferfunc_impl(handle: &TiffHandle, arg: &LibtiffRsArgValue) -> c_int 
             combined.extend_from_slice(slice::from_raw_parts(arg.p2.cast::<u16>(), n));
         }
     }
-    apply_set_value(handle, TIFFTAG_TRANSFERFUNCTION, TagValue::Short(combined))
+    apply_set_value_outcome(handle, tif, TIFFTAG_TRANSFERFUNCTION, TagValue::Short(combined))
+}
+
+fn invoke_custom_codec_after_set(
+    tif: *mut TiffHandle,
+    scheme: u16,
+    prev_val: Option<TagValue>,
+) -> c_int {
+    let Some(Some(init_fn)) = registered_codec_init(scheme) else {
+        return 1;
+    };
+    // SAFETY: Custom codec registered via `TIFFRegisterCODEC` with valid `TIFFInitMethod`.
+    let init_ok = unsafe { init_fn(tif, c_int::from(scheme)) };
+    if init_ok != 0 {
+        return 1;
+    }
+    // Roll back `TIFFTAG_COMPRESSION` if custom codec init failed matching upstream `tif_dir.c:300`.
+    // SAFETY: `tif` validated live before `init_fn`; `pipe` is unborrowed.
+    if let Some(handle) = unsafe { tif.as_ref() } {
+        if let Ok(mut pipe_ref) = handle.pipe.try_borrow_mut() {
+            if let Some(pipe) = pipe_ref.as_mut() {
+                if let Some(prev) = prev_val {
+                    let _ = pipe.set_field(TIFFTAG_COMPRESSION, prev);
+                } else {
+                    let _ = pipe.unset_field(TIFFTAG_COMPRESSION);
+                }
+                handle.sync_doc_flags_from_doc(pipe.doc(), true);
+            }
+        }
+    }
+    0
 }
 
 /// Applies the unpacked `TIFFSetField` payload built by `c_shim/variadic_shim.c`.
@@ -1661,142 +2285,263 @@ fn set_transferfunc_impl(handle: &TiffHandle, arg: &LibtiffRsArgValue) -> c_int 
 /// `tif` must be null or a valid [`TiffHandle`], and `arg` must be null or point to a valid
 /// [`LibtiffRsArgValue`] matching `libtiff_rs_plan_set_field`.
 #[no_mangle]
-pub unsafe extern "C" fn libtiff_rs_exec_set_field(
+pub unsafe extern "C-unwind" fn libtiff_rs_exec_set_field(
     tif: *mut TiffHandle,
     tag: u32,
     arg: *const LibtiffRsArgValue,
 ) -> c_int {
-    ffi_guard_int(|| {
-        // SAFETY: Caller passes null or a valid live `TiffHandle`.
-        let Some(handle) = (unsafe { tif.as_ref() }) else {
-            return 0;
-        };
-        if arg.is_null() || handle.pipe.borrow().is_none() {
-            return 0;
-        }
-        // SAFETY: Checked `arg` non-null above.
-        let arg = unsafe { *arg };
+    enum PostSetAction {
+        None,
+        CustomCodecInit {
+            scheme: u16,
+            prev_val: Option<TagValue>,
+        },
+    }
 
-        match arg.kind {
-            LRS_ARG_PERSAMPLE => {
-                set_persample(tif, arg.i64_val != 0);
-                1
+    let mut post_action = PostSetAction::None;
+    // SAFETY: Caller passes null or valid live `TiffHandle`; diagnostics & init callback run outside `catch_unwind`.
+    let ok = unsafe {
+        tag_guard_outcome(tif, 0, |handle| {
+            if arg.is_null()
+                || handle
+                    .pipe
+                    .try_borrow()
+                    .is_ok_and(|pipe_ref| pipe_ref.is_none())
+            {
+                return TagOutcome::ok(0);
             }
-            LRS_ARG_MATTEING => {
-                if arg.u64_val != 0 {
-                    apply_set_value(
-                        handle,
-                        TIFFTAG_EXTRASAMPLES,
-                        TagValue::Short(vec![EXTRASAMPLE_ASSOCALPHA]),
-                    )
-                } else {
-                    // SAFETY: `tif` verified valid above.
-                    unsafe { TIFFUnsetField(tif, TIFFTAG_EXTRASAMPLES) }
+            let arg = *arg;
+
+            if tag == TIFFTAG_COMPRESSION {
+                let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype) else {
+                    return TagOutcome::with_diag(0, unknown_tag_diag(tag));
+                };
+                let (prev_val, prev_scheme) = handle
+                    .pipe
+                    .try_borrow()
+                    .ok()
+                    .and_then(|p| {
+                        p.as_ref().map(|pipe| {
+                            (
+                                pipe.get_field(TIFFTAG_COMPRESSION).map(Cow::into_owned),
+                                pipe.get_field_defaulted(TIFFTAG_COMPRESSION)
+                                    .and_then(|v| extract_first_u64(&v))
+                                    .map(|x| x as u16),
+                            )
+                        })
+                    })
+                    .unwrap_or((None, None));
+                let tv = match arg.kind {
+                    LRS_ARG_U8 | LRS_ARG_U16 | LRS_ARG_U32 | LRS_ARG_U64 => {
+                        build_u64_tag_value(&desc, arg.u64_val)
+                    }
+                    LRS_ARG_I8 | LRS_ARG_I16 | LRS_ARG_I32 | LRS_ARG_I64 => {
+                        build_i64_tag_value(&desc, arg.i64_val)
+                    }
+                    _ => Err(TiffError::InvalidTagValue {
+                        tag,
+                        message: "Compression tag requires integer value".to_owned(),
+                    }),
+                };
+                let tv = match tv {
+                    Ok(v) => v,
+                    Err(err) => return TagOutcome::with_diag(0, TagDiag::Error(TAG_MODULE, err)),
+                };
+                let new_scheme = extract_first_u64(&tv).unwrap_or(0) as u16;
+                if prev_val.is_some() && prev_scheme == Some(new_scheme) {
+                    return TagOutcome::ok(1);
                 }
+                let outcome = apply_set_value_outcome(handle, tif, tag, tv);
+                if outcome.value != 0 {
+                    if let Ok(mut arena) = handle.dir_arena.try_borrow_mut() {
+                        arena.deferred_pseudo_tags.clear();
+                    }
+                    handle.sgilog_datafmt_explicit.set(false);
+                    handle.pixarlog_datafmt_explicit.set(false);
+                    handle.fax_fill_func.set(ptr::null());
+                    handle.invalidate_strile_caches();
+                    post_action = PostSetAction::CustomCodecInit {
+                        scheme: new_scheme,
+                        prev_val,
+                    };
+                }
+                return outcome;
             }
-            LRS_ARG_DATATYPE => {
-                let mapped = match arg.u64_val as u16 {
-                    DATATYPE_VOID => SAMPLEFORMAT_VOID,
-                    DATATYPE_INT => SAMPLEFORMAT_INT,
-                    DATATYPE_UINT => SAMPLEFORMAT_UINT,
-                    DATATYPE_IEEEFP => SAMPLEFORMAT_IEEEFP,
-                    _ => {
-                        let err = TiffError::InvalidTagValue {
-                            tag,
-                            message: format!("invalid TIFFTAG_DATATYPE value {}", arg.u64_val),
+
+            match arg.kind {
+                LRS_ARG_PERSAMPLE => {
+                    handle.persample.set(arg.i64_val != 0);
+                    TagOutcome::ok(1)
+                }
+                LRS_ARG_MATTEING => {
+                    if arg.u64_val != 0 {
+                        let out = {
+                            let mut pipe_ref = match handle.borrow_pipe_mut(TAG_MODULE) {
+                                Ok(g) => g,
+                                Err(err) => {
+                                    return TagOutcome::with_diag(0, TagDiag::Error(TAG_MODULE, err));
+                                }
+                            };
+                            let Some(pipe) = pipe_ref.as_mut() else {
+                                return TagOutcome::ok(0);
+                            };
+                            pipe.set_field(
+                                TIFFTAG_EXTRASAMPLES,
+                                TagValue::Short(vec![EXTRASAMPLE_ASSOCALPHA]),
+                            )
                         };
-                        emit_handle_error(handle, TAG_MODULE, &err);
-                        return 0;
-                    }
-                };
-                apply_set_value(handle, TIFFTAG_SAMPLEFORMAT, TagValue::Short(vec![mapped]))
-            }
-            LRS_ARG_U8 | LRS_ARG_U16 | LRS_ARG_U32 | LRS_ARG_U64 => {
-                let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype) else {
-                    emit_unknown_tag_error(handle, tag);
-                    return 0;
-                };
-                match build_u64_tag_value(&desc, arg.u64_val) {
-                    Ok(tv) => apply_set_value(handle, tag, tv),
-                    Err(err) => {
-                        emit_handle_error(handle, TAG_MODULE, &err);
-                        0
-                    }
-                }
-            }
-            LRS_ARG_I8 | LRS_ARG_I16 | LRS_ARG_I32 | LRS_ARG_I64 => {
-                let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype) else {
-                    emit_unknown_tag_error(handle, tag);
-                    return 0;
-                };
-                match build_i64_tag_value(&desc, arg.i64_val) {
-                    Ok(tv) => apply_set_value(handle, tag, tv),
-                    Err(err) => {
-                        emit_handle_error(handle, TAG_MODULE, &err);
-                        0
+                        match out {
+                            Ok(()) => {
+                                handle.free_tag_cache(TIFFTAG_EXTRASAMPLES);
+                                TagOutcome::ok(1)
+                            }
+                            Err(err) => TagOutcome::with_diag(0, TagDiag::Error(TAG_MODULE, err)),
+                        }
+                    } else {
+                        if let Ok(mut pipe_ref) = handle.pipe.try_borrow_mut() {
+                            if let Some(pipe) = pipe_ref.as_mut() {
+                                let _ = pipe.unset_field(TIFFTAG_EXTRASAMPLES);
+                            }
+                        }
+                        handle.free_tag_cache(TIFFTAG_EXTRASAMPLES);
+                        TagOutcome::ok(1)
                     }
                 }
-            }
-            LRS_ARG_FLOAT | LRS_ARG_DOUBLE => {
-                let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype) else {
-                    emit_unknown_tag_error(handle, tag);
-                    return 0;
-                };
-                let tv = f64s_to_tag_value(desc.field_type, &[arg.f64_val], false);
-                apply_set_value(handle, tag, tv)
-            }
-            LRS_ARG_ASCII => {
-                if arg.p0.is_null() {
-                    let mut pipe_ref = handle.pipe.borrow_mut();
-                    pipe_ref.as_mut().expect("checked non-none").unset_field(tag);
-                    drop(pipe_ref);
-                    handle.dir_arena.borrow_mut().clear();
-                    return 1;
+                LRS_ARG_DATATYPE => {
+                    let mapped = match arg.u64_val as u16 {
+                        DATATYPE_VOID => SAMPLEFORMAT_VOID,
+                        DATATYPE_INT => SAMPLEFORMAT_INT,
+                        DATATYPE_UINT => SAMPLEFORMAT_UINT,
+                        DATATYPE_IEEEFP => SAMPLEFORMAT_IEEEFP,
+                        _ => {
+                            return TagOutcome::with_diag(
+                                0,
+                                TagDiag::Error(
+                                    TAG_MODULE,
+                                    TiffError::InvalidTagValue {
+                                        tag,
+                                        message: format!(
+                                            "invalid TIFFTAG_DATATYPE value {}",
+                                            arg.u64_val
+                                        ),
+                                    },
+                                ),
+                            );
+                        }
+                    };
+                    apply_set_value_outcome(
+                        handle,
+                        tif,
+                        TIFFTAG_SAMPLEFORMAT,
+                        TagValue::Short(vec![mapped]),
+                    )
                 }
-                // SAFETY: Caller supplies a valid NUL-terminated C string.
-                let mut bytes = unsafe { CStr::from_ptr(arg.p0.cast::<c_char>()) }
-                    .to_bytes()
-                    .to_vec();
-                bytes.push(0);
-                apply_set_value(handle, tag, TagValue::Ascii(bytes))
-            }
-            LRS_ARG_U16_PAIR => apply_set_value(
-                handle,
-                tag,
-                TagValue::Short(vec![arg.pair[0], arg.pair[1]]),
-            ),
-            LRS_ARG_COLORMAP => set_colormap_impl(handle, &arg),
-            LRS_ARG_TRANSFERFUNC => set_transferfunc_impl(handle, &arg),
-            LRS_ARG_INKNAMES => set_inknames_impl(handle, arg.count, arg.p0.cast::<c_char>()),
-            LRS_ARG_SAMPLE_EXTREME_SCALAR => {
-                let (_, spp, _, _) = dir_bps_spp_extra(handle);
-                let data = vec![arg.f64_val; usize::from(spp.max(1))];
-                apply_set_value(handle, tag, TagValue::Double(data))
-            }
-            LRS_ARG_SAMPLE_EXTREME_ARRAY => {
-                if arg.p0.is_null() || arg.count == 0 {
-                    return 0;
+                LRS_ARG_FAXFILLFUNC => {
+                    if lookup_descriptor(handle, tif, tag, TiffDataType::Notype).is_none() {
+                        return TagOutcome::with_diag(0, unknown_tag_diag(tag));
+                    }
+                    handle.fax_fill_func.set(arg.p0);
+                    TagOutcome::ok(1)
                 }
-                // SAFETY: Caller supplies `arg.count` `f64` elements at `arg.p0`.
-                let slice = unsafe { slice::from_raw_parts(arg.p0.cast::<f64>(), arg.count as usize) };
-                apply_set_value(handle, tag, TagValue::Double(slice.to_vec()))
-            }
-            LRS_ARG_C0_ARRAY | LRS_ARG_C16_ARRAY | LRS_ARG_C32_ARRAY => {
-                let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype) else {
-                    emit_unknown_tag_error(handle, tag);
-                    return 0;
-                };
-                match c_array_to_tag_value(&desc, arg.elem_kind, arg.count as usize, arg.p0) {
-                    Ok(tv) => apply_set_value(handle, tag, tv),
-                    Err(err) => {
-                        emit_handle_error(handle, TAG_MODULE, &err);
-                        0
+                LRS_ARG_U8 | LRS_ARG_U16 | LRS_ARG_U32 | LRS_ARG_U64 => {
+                    let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype)
+                    else {
+                        return TagOutcome::with_diag(0, unknown_tag_diag(tag));
+                    };
+                    match build_u64_tag_value(&desc, arg.u64_val) {
+                        Ok(tv) => apply_set_value_outcome(handle, tif, tag, tv),
+                        Err(err) => TagOutcome::with_diag(0, TagDiag::Error(TAG_MODULE, err)),
                     }
                 }
+                LRS_ARG_I8 | LRS_ARG_I16 | LRS_ARG_I32 | LRS_ARG_I64 => {
+                    let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype)
+                    else {
+                        return TagOutcome::with_diag(0, unknown_tag_diag(tag));
+                    };
+                    match build_i64_tag_value(&desc, arg.i64_val) {
+                        Ok(tv) => apply_set_value_outcome(handle, tif, tag, tv),
+                        Err(err) => TagOutcome::with_diag(0, TagDiag::Error(TAG_MODULE, err)),
+                    }
+                }
+                LRS_ARG_FLOAT | LRS_ARG_DOUBLE => {
+                    let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype)
+                    else {
+                        return TagOutcome::with_diag(0, unknown_tag_diag(tag));
+                    };
+                    let tv = f64s_to_tag_value(desc.field_type, &[arg.f64_val], false);
+                    apply_set_value_outcome(handle, tif, tag, tv)
+                }
+                LRS_ARG_ASCII => {
+                    if arg.p0.is_null() {
+                        if let Ok(mut pipe_ref) = handle.pipe.try_borrow_mut() {
+                            if let Some(pipe) = pipe_ref.as_mut() {
+                                pipe.unset_field(tag);
+                            }
+                        }
+                        handle.free_tag_cache(tag);
+                        return TagOutcome::ok(1);
+                    }
+                    // SAFETY: Caller supplies a valid NUL-terminated C string.
+                    let mut bytes = CStr::from_ptr(arg.p0.cast::<c_char>())
+                        .to_bytes()
+                        .to_vec();
+                    bytes.push(0);
+                    apply_set_value_outcome(handle, tif, tag, TagValue::Ascii(bytes))
+                }
+                LRS_ARG_U16_PAIR => apply_set_value_outcome(
+                    handle,
+                    tif,
+                    tag,
+                    TagValue::Short(vec![arg.pair[0], arg.pair[1]]),
+                ),
+                LRS_ARG_COLORMAP => set_colormap_outcome(handle, tif, &arg),
+                LRS_ARG_TRANSFERFUNC => set_transferfunc_outcome(handle, tif, &arg),
+                LRS_ARG_INKNAMES => {
+                    set_inknames_outcome(handle, tif, arg.count, arg.p0.cast::<c_char>())
+                }
+                LRS_ARG_SAMPLE_EXTREME_SCALAR => {
+                    let (_, spp, _, _) = dir_bps_spp_extra(handle);
+                    let data = vec![arg.f64_val; usize::from(spp.max(1))];
+                    apply_set_value_outcome(handle, tif, tag, TagValue::Double(data))
+                }
+                LRS_ARG_SAMPLE_EXTREME_ARRAY => {
+                    let cnt = arg.count as usize;
+                    if arg.p0.is_null()
+                        || cnt == 0
+                        || cnt
+                            .checked_mul(std::mem::size_of::<f64>())
+                            .is_none_or(|b| b > isize::MAX as usize)
+                    {
+                        return TagOutcome::ok(0);
+                    }
+                    // SAFETY: Caller supplies `cnt` `f64` elements within `isize::MAX` bytes at `arg.p0`.
+                    let slice = slice::from_raw_parts(arg.p0.cast::<f64>(), cnt);
+                    apply_set_value_outcome(handle, tif, tag, TagValue::Double(slice.to_vec()))
+                }
+                LRS_ARG_C0_ARRAY | LRS_ARG_C16_ARRAY | LRS_ARG_C32_ARRAY => {
+                    let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype)
+                    else {
+                        return TagOutcome::with_diag(0, unknown_tag_diag(tag));
+                    };
+                    match c_array_to_tag_value(&desc, arg.elem_kind, arg.count as usize, arg.p0) {
+                        Ok(tv) => apply_set_value_outcome(handle, tif, tag, tv),
+                        Err(err) => TagOutcome::with_diag(0, TagDiag::Error(TAG_MODULE, err)),
+                    }
+                }
+                _ => TagOutcome::ok(0),
             }
-            _ => 0,
+        })
+    };
+
+    if ok == 0 {
+        return 0;
+    }
+    match post_action {
+        PostSetAction::None => 1,
+        PostSetAction::CustomCodecInit { scheme, prev_val } => {
+            invoke_custom_codec_after_set(tif, scheme, prev_val)
         }
-    })
+    }
 }
 
 fn populate_get_res(
@@ -1836,8 +2581,9 @@ fn populate_get_res(
             if !bytes.ends_with(&[0]) {
                 bytes.push(0);
             }
-            let mut arena = handle.dir_arena.borrow_mut();
-            res.p0 = arena.alloc_copy_slice(&bytes).cast::<c_void>();
+            handle.free_tag_cache(tag);
+            let mut arena = handle.dir_arena.try_borrow_mut().ok()?;
+            res.p0 = arena.alloc_copy_slice_for_tag(tag, &bytes).cast::<c_void>();
         }
         LRS_ARG_U16_PAIR => match tv {
             TagValue::Short(v) if v.len() >= 2 => res.pair = [v[0], v[1]],
@@ -1854,8 +2600,10 @@ fn populate_get_res(
             if n == 0 || v.len() != n * 3 {
                 return None;
             }
-            let mut arena = handle.dir_arena.borrow_mut();
-            let ptr = arena.alloc_copy_slice(&v);
+            debug_assert!(v.len() * std::mem::size_of::<u16>() <= isize::MAX as usize);
+            handle.free_tag_cache(tag);
+            let mut arena = handle.dir_arena.try_borrow_mut().ok()?;
+            let ptr = arena.alloc_copy_slice_for_tag(tag, &v);
             // SAFETY: `ptr` holds `3 * n` `u16` elements allocated consecutively in `dir_arena`.
             unsafe {
                 res.p0 = ptr.cast::<c_void>();
@@ -1868,25 +2616,36 @@ fn populate_get_res(
                 return None;
             };
             let (bps, spp, extra, photo) = dir_bps_spp_extra(handle);
-            let table_len = 1_usize << bps;
+            let table_len = (1_u32..=16)
+                .contains(&u32::from(bps))
+                .then(|| 1_usize.checked_shl(u32::from(bps)))
+                .flatten()?;
             if v.len() < table_len {
                 return None;
             }
-            let want_three = spp.saturating_sub(extra) > 1
-                && v.len() >= table_len * 3
+            let three_tables = spp.saturating_sub(extra) > 1
                 && (!allow_defaulted || photo != PHOTOMETRIC_PALETTE);
-            if allow_defaulted && !want_three {
-                res.elem_kind = 1;
-            }
-            let copy_len = if want_three { table_len * 3 } else { table_len };
-            let mut arena = handle.dir_arena.borrow_mut();
-            let ptr = arena.alloc_copy_slice(&v[..copy_len]);
+            res.elem_kind = if three_tables { 3 } else { 1 };
+            let copy_len = if three_tables && v.len() >= table_len * 3 {
+                table_len * 3
+            } else {
+                table_len
+            };
+            debug_assert!(copy_len * std::mem::size_of::<u16>() <= isize::MAX as usize);
+            handle.free_tag_cache(tag);
+            let mut arena = handle.dir_arena.try_borrow_mut().ok()?;
+            let ptr = arena.alloc_copy_slice_for_tag(tag, &v[..copy_len]);
             res.p0 = ptr.cast::<c_void>();
-            if want_three {
-                // SAFETY: `ptr` holds `3 * table_len` elements in `dir_arena`.
-                unsafe {
-                    res.p1 = ptr.add(table_len).cast::<c_void>();
-                    res.p2 = ptr.add(2 * table_len).cast::<c_void>();
+            if three_tables {
+                if copy_len == table_len * 3 {
+                    // SAFETY: `ptr` holds `3 * table_len` elements in `dir_arena`.
+                    unsafe {
+                        res.p1 = ptr.add(table_len).cast::<c_void>();
+                        res.p2 = ptr.add(2 * table_len).cast::<c_void>();
+                    }
+                } else {
+                    res.p1 = res.p0;
+                    res.p2 = res.p0;
                 }
             }
         }
@@ -1897,12 +2656,14 @@ fn populate_get_res(
             if vals.len() == 1 && need > 1 {
                 vals = vec![vals[0]; need];
             }
-            let mut arena = handle.dir_arena.borrow_mut();
-            res.p0 = arena.alloc_copy_slice(&vals).cast::<c_void>();
+            handle.free_tag_cache(tag);
+            let mut arena = handle.dir_arena.try_borrow_mut().ok()?;
+            res.p0 = arena.alloc_copy_slice_for_tag(tag, &vals).cast::<c_void>();
         }
         LRS_ARG_C0_ARRAY | LRS_ARG_C16_ARRAY | LRS_ARG_C32_ARRAY => {
-            let mut arena = handle.dir_arena.borrow_mut();
-            let (cnt, ptr) = tag_value_into_arena(&mut arena, &tv, plan.elem_kind)?;
+            handle.free_tag_cache(tag);
+            let mut arena = handle.dir_arena.try_borrow_mut().ok()?;
+            let (cnt, ptr) = tag_value_into_arena(&mut arena, tag, &tv, plan.elem_kind)?;
             res.count = cnt;
             res.p0 = ptr;
         }
@@ -1918,113 +2679,220 @@ fn populate_get_res(
 ///
 /// `tif` must be null or a valid [`TiffHandle`], and `out_res` must be null or writable.
 #[no_mangle]
-pub unsafe extern "C" fn libtiff_rs_exec_get_field(
+pub unsafe extern "C-unwind" fn libtiff_rs_exec_get_field(
     tif: *mut TiffHandle,
     tag: u32,
     defaulted: c_int,
     out_res: *mut LibtiffRsArgValue,
 ) -> c_int {
-    ffi_guard_int(|| {
-        // SAFETY: Caller passes null or a valid live `TiffHandle`.
-        let Some(handle) = (unsafe { tif.as_ref() }) else {
-            return 0;
-        };
-        if out_res.is_null() || handle.pipe.borrow().is_none() {
-            return 0;
-        }
-        let allow_defaulted = defaulted != 0;
-        let mut res = LibtiffRsArgValue::default();
+    // SAFETY: Caller passes null or valid live `TiffHandle`; diagnostics emit outside `catch_unwind`.
+    unsafe {
+        tag_guard_outcome(tif, 0, |handle| {
+            if out_res.is_null()
+                || handle
+                    .pipe
+                    .try_borrow()
+                    .is_ok_and(|pipe_ref| pipe_ref.is_none())
+            {
+                return TagOutcome::ok(0);
+            }
+            let allow_defaulted = defaulted != 0;
+            let mut res = LibtiffRsArgValue::default();
 
-        match tag {
-            TIFFTAG_PERSAMPLE => {
-                res.kind = LRS_ARG_PERSAMPLE;
-                res.i64_val = i64::from(c_int::from(is_persample(tif)));
-                // SAFETY: Checked `out_res` non-null above.
-                unsafe { *out_res = res };
-                return 1;
-            }
-            TIFFTAG_MATTEING => {
-                let tv = read_tag_value(handle, TIFFTAG_EXTRASAMPLES, allow_defaulted);
-                res.u64_val = match tv {
-                    Some(TagValue::Short(v)) if v.len() == 1 && v[0] == EXTRASAMPLE_ASSOCALPHA => 1,
-                    Some(_) => 0,
-                    None => return 0,
-                };
-                res.kind = LRS_ARG_MATTEING;
-                // SAFETY: Checked `out_res` non-null above.
-                unsafe { *out_res = res };
-                return 1;
-            }
-            TIFFTAG_DATATYPE => {
-                let Some(tv) = read_tag_value(handle, TIFFTAG_SAMPLEFORMAT, allow_defaulted) else {
-                    return 0;
-                };
-                let sf = extract_first_u64(&tv).unwrap_or(u64::from(SAMPLEFORMAT_VOID)) as u16;
-                res.u64_val = u64::from(match sf {
-                    SAMPLEFORMAT_INT => DATATYPE_INT,
-                    SAMPLEFORMAT_UINT => DATATYPE_UINT,
-                    SAMPLEFORMAT_IEEEFP => DATATYPE_IEEEFP,
-                    _ => DATATYPE_VOID,
-                });
-                res.kind = LRS_ARG_DATATYPE;
-                // SAFETY: Checked `out_res` non-null above.
-                unsafe { *out_res = res };
-                return 1;
-            }
-            TIFFTAG_STRIPOFFSETS
-            | TIFFTAG_STRIPBYTECOUNTS
-            | TIFFTAG_TILEOFFSETS
-            | TIFFTAG_TILEBYTECOUNTS => {
-                if allow_defaulted {
-                    return 0;
-                }
-                let vals = match load_strile_vec(handle, tag) {
-                    Ok(Some(v)) => v,
-                    Ok(None) => return 0,
-                    Err(err) => {
-                        emit_handle_error(handle, "TIFFGetField", &err);
-                        return 0;
+            match tag {
+                TIFFTAG_PERSAMPLE => return TagOutcome::ok(0),
+                TIFFTAG_SGILOGENCODE => return TagOutcome::ok(0),
+                TIFFTAG_SGILOGDATAFMT => {
+                    if lookup_descriptor(handle, tif, tag, TiffDataType::Notype).is_none() {
+                        return TagOutcome::ok(0);
                     }
-                };
-                res.kind = LRS_ARG_STRILE_ARRAY;
-                if !vals.is_empty() {
-                    let mut arena = handle.dir_arena.borrow_mut();
-                    res.p0 = arena.alloc_copy_slice(&vals).cast::<c_void>();
+                    if !handle.sgilog_datafmt_explicit.get() {
+                        res.kind = LRS_ARG_I32;
+                        res.i64_val = -1;
+                        *out_res = res;
+                        return TagOutcome::ok(1);
+                    }
                 }
-                // SAFETY: Checked `out_res` non-null above.
-                unsafe { *out_res = res };
-                return 1;
+                TIFFTAG_PIXARLOGDATAFMT => {
+                    if lookup_descriptor(handle, tif, tag, TiffDataType::Notype).is_none() {
+                        return TagOutcome::ok(0);
+                    }
+                    if !handle.pixarlog_datafmt_explicit.get() {
+                        res.kind = LRS_ARG_I32;
+                        res.i64_val = -1;
+                        *out_res = res;
+                        return TagOutcome::ok(1);
+                    }
+                }
+                TIFFTAG_FAXFILLFUNC => {
+                    if lookup_descriptor(handle, tif, tag, TiffDataType::Notype).is_none() {
+                        return TagOutcome::ok(0);
+                    }
+                    res.kind = LRS_ARG_FAXFILLFUNC;
+                    res.p0 = handle.fax_fill_func.get();
+                    *out_res = res;
+                    return TagOutcome::ok(1);
+                }
+                TIFFTAG_PREDICTOR if allow_defaulted => {
+                    let has_deferred = handle
+                        .dir_arena
+                        .try_borrow()
+                        .is_ok_and(|a| a.deferred_pseudo_tags.contains_key(&tag));
+                    if !has_deferred
+                        && lookup_descriptor(handle, tif, tag, TiffDataType::Notype).is_none()
+                    {
+                        res.kind = LRS_ARG_U16;
+                        res.u64_val = 0;
+                        *out_res = res;
+                        let fname = handle_display_name(handle);
+                        return TagOutcome::with_diag(
+                            0,
+                            TagDiag::Diag(Diagnostic::error(
+                                fname,
+                                "Cannot get \"Predictor\" tag as plugin is not configured",
+                                vec![],
+                            )),
+                        );
+                    }
+                }
+                TIFFTAG_MATTEING => {
+                    let tv = read_tag_value(handle, TIFFTAG_EXTRASAMPLES, allow_defaulted);
+                    res.u64_val = match tv {
+                        Some(TagValue::Short(v))
+                            if v.len() == 1 && v[0] == EXTRASAMPLE_ASSOCALPHA =>
+                        {
+                            1
+                        }
+                        Some(_) => 0,
+                        None => return TagOutcome::ok(0),
+                    };
+                    res.kind = LRS_ARG_MATTEING;
+                    *out_res = res;
+                    return TagOutcome::ok(1);
+                }
+                TIFFTAG_DATATYPE => {
+                    let Some(tv) = read_tag_value(handle, TIFFTAG_SAMPLEFORMAT, allow_defaulted)
+                    else {
+                        return TagOutcome::ok(0);
+                    };
+                    let sf = extract_first_u64(&tv).unwrap_or(u64::from(SAMPLEFORMAT_VOID)) as u16;
+                    res.u64_val = if allow_defaulted {
+                        u64::from(sf.wrapping_sub(1))
+                    } else {
+                        u64::from(match sf {
+                            SAMPLEFORMAT_INT => DATATYPE_INT,
+                            SAMPLEFORMAT_UINT => DATATYPE_UINT,
+                            SAMPLEFORMAT_IEEEFP => DATATYPE_IEEEFP,
+                            _ => DATATYPE_VOID,
+                        })
+                    };
+                    res.kind = LRS_ARG_DATATYPE;
+                    *out_res = res;
+                    return TagOutcome::ok(1);
+                }
+                TIFFTAG_STRIPOFFSETS
+                | TIFFTAG_STRIPBYTECOUNTS
+                | TIFFTAG_TILEOFFSETS
+                | TIFFTAG_TILEBYTECOUNTS => {
+                    if allow_defaulted {
+                        return TagOutcome::ok(0);
+                    }
+                    let gen = handle.dir_gen.get();
+                    let is_tile_tag = matches!(tag, TIFFTAG_TILEOFFSETS | TIFFTAG_TILEBYTECOUNTS);
+                    let dir_matches = handle.is_tiled.get() == is_tile_tag;
+                    if !dir_matches {
+                        return TagOutcome::ok(0);
+                    }
+                    if let Ok(arena) = handle.dir_arena.try_borrow() {
+                        if let Some((ptr, len)) = arena.cached_strile(tag, gen) {
+                            res.kind = LRS_ARG_STRILE_ARRAY;
+                            res.count = u32::try_from(len).unwrap_or(u32::MAX);
+                            res.p0 = ptr.cast::<c_void>();
+                            *out_res = res;
+                            return TagOutcome::ok(1);
+                        }
+                    }
+                    let vals = match load_strile_vec(handle, tag) {
+                        Ok(Some(v)) => v,
+                        Ok(None) => return TagOutcome::ok(0),
+                        Err(err) => {
+                            return TagOutcome::with_diag(0, TagDiag::Error("TIFFGetField", err));
+                        }
+                    };
+                    let tracked_bytes = match checked_c_byte_len(
+                        vals.len(),
+                        std::mem::size_of::<u64>(),
+                        "TIFFGetField",
+                    ) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            return TagOutcome::with_diag(0, TagDiag::Error("TIFFGetField", err));
+                        }
+                    };
+                    if tracked_bytes > 0 {
+                        let track_res = {
+                            let Ok(mut pipe_ref) = handle.pipe.try_borrow_mut() else {
+                                return TagOutcome::ok(0);
+                            };
+                            pipe_ref
+                                .as_mut()
+                                .map(|p| {
+                                    p.tracker_mut()
+                                        .record_alloc(tracked_bytes as isize, "TIFFGetField")
+                                })
+                                .unwrap_or(Ok(0))
+                        };
+                        if let Err(err) = track_res {
+                            return TagOutcome::with_diag(0, TagDiag::Error("TIFFGetField", err));
+                        }
+                    }
+                    res.kind = LRS_ARG_STRILE_ARRAY;
+                    res.count = u32::try_from(vals.len()).unwrap_or(u32::MAX);
+                    if !vals.is_empty() {
+                        handle.free_tag_cache(tag);
+                        if let Ok(mut arena) = handle.dir_arena.try_borrow_mut() {
+                            let ptr = arena.store_strile_cache(tag, gen, &vals, tracked_bytes);
+                            res.p0 = ptr.cast::<c_void>();
+                        } else {
+                            handle.release_tracked_bytes(tracked_bytes);
+                            return TagOutcome::ok(0);
+                        }
+                    } else if let Ok(mut arena) = handle.dir_arena.try_borrow_mut() {
+                        let _ = arena.store_strile_cache(tag, gen, &[], 0);
+                    }
+                    *out_res = res;
+                    return TagOutcome::ok(1);
+                }
+                _ => {}
             }
-            _ => {}
-        }
 
-        let Some(tv) = read_tag_value(handle, tag, allow_defaulted) else {
-            return 0;
-        };
-
-        let plan = if tag == TIFFTAG_DOTRANGE {
-            LibtiffRsFieldPlan {
-                kind: LRS_ARG_U16_PAIR,
-                expected_count: 2,
-                elem_kind: LRS_ELEM_U16,
-            }
-        } else {
-            let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype) else {
-                return 0;
+            let Some(tv) = read_tag_value(handle, tag, allow_defaulted) else {
+                return TagOutcome::ok(0);
             };
-            let Ok(plan) = classify_descriptor(handle, tag, &desc) else {
-                return 0;
-            };
-            plan
-        };
 
-        let Some(resolved) = populate_get_res(handle, tag, allow_defaulted, plan, tv) else {
-            return 0;
-        };
-        // SAFETY: Checked `out_res` non-null above.
-        unsafe { *out_res = resolved };
-        1
-    })
+            let plan = if tag == TIFFTAG_DOTRANGE {
+                LibtiffRsFieldPlan {
+                    kind: LRS_ARG_U16_PAIR,
+                    expected_count: 2,
+                    elem_kind: LRS_ELEM_U16,
+                }
+            } else {
+                let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype) else {
+                    return TagOutcome::ok(0);
+                };
+                let Ok(plan) = classify_descriptor(handle, tag, &desc) else {
+                    return TagOutcome::ok(0);
+                };
+                plan
+            };
+
+            let Some(resolved) = populate_get_res(handle, tag, allow_defaulted, plan, tv) else {
+                return TagOutcome::ok(0);
+            };
+            *out_res = resolved;
+            TagOutcome::ok(1)
+        })
+    }
 }
 
 /// Formats the active directory via `TiffDocument::print_directory` into a heap buffer freed by
@@ -2034,7 +2902,7 @@ pub unsafe extern "C" fn libtiff_rs_exec_get_field(
 ///
 /// `tif` must be null or a valid [`TiffHandle`], and `out_ptr`/`out_len` must be null or writable.
 #[no_mangle]
-pub unsafe extern "C" fn libtiff_rs_format_printdir(
+pub unsafe extern "C-unwind" fn libtiff_rs_format_printdir(
     tif: *mut TiffHandle,
     flags: c_long,
     out_ptr: *mut *mut c_char,
@@ -2049,7 +2917,9 @@ pub unsafe extern "C" fn libtiff_rs_format_printdir(
             return 0;
         }
         let formatted = {
-            let pipe_ref = handle.pipe.borrow();
+            let Ok(pipe_ref) = handle.pipe.try_borrow() else {
+                return 0;
+            };
             let Some(pipe) = pipe_ref.as_ref() else {
                 return 0;
             };
@@ -2082,7 +2952,7 @@ pub unsafe extern "C" fn libtiff_rs_format_printdir(
 /// `ptr` and `len` must match an unfreed allocation returned by [`libtiff_rs_format_printdir`],
 /// or `ptr` may be null.
 #[no_mangle]
-pub unsafe extern "C" fn libtiff_rs_free_printdir_buf(ptr: *mut c_char, len: usize) {
+pub unsafe extern "C-unwind" fn libtiff_rs_free_printdir_buf(ptr: *mut c_char, len: usize) {
     ffi_guard_void(|| {
         if let Some(nn) = NonNull::new(ptr) {
             if len > 0 {

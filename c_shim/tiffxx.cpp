@@ -176,8 +176,14 @@ static uint64_t _tiffosSeekProc(thandle_t fd, uint64_t off, int whence) {
                         static_cast<std::streamoff>(end_pos) >= 0 &&
                         target >= static_cast<uint64_t>(end_pos)) {
                         uint64_t num_fill = target - static_cast<uint64_t>(end_pos);
-                        for (uint64_t i = 0; i < num_fill; i++) {
-                            os->put('\0');
+                        static const char zeros[4096] = {0};
+                        while (num_fill > 0) {
+                            uint64_t chunk = num_fill > sizeof(zeros) ? sizeof(zeros) : num_fill;
+                            os->write(zeros, static_cast<std::streamsize>(chunk));
+                            if (!os->good()) {
+                                break;
+                            }
+                            num_fill -= chunk;
                         }
                     }
                     os->seekp(static_cast<std::ios::off_type>(target), std::ios::beg);

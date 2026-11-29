@@ -45,10 +45,13 @@ unsafe fn swab_bytes_with<T>(ptr: *mut T, elem_bytes: usize, count: TmsizeT, f: 
     if ptr.is_null() || count <= 0 {
         return;
     }
-    let Some(total) = (count as usize).checked_mul(elem_bytes) else {
+    let Some(total) = (count as usize)
+        .checked_mul(elem_bytes)
+        .filter(|&n| n <= isize::MAX as usize)
+    else {
         return;
     };
-    // SAFETY: Caller guarantees `ptr` is valid for `count * elem_bytes` writable bytes;
+    // SAFETY: Caller guarantees `ptr` is valid for `count * elem_bytes` (`<= isize::MAX`) writable bytes;
     // operating on `u8` avoids any alignment assumptions on `ptr`.
     let bytes = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, total) };
     f(bytes);
@@ -60,7 +63,7 @@ unsafe fn swab_bytes_with<T>(ptr: *mut T, elem_bytes: usize, count: TmsizeT, f: 
 ///
 /// Non-null `wp` must point to at least 2 writable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSwabShort(wp: *mut u16) {
+pub unsafe extern "C-unwind" fn TIFFSwabShort(wp: *mut u16) {
     ffi_guard_void(|| {
         // SAFETY: Single 2-byte scalar forwarded to unaligned byte swapper.
         unsafe { swab_bytes_with(wp, 2, 1, swab_16bit_data) };
@@ -73,7 +76,7 @@ pub unsafe extern "C" fn TIFFSwabShort(wp: *mut u16) {
 ///
 /// Non-null `lp` must point to at least 4 writable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSwabLong(lp: *mut u32) {
+pub unsafe extern "C-unwind" fn TIFFSwabLong(lp: *mut u32) {
     ffi_guard_void(|| {
         // SAFETY: Single 4-byte scalar forwarded to unaligned byte swapper.
         unsafe { swab_bytes_with(lp, 4, 1, swab_32bit_data) };
@@ -86,7 +89,7 @@ pub unsafe extern "C" fn TIFFSwabLong(lp: *mut u32) {
 ///
 /// Non-null `lp` must point to at least 8 writable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSwabLong8(lp: *mut u64) {
+pub unsafe extern "C-unwind" fn TIFFSwabLong8(lp: *mut u64) {
     ffi_guard_void(|| {
         // SAFETY: Single 8-byte scalar forwarded to unaligned byte swapper.
         unsafe { swab_bytes_with(lp, 8, 1, swab_64bit_data) };
@@ -99,7 +102,7 @@ pub unsafe extern "C" fn TIFFSwabLong8(lp: *mut u64) {
 ///
 /// Non-null `fp` must point to at least 4 writable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSwabFloat(fp: *mut f32) {
+pub unsafe extern "C-unwind" fn TIFFSwabFloat(fp: *mut f32) {
     ffi_guard_void(|| {
         // SAFETY: Single 4-byte scalar forwarded to unaligned byte swapper.
         unsafe { swab_bytes_with(fp, 4, 1, swab_32bit_data) };
@@ -112,7 +115,7 @@ pub unsafe extern "C" fn TIFFSwabFloat(fp: *mut f32) {
 ///
 /// Non-null `dp` must point to at least 8 writable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSwabDouble(dp: *mut f64) {
+pub unsafe extern "C-unwind" fn TIFFSwabDouble(dp: *mut f64) {
     ffi_guard_void(|| {
         // SAFETY: Single 8-byte scalar forwarded to unaligned byte swapper.
         unsafe { swab_bytes_with(dp, 8, 1, swab_64bit_data) };
@@ -125,7 +128,7 @@ pub unsafe extern "C" fn TIFFSwabDouble(dp: *mut f64) {
 ///
 /// Non-null `wp` with `n > 0` must point to at least `n * 2` writable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSwabArrayOfShort(wp: *mut u16, n: TmsizeT) {
+pub unsafe extern "C-unwind" fn TIFFSwabArrayOfShort(wp: *mut u16, n: TmsizeT) {
     ffi_guard_void(|| {
         // SAFETY: `wp` covers `n * 2` writable bytes per C caller contract.
         unsafe { swab_bytes_with(wp, 2, n, swab_16bit_data) };
@@ -138,7 +141,7 @@ pub unsafe extern "C" fn TIFFSwabArrayOfShort(wp: *mut u16, n: TmsizeT) {
 ///
 /// Non-null `tp` with `n > 0` must point to at least `n * 3` writable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSwabArrayOfTriples(tp: *mut u8, n: TmsizeT) {
+pub unsafe extern "C-unwind" fn TIFFSwabArrayOfTriples(tp: *mut u8, n: TmsizeT) {
     ffi_guard_void(|| {
         // SAFETY: `tp` covers `n * 3` writable bytes per C caller contract.
         unsafe { swab_bytes_with(tp, 3, n, swab_array_of_triples) };
@@ -151,7 +154,7 @@ pub unsafe extern "C" fn TIFFSwabArrayOfTriples(tp: *mut u8, n: TmsizeT) {
 ///
 /// Non-null `lp` with `n > 0` must point to at least `n * 4` writable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSwabArrayOfLong(lp: *mut u32, n: TmsizeT) {
+pub unsafe extern "C-unwind" fn TIFFSwabArrayOfLong(lp: *mut u32, n: TmsizeT) {
     ffi_guard_void(|| {
         // SAFETY: `lp` covers `n * 4` writable bytes per C caller contract.
         unsafe { swab_bytes_with(lp, 4, n, swab_32bit_data) };
@@ -164,7 +167,7 @@ pub unsafe extern "C" fn TIFFSwabArrayOfLong(lp: *mut u32, n: TmsizeT) {
 ///
 /// Non-null `lp` with `n > 0` must point to at least `n * 8` writable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSwabArrayOfLong8(lp: *mut u64, n: TmsizeT) {
+pub unsafe extern "C-unwind" fn TIFFSwabArrayOfLong8(lp: *mut u64, n: TmsizeT) {
     ffi_guard_void(|| {
         // SAFETY: `lp` covers `n * 8` writable bytes per C caller contract.
         unsafe { swab_bytes_with(lp, 8, n, swab_64bit_data) };
@@ -177,7 +180,7 @@ pub unsafe extern "C" fn TIFFSwabArrayOfLong8(lp: *mut u64, n: TmsizeT) {
 ///
 /// Non-null `fp` with `n > 0` must point to at least `n * 4` writable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSwabArrayOfFloat(fp: *mut f32, n: TmsizeT) {
+pub unsafe extern "C-unwind" fn TIFFSwabArrayOfFloat(fp: *mut f32, n: TmsizeT) {
     ffi_guard_void(|| {
         // SAFETY: `fp` covers `n * 4` writable bytes per C caller contract.
         unsafe { swab_bytes_with(fp, 4, n, swab_32bit_data) };
@@ -190,7 +193,7 @@ pub unsafe extern "C" fn TIFFSwabArrayOfFloat(fp: *mut f32, n: TmsizeT) {
 ///
 /// Non-null `dp` with `n > 0` must point to at least `n * 8` writable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSwabArrayOfDouble(dp: *mut f64, n: TmsizeT) {
+pub unsafe extern "C-unwind" fn TIFFSwabArrayOfDouble(dp: *mut f64, n: TmsizeT) {
     ffi_guard_void(|| {
         // SAFETY: `dp` covers `n * 8` writable bytes per C caller contract.
         unsafe { swab_bytes_with(dp, 8, n, swab_64bit_data) };
@@ -203,7 +206,7 @@ pub unsafe extern "C" fn TIFFSwabArrayOfDouble(dp: *mut f64, n: TmsizeT) {
 ///
 /// Non-null `cp` with `n > 0` must point to at least `n` writable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFReverseBits(cp: *mut u8, n: TmsizeT) {
+pub unsafe extern "C-unwind" fn TIFFReverseBits(cp: *mut u8, n: TmsizeT) {
     ffi_guard_void(|| {
         // SAFETY: `cp` covers `n` writable bytes per C caller contract.
         unsafe { swab_bytes_with(cp, 1, n, reverse_bits) };
@@ -213,6 +216,6 @@ pub unsafe extern "C" fn TIFFReverseBits(cp: *mut u8, n: TmsizeT) {
 /// C ABI `TIFFGetBitRevTable`: returns pointer to a static 256-byte bit-reversal (if non-zero)
 /// or identity table (if `0`).
 #[no_mangle]
-pub extern "C" fn TIFFGetBitRevTable(reversed: c_int) -> *const c_uchar {
+pub extern "C-unwind" fn TIFFGetBitRevTable(reversed: c_int) -> *const c_uchar {
     ffi_guard_const_ptr(|| get_bit_rev_table(reversed != 0).as_ptr() as *const c_uchar)
 }

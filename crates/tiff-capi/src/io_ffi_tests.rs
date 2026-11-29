@@ -80,7 +80,7 @@ struct MemClientState {
     close_calls: usize,
 }
 
-unsafe extern "C" fn mem_read(cd: ThandleT, buf: *mut c_void, size: TmsizeT) -> TmsizeT {
+unsafe extern "C-unwind" fn mem_read(cd: ThandleT, buf: *mut c_void, size: TmsizeT) -> TmsizeT {
     if cd.is_null() || buf.is_null() || size < 0 {
         return -1;
     }
@@ -99,7 +99,7 @@ unsafe extern "C" fn mem_read(cd: ThandleT, buf: *mut c_void, size: TmsizeT) -> 
     n as TmsizeT
 }
 
-unsafe extern "C" fn mem_write(cd: ThandleT, buf: *mut c_void, size: TmsizeT) -> TmsizeT {
+unsafe extern "C-unwind" fn mem_write(cd: ThandleT, buf: *mut c_void, size: TmsizeT) -> TmsizeT {
     if cd.is_null() || buf.is_null() || size < 0 {
         return -1;
     }
@@ -118,7 +118,7 @@ unsafe extern "C" fn mem_write(cd: ThandleT, buf: *mut c_void, size: TmsizeT) ->
     size
 }
 
-unsafe extern "C" fn mem_seek(cd: ThandleT, offset: ToffT, whence: c_int) -> ToffT {
+unsafe extern "C-unwind" fn mem_seek(cd: ThandleT, offset: ToffT, whence: c_int) -> ToffT {
     if cd.is_null() {
         return u64::MAX;
     }
@@ -139,7 +139,7 @@ unsafe extern "C" fn mem_seek(cd: ThandleT, offset: ToffT, whence: c_int) -> Tof
     state.pos
 }
 
-unsafe extern "C" fn mem_close(cd: ThandleT) -> c_int {
+unsafe extern "C-unwind" fn mem_close(cd: ThandleT) -> c_int {
     if cd.is_null() {
         return -1;
     }
@@ -149,7 +149,7 @@ unsafe extern "C" fn mem_close(cd: ThandleT) -> c_int {
     0
 }
 
-unsafe extern "C" fn mem_size(cd: ThandleT) -> ToffT {
+unsafe extern "C-unwind" fn mem_size(cd: ThandleT) -> ToffT {
     if cd.is_null() {
         return u64::MAX;
     }
@@ -179,16 +179,13 @@ fn open_mem_client(state: &Mutex<MemClientState>, mode: &CStr) -> *mut TiffHandl
 fn set_tag(tif: *mut TiffHandle, tag: u32, val: TagValue) {
     // SAFETY: Caller owns valid `tif`.
     let handle = unsafe { &*tif };
-    handle
-        .pipe
-        .borrow_mut()
-        .as_mut()
-        .expect("pipe")
-        .set_field(tag, val)
-        .expect("set_field");
+    let mut pipe_ref = handle.pipe.borrow_mut();
+    let pipe = pipe_ref.as_mut().expect("pipe");
+    pipe.set_field(tag, val).expect("set_field");
+    handle.sync_doc_flags_from_doc(pipe.doc(), true);
 }
 
-unsafe extern "C" fn record_early_err(
+unsafe extern "C-unwind" fn record_early_err(
     _tif: *mut TiffHandle,
     user_data: *mut c_void,
     _module: *const c_char,
@@ -228,6 +225,49 @@ fn test_open_ext_fd_open_cleanup_vs_close_ownership() {
     // SAFETY: Valid path/mode/opts pointers.
     assert!(unsafe { TIFFOpenExt(c_missing.as_ptr(), c"r".as_ptr(), opts) }.is_null());
     assert!(err_count.load(Ordering::SeqCst) > 0);
+
+    unsafe extern "C-unwind" fn capture_open_err_text(
+        _tif: *mut TiffHandle,
+        user_data: *mut c_void,
+        _module: *const c_char,
+        fmt: *const c_char,
+        ap: *mut c_void,
+    ) -> c_int {
+        unsafe extern "C" {
+            fn vsnprintf(s: *mut c_char, n: usize, format: *const c_char, arg: *mut c_void) -> c_int;
+        }
+        // SAFETY: `user_data` points to `Mutex<Vec<String>>`; `fmt`/`ap` valid for dispatch.
+        unsafe {
+            let mut buf = [0_u8; 512];
+            let _ = vsnprintf(buf.as_mut_ptr().cast(), buf.len(), fmt, ap);
+            let s = CStr::from_ptr(buf.as_ptr().cast())
+                .to_string_lossy()
+                .into_owned();
+            (&*(user_data as *const Mutex<Vec<String>>))
+                .lock()
+                .unwrap()
+                .push(s);
+        }
+        1
+    }
+    let open_errs = Mutex::new(Vec::<String>::new());
+    // SAFETY: Tests missing file error message format (`F24`: no Rust `" (os error ...)"` suffix).
+    unsafe {
+        let msg_opts = TIFFOpenOptionsAlloc();
+        TIFFOpenOptionsSetErrorHandlerExtR(
+            msg_opts,
+            Some(capture_open_err_text),
+            (&raw const open_errs) as *mut c_void,
+        );
+        assert!(TIFFOpenExt(c_missing.as_ptr(), c"r".as_ptr(), msg_opts).is_null());
+        TIFFOpenOptionsFree(msg_opts);
+    }
+    let captured_msgs = open_errs.lock().unwrap();
+    assert!(!captured_msgs.is_empty());
+    assert!(
+        captured_msgs.iter().all(|m| !m.contains(" (os error ")),
+        "unexpected os error suffix in {captured_msgs:?}"
+    );
 
     // 2. Null/bad modes and null paths fail cleanly.
     // SAFETY: Intentionally passing null/invalid pointers.
@@ -773,6 +813,9 @@ fn test_tiled_io_geometry_partial_reads_and_error_bounds() {
             TIFFWriteEncodedTile(wtif, 3, t3.as_ptr() as *mut c_void, 256),
             256
         );
+        // Zero byte count (`cc == 0`, `P0 #4`) must NOT read OOB past empty slice.
+        let empty_tile = [0_u8; 0];
+        let _ = TIFFWriteEncodedTile(wtif, 3, empty_tile.as_ptr().cast_mut().cast(), 0);
         assert_eq!(TIFFCurrentTile(wtif), 3);
     }
 
@@ -1164,7 +1207,7 @@ fn test_pixarlog_overflow_flush_errors_ebadf_fd_and_strile_edge_cases() {
         pos: u64,
         fail_writes: bool,
     }
-    unsafe extern "C" fn ff_read(cd: ThandleT, buf: *mut c_void, sz: TmsizeT) -> TmsizeT {
+    unsafe extern "C-unwind" fn ff_read(cd: ThandleT, buf: *mut c_void, sz: TmsizeT) -> TmsizeT {
         // SAFETY: Valid `Mutex<FailFlushState>`.
         let m = unsafe { &*(cd as *const Mutex<FailFlushState>) };
         let mut s = m.lock().expect("lock");
@@ -1179,7 +1222,7 @@ fn test_pixarlog_overflow_flush_errors_ebadf_fd_and_strile_edge_cases() {
         s.pos += n as u64;
         n as TmsizeT
     }
-    unsafe extern "C" fn ff_write(cd: ThandleT, buf: *mut c_void, sz: TmsizeT) -> TmsizeT {
+    unsafe extern "C-unwind" fn ff_write(cd: ThandleT, buf: *mut c_void, sz: TmsizeT) -> TmsizeT {
         // SAFETY: Valid `Mutex<FailFlushState>`.
         let m = unsafe { &*(cd as *const Mutex<FailFlushState>) };
         let mut s = m.lock().expect("lock");
@@ -1197,7 +1240,7 @@ fn test_pixarlog_overflow_flush_errors_ebadf_fd_and_strile_edge_cases() {
         s.pos = (st + n) as u64;
         sz
     }
-    unsafe extern "C" fn ff_seek(cd: ThandleT, off: ToffT, whence: c_int) -> ToffT {
+    unsafe extern "C-unwind" fn ff_seek(cd: ThandleT, off: ToffT, whence: c_int) -> ToffT {
         // SAFETY: Valid `Mutex<FailFlushState>`.
         let m = unsafe { &*(cd as *const Mutex<FailFlushState>) };
         let mut s = m.lock().expect("lock");
@@ -1209,10 +1252,10 @@ fn test_pixarlog_overflow_flush_errors_ebadf_fd_and_strile_edge_cases() {
         s.pos = (base + i128::from(off as i64)).max(0) as u64;
         s.pos
     }
-    unsafe extern "C" fn ff_close(_: ThandleT) -> c_int {
+    unsafe extern "C-unwind" fn ff_close(_: ThandleT) -> c_int {
         0
     }
-    unsafe extern "C" fn ff_size(cd: ThandleT) -> ToffT {
+    unsafe extern "C-unwind" fn ff_size(cd: ThandleT) -> ToffT {
         // SAFETY: Valid `Mutex<FailFlushState>`.
         unsafe { &*(cd as *const Mutex<FailFlushState>) }
             .lock()
@@ -1247,7 +1290,7 @@ fn test_pixarlog_overflow_flush_errors_ebadf_fd_and_strile_edge_cases() {
     set_tag(ftif, TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8]));
     set_tag(ftif, TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![1]));
     set_tag(ftif, TIFFTAG_ROWSPERSTRIP, TagValue::Long(vec![2]));
-    // Test `TIFFSetFileName` & `TIFFSetClientdata` while `pipe` is already mutably borrowed.
+    // Test `TIFFSetFileName` & `TIFFSetClientdata` and re-entrancy checks while `pipe` is borrowed.
     {
         // SAFETY: Valid `ftif`.
         let _guard = unsafe { &*ftif }.pipe.borrow_mut();
@@ -1256,6 +1299,8 @@ fn test_pixarlog_overflow_flush_errors_ebadf_fd_and_strile_edge_cases() {
             assert!(!TIFFSetFileName(ftif, c"held.tif".as_ptr()).is_null());
             let cd = (&raw const ff_state) as ThandleT;
             assert_eq!(TIFFSetClientdata(ftif, cd), cd);
+            assert_eq!(TIFFFlush(ftif), 0);
+            assert_eq!(TIFFScanlineSize(ftif), 0);
         }
     }
     assert_eq!(
@@ -1507,6 +1552,32 @@ fn test_pixarlog_overflow_flush_errors_ebadf_fd_and_strile_edge_cases() {
             1
         );
         assert_eq!(zbuf, [0x42u8; 16]);
+        // `P0 #3`: overlapping `inbuf` and `outbuf` copy via temp buffer without aliasing UB.
+        let mut shared = [0x42u8; 24];
+        assert_eq!(
+            TIFFReadFromUserBuffer(
+                rtif,
+                0,
+                shared.as_mut_ptr().cast(),
+                16,
+                shared.as_mut_ptr().add(4).cast(),
+                16,
+            ),
+            1
+        );
+        assert_eq!(&shared[4..20], &[0x42u8; 16]);
+        assert_eq!(
+            TIFFReadFromUserBuffer(
+                rtif,
+                0,
+                shared.as_mut_ptr().cast(),
+                16,
+                shared.as_mut_ptr().cast(),
+                16,
+            ),
+            1
+        );
+        assert_eq!(&shared[..16], &[0x42u8; 16]);
         assert_eq!(
             TIFFReadFromUserBuffer(
                 rtif,
@@ -1532,7 +1603,12 @@ fn test_pixarlog_overflow_flush_errors_ebadf_fd_and_strile_edge_cases() {
     let mut dummy = [0u8; 32];
     // SAFETY: Testing error paths on empty directory (`ImageWidth` unset) and `u64::MAX` overflow.
     unsafe {
-        assert_eq!(size64_to_ssize(etif2, "overflow_test", u64::MAX), 0);
+        assert_eq!(
+            crate::handle::ffi_guard_result(etif2, "overflow_test", 0, |_| {
+                tiff_core::math::cast_u64_to_ssize(u64::MAX, "overflow_test")
+            }),
+            0
+        );
         assert_eq!(TIFFScanlineSize64(etif2), 0);
         assert_eq!(TIFFRasterScanlineSize64(etif2), 0);
         assert_eq!(TIFFStripSize64(etif2), 0);
@@ -1604,10 +1680,21 @@ fn test_pixarlog_overflow_flush_errors_ebadf_fd_and_strile_edge_cases() {
             TIFFReadEncodedTile(etif2, 0, dummy.as_mut_ptr().cast(), -1),
             -1
         );
+        assert_eq!(
+            TIFFReadRawTile(etif2, 0, dummy.as_mut_ptr().cast(), -1),
+            -1
+        );
+        assert_eq!(
+            TIFFWriteEncodedTile(etif2, 0, dummy.as_mut_ptr().cast(), 0),
+            -1
+        );
+        assert_eq!(TIFFVStripSize(etif2, 0), 0);
+        assert_eq!(TIFFVTileSize(etif2, 0), 0);
         TIFFClose(etif2);
     }
 
-    // Partial `TIFFReadRawStrip` I/O read failure covers `doc.read_raw_at(offset, out)?` error.
+    // Partial `TIFFReadRawStrip` I/O read failure covers `doc.read_raw_at(offset, out)?` error,
+    // plus partial-ok, user-buffer overflow/empty slices, re-entrant, and closed-pipe branches.
     let fail_state = Mutex::new(MemClientState {
         data: Vec::new(),
         pos: 0,
@@ -1626,7 +1713,7 @@ fn test_pixarlog_overflow_flush_errors_ebadf_fd_and_strile_edge_cases() {
         TIFFClose(fwtif);
     }
 
-    unsafe extern "C" fn fail_on_payload_read(
+    unsafe extern "C-unwind" fn fail_on_payload_read(
         cd: ThandleT,
         buf: *mut c_void,
         size: TmsizeT,
@@ -1658,9 +1745,132 @@ fn test_pixarlog_overflow_flush_errors_ebadf_fd_and_strile_edge_cases() {
         )
     };
     assert!(!frtif.is_null());
-    // SAFETY: Partial 4-byte raw read triggers `fail_on_payload_read` failure.
+    // SAFETY: Cover partial failure/success, user-buffer overflow/empty, re-entrant, and closed-pipe paths.
     unsafe {
         assert_eq!(TIFFReadRawStrip(frtif, 0, dummy.as_mut_ptr().cast(), 4), -1);
-        TIFFClose(frtif);
+        assert_eq!(TIFFReadRawStrip(frtif, 0, dummy.as_mut_ptr().cast(), 2), 2);
+        assert_eq!(
+            TIFFReadFromUserBuffer(
+                frtif,
+                0,
+                (usize::MAX - 4) as *mut c_void,
+                16,
+                dummy.as_mut_ptr().cast(),
+                16,
+            ),
+            0
+        );
+        assert_eq!(
+            TIFFReadFromUserBuffer(
+                frtif,
+                0,
+                dummy.as_mut_ptr().cast(),
+                0,
+                dummy.as_mut_ptr().cast(),
+                0,
+            ),
+            0
+        );
+        assert_eq!(TIFFIsByteSwapped(frtif), 0);
+        {
+            let _held = (*frtif).pipe.borrow_mut();
+            assert_eq!(TIFFIsTiled(frtif), 0);
+            assert_eq!(TIFFRawStripSize64(frtif, 0), u64::MAX);
+            assert_eq!(TIFFReadBufferSetup(frtif, dummy.as_mut_ptr().cast(), 16), 0);
+            assert_eq!(TIFFWriteBufferSetup(frtif, dummy.as_mut_ptr().cast(), 16), 0);
+            let (mut tw, mut th) = (16_u32, 16_u32);
+            TIFFDefaultTileSize(frtif, &mut tw, &mut th);
+            assert_eq!(TIFFGetMaxCompressionRatio(frtif), 0);
+            assert_eq!(TIFFFlush(frtif), 1);
+            assert_eq!(TIFFFlushData(frtif), 0);
+            assert_eq!(TIFFScanlineSize64(frtif), 0);
+            assert_eq!(TIFFScanlineSize(frtif), 0);
+            assert_eq!(TIFFCheckTile(frtif, 0, 0, 0, 0), 0);
+            assert_eq!(TIFFNumberOfStrips(frtif), 0);
+            assert_eq!(TIFFWriteScanline(frtif, dummy.as_mut_ptr().cast(), 0, 0), -1);
+            assert_eq!(
+                TIFFReadEncodedStrip(frtif, 0, dummy.as_mut_ptr().cast(), 8),
+                -1
+            );
+            assert_eq!(
+                TIFFWriteEncodedStrip(frtif, 0, dummy.as_mut_ptr().cast(), 8),
+                -1
+            );
+            assert_eq!(
+                TIFFReadEncodedTile(frtif, 0, dummy.as_mut_ptr().cast(), 8),
+                -1
+            );
+            assert_eq!(
+                TIFFWriteEncodedTile(frtif, 0, dummy.as_mut_ptr().cast(), 8),
+                -1
+            );
+            assert_eq!(TIFFReadTile(frtif, dummy.as_mut_ptr().cast(), 0, 0, 0, 0), -1);
+            assert_eq!(TIFFWriteTile(frtif, dummy.as_mut_ptr().cast(), 0, 0, 0, 0), -1);
+            assert_eq!(
+                TIFFReadFromUserBuffer(
+                    frtif,
+                    0,
+                    dummy.as_mut_ptr().cast(),
+                    8,
+                    dummy.as_mut_ptr().cast(),
+                    8,
+                ),
+                0
+            );
+            assert_eq!(TIFFReadRawStrip(frtif, 0, dummy.as_mut_ptr().cast(), 8), -1);
+        }
+        let _closed_pipe = (*frtif).pipe.borrow_mut().take();
+        assert_eq!(TIFFIsTiled(frtif), 0);
+        assert_eq!(TIFFScanlineSize(frtif), 0);
+        assert_eq!(
+            TIFFReadFromUserBuffer(
+                frtif,
+                0,
+                dummy.as_mut_ptr().cast(),
+                8,
+                dummy.as_mut_ptr().cast(),
+                8,
+            ),
+            0
+        );
+        TIFFCleanup(frtif);
+
+        // Exercise `TIFFClientOpenExt` with non-null `TIFFOpenOptions*` and flush-on-close error.
+        let ext_opts = TIFFOpenOptionsAlloc();
+        assert!(!ext_opts.is_null());
+        unsafe extern "C-unwind" fn fail_flush_write(
+            _cd: ThandleT,
+            _buf: *mut c_void,
+            _size: TmsizeT,
+        ) -> TmsizeT {
+            -1
+        }
+        let fw_state = Mutex::new(MemClientState {
+            data: Vec::new(),
+            pos: 0,
+            close_calls: 0,
+        });
+        let fw_ptr = (&raw const fw_state) as *mut Mutex<MemClientState> as ThandleT;
+        let fwtif_ext = TIFFClientOpenExt(
+            c"flush_err.tif".as_ptr(),
+            c"w".as_ptr(),
+            fw_ptr,
+            Some(mem_read),
+            Some(fail_flush_write),
+            Some(mem_seek),
+            Some(mem_close),
+            Some(mem_size),
+            None,
+            None,
+            ext_opts,
+        );
+        TIFFOpenOptionsFree(ext_opts);
+        if !fwtif_ext.is_null() {
+            {
+                let _held_w = (*fwtif_ext).pipe.borrow_mut();
+                assert_eq!(TIFFFlush(fwtif_ext), 0);
+            }
+            TIFFClose(fwtif_ext);
+        }
     }
 }

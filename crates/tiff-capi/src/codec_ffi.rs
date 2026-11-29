@@ -40,51 +40,51 @@ use tiff_core::tags::{
     TIFFTAG_COMPRESSION,
 };
 use tiff_io::codec_hooks::CodecFactory;
-use tiff_io::tag_value::TagValue;
 
 use crate::alloc_ffi::_TIFFmalloc;
 use crate::handle::{
-    emit_diagnostic_for_handle, ffi_guard_const_ptr, ffi_guard_int, ffi_guard_ptr, ffi_guard_void,
-    CTiffCodec, TIFFInitMethod, TiffHandle, TmsizeT,
+    emit_diagnostic_for_handle, ffi_guard_const_ptr, ffi_guard_int, ffi_guard_ptr,
+    ffi_guard_result, ffi_guard_void, CTiffCodec, TIFFInitMethod, TiffHandle, TmsizeT,
 };
 
 #[cfg(test)]
 #[path = "codec_ffi_tests.rs"]
 mod codec_ffi_tests;
 
+// Built-in order matches upstream `tif_codec.c` (`_TIFFBuiltinCODECS`).
 const BUILTIN_SCHEMES: &[u16] = &[
     COMPRESSION_NONE,
-    COMPRESSION_CCITTRLE,
-    COMPRESSION_CCITTFAX3,
-    COMPRESSION_CCITTFAX4,
     COMPRESSION_LZW,
-    COMPRESSION_OJPEG,
-    COMPRESSION_JPEG,
-    COMPRESSION_ADOBE_DEFLATE,
-    COMPRESSION_NEXT,
-    COMPRESSION_CCITTRLEW,
     COMPRESSION_PACKBITS,
     COMPRESSION_THUNDERSCAN,
-    COMPRESSION_PIXARLOG,
-    COMPRESSION_DEFLATE,
+    COMPRESSION_NEXT,
+    COMPRESSION_JPEG,
+    COMPRESSION_OJPEG,
+    COMPRESSION_CCITTRLE,
+    COMPRESSION_CCITTRLEW,
+    COMPRESSION_CCITTFAX3,
+    COMPRESSION_CCITTFAX4,
     COMPRESSION_JBIG,
+    COMPRESSION_DEFLATE,
+    COMPRESSION_ADOBE_DEFLATE,
+    COMPRESSION_PIXARLOG,
     COMPRESSION_SGILOG,
     COMPRESSION_SGILOG24,
-    COMPRESSION_LERC,
     COMPRESSION_LZMA,
     COMPRESSION_ZSTD,
     COMPRESSION_WEBP,
+    COMPRESSION_LERC,
 ];
 
 static NOT_CONFIGURED_SENTINEL: u8 = 0x5A;
 
 #[inline(never)]
-unsafe extern "C" fn c_builtin_codec_init(_tif: *mut TiffHandle, _scheme: c_int) -> c_int {
+unsafe extern "C-unwind" fn c_builtin_codec_init(_tif: *mut TiffHandle, _scheme: c_int) -> c_int {
     1
 }
 
 #[inline(never)]
-unsafe extern "C" fn c_not_configured_init(tif: *mut TiffHandle, _scheme: c_int) -> c_int {
+unsafe extern "C-unwind" fn c_not_configured_init(tif: *mut TiffHandle, _scheme: c_int) -> c_int {
     // SAFETY: Volatile read of a private static prevents LLVM ICF from folding this stub with
     // `c_builtin_codec_init`, preserving exact pointer inequality in `TIFFIsCODECConfigured`.
     let _sentinel = unsafe { std::ptr::read_volatile(&raw const NOT_CONFIGURED_SENTINEL) };
@@ -93,13 +93,13 @@ unsafe extern "C" fn c_not_configured_init(tif: *mut TiffHandle, _scheme: c_int)
 }
 
 fn not_configured_init_addr() -> usize {
-    c_not_configured_init as unsafe extern "C" fn(*mut TiffHandle, c_int) -> c_int as usize
+    c_not_configured_init as unsafe extern "C-unwind" fn(*mut TiffHandle, c_int) -> c_int as usize
 }
 
 fn is_init_configured(init: TIFFInitMethod) -> bool {
     match init {
         Some(f) => {
-            let addr = f as unsafe extern "C" fn(*mut TiffHandle, c_int) -> c_int as usize;
+            let addr = f as unsafe extern "C-unwind" fn(*mut TiffHandle, c_int) -> c_int as usize;
             addr != not_configured_init_addr()
         }
         None => false,
@@ -109,7 +109,7 @@ fn is_init_configured(init: TIFFInitMethod) -> bool {
 struct BuiltinCodecTable(Vec<CTiffCodec>);
 
 // SAFETY: Every `CTiffCodec` in `BuiltinCodecTable` holds a leaked `'static` NUL-terminated C
-// string pointer and static `extern "C"` function pointers, never mutated after initialization.
+// string pointer and static `extern "C-unwind"` function pointers, never mutated after initialization.
 unsafe impl Send for BuiltinCodecTable {}
 // SAFETY: Built-in entries are immutable after `OnceLock` initialization.
 unsafe impl Sync for BuiltinCodecTable {}
@@ -122,7 +122,7 @@ fn leak_c_name(name: &str) -> *const c_char {
 fn builtin_init_fn(
     is_configured: bool,
     scheme: u16,
-) -> unsafe extern "C" fn(*mut TiffHandle, c_int) -> c_int {
+) -> unsafe extern "C-unwind" fn(*mut TiffHandle, c_int) -> c_int {
     let effective_cfg = is_configured && (scheme != COMPRESSION_JBIG || cfg!(feature = "jbig"));
     if effective_cfg {
         c_builtin_codec_init
@@ -174,6 +174,40 @@ unsafe fn cstr_lossy_or_null(ptr: *const c_char) -> String {
     unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
 }
 
+fn registered_codec_init_locked(guard: &[RegisteredPtr], scheme: u16) -> Option<TIFFInitMethod> {
+    for &entry in guard.iter().rev() {
+        // SAFETY: Every pointer in `REGISTERED_CODECS` stays live while `REGISTERED_CODECS` mutex is held.
+        let codec = unsafe { &(*entry.0).codec };
+        if codec.scheme == scheme {
+            return Some(codec.init);
+        }
+    }
+    None
+}
+
+/// Returns the user-registered `TIFFInitMethod` for `scheme` if overridden via `TIFFRegisterCODEC`,
+/// copying the function pointer while holding `REGISTERED_CODECS.lock()`.
+pub(crate) fn registered_codec_init(scheme: u16) -> Option<TIFFInitMethod> {
+    let guard = REGISTERED_CODECS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    registered_codec_init_locked(&guard, scheme)
+}
+
+/// Resolves `scheme`'s `TIFFInitMethod` (user-registered override first, then built-in table)
+/// while holding `REGISTERED_CODECS.lock()`.
+pub(crate) fn find_codec_init(scheme: u16) -> Option<TIFFInitMethod> {
+    if let Some(init) = registered_codec_init(scheme) {
+        return Some(init);
+    }
+    for codec in builtin_codecs() {
+        if codec.scheme == scheme {
+            return Some(codec.init);
+        }
+    }
+    None
+}
+
 /// C ABI `TIFFFindCODEC`: returns the registered or built-in codec descriptor for `scheme`, or
 /// NULL if unknown.
 ///
@@ -182,7 +216,7 @@ unsafe fn cstr_lossy_or_null(ptr: *const c_char) -> String {
 /// Any non-null returned pointer referencing a user-registered codec remains valid only until
 /// `TIFFUnRegisterCODEC` removes it.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFFindCODEC(scheme: u16) -> *const CTiffCodec {
+pub unsafe extern "C-unwind" fn TIFFFindCODEC(scheme: u16) -> *const CTiffCodec {
     ffi_guard_const_ptr(|| {
         {
             let guard = REGISTERED_CODECS
@@ -212,7 +246,7 @@ pub unsafe extern "C" fn TIFFFindCODEC(scheme: u16) -> *const CTiffCodec {
 ///
 /// `name` must be a valid NUL-terminated C string (or NULL, which returns NULL cleanly).
 #[no_mangle]
-pub unsafe extern "C" fn TIFFRegisterCODEC(
+pub unsafe extern "C-unwind" fn TIFFRegisterCODEC(
     scheme: u16,
     name: *const c_char,
     init: TIFFInitMethod,
@@ -256,7 +290,7 @@ pub unsafe extern "C" fn TIFFRegisterCODEC(
 /// If non-null, `c` must point to a valid [`CTiffCodec`] returned by `TIFFRegisterCODEC` or
 /// `TIFFFindCODEC`.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFUnRegisterCODEC(c: *mut CTiffCodec) {
+pub unsafe extern "C-unwind" fn TIFFUnRegisterCODEC(c: *mut CTiffCodec) {
     ffi_guard_void(|| {
         let removed = if c.is_null() {
             None
@@ -306,17 +340,8 @@ pub unsafe extern "C" fn TIFFUnRegisterCODEC(c: *mut CTiffCodec) {
 ///
 /// Thread-safe C ABI lookup; safe to call at any time.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFIsCODECConfigured(scheme: u16) -> c_int {
-    ffi_guard_int(|| {
-        // SAFETY: `TIFFFindCODEC` returns either null or a valid `CTiffCodec` pointer.
-        let c = unsafe { TIFFFindCODEC(scheme) };
-        if c.is_null() {
-            return 0;
-        }
-        // SAFETY: `c` was returned by `TIFFFindCODEC` above and is non-null.
-        let init = unsafe { (*c).init };
-        c_int::from(is_init_configured(init))
-    })
+pub unsafe extern "C-unwind" fn TIFFIsCODECConfigured(scheme: u16) -> c_int {
+    ffi_guard_int(|| c_int::from(find_codec_init(scheme).is_some_and(is_init_configured)))
 }
 
 /// C ABI `TIFFGetConfiguredCODECs`: returns a `_TIFFmalloc`-allocated NULL-terminated array of
@@ -326,7 +351,7 @@ pub unsafe extern "C" fn TIFFIsCODECConfigured(scheme: u16) -> c_int {
 ///
 /// Returned non-null pointer must be freed by the caller with `_TIFFfree`.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFGetConfiguredCODECs() -> *mut CTiffCodec {
+pub unsafe extern "C-unwind" fn TIFFGetConfiguredCODECs() -> *mut CTiffCodec {
     ffi_guard_ptr(|| {
         let mut entries: Vec<CTiffCodec> = Vec::new();
         {
@@ -340,11 +365,12 @@ pub unsafe extern "C" fn TIFFGetConfiguredCODECs() -> *mut CTiffCodec {
                     entries.push(codec);
                 }
             }
-        }
-        for c in builtin_codecs() {
-            // SAFETY: Pure lookup checking current configuration for built-in scheme.
-            if unsafe { TIFFIsCODECConfigured(c.scheme) } != 0 {
-                entries.push(*c);
+            for c in builtin_codecs() {
+                let effective_init =
+                    registered_codec_init_locked(&guard, c.scheme).unwrap_or(c.init);
+                if is_init_configured(effective_init) {
+                    entries.push(*c);
+                }
             }
         }
 
@@ -377,58 +403,43 @@ pub unsafe extern "C" fn TIFFGetConfiguredCODECs() -> *mut CTiffCodec {
     })
 }
 
-/// C ABI `TIFFSetCompressionScheme`: updates `TIFFTAG_COMPRESSION` to `scheme` and invokes the
-/// matched codec's `init` callback, returning `1` on success and `0` on failure.
+/// C ABI `TIFFSetCompressionScheme`: invokes the registered or built-in codec `init` callback
+/// for `scheme` without mutating `TIFFTAG_COMPRESSION`, returning `1` on success/unknown and `0`
+/// on invalid scheme or codec failure.
 ///
 /// # Safety
 ///
 /// `tif` must be a valid [`TiffHandle`] pointer obtained from `TIFFOpen*`/`TIFFClientOpen*`.
 #[no_mangle]
-pub unsafe extern "C" fn TIFFSetCompressionScheme(tif: *mut TiffHandle, scheme: c_int) -> c_int {
-    ffi_guard_int(|| {
-        if tif.is_null() {
-            return 0;
-        }
-        // SAFETY: Caller guarantees non-null `tif` points to a valid `TiffHandle`.
-        let handle = unsafe { &*tif };
-
-        let Ok(scheme_u16) = u16::try_from(scheme) else {
-            let err = TiffError::InvalidTagValue {
-                tag: TIFFTAG_COMPRESSION,
-                message: format!("Invalid compression scheme {scheme}"),
+pub unsafe extern "C-unwind" fn TIFFSetCompressionScheme(
+    tif: *mut TiffHandle,
+    scheme: c_int,
+) -> c_int {
+    // SAFETY: Caller guarantees null or live `TiffHandle`.
+    let codec_init_opt = unsafe {
+        ffi_guard_result(tif, "TIFFSetCompressionScheme", None, |handle| {
+            let Ok(scheme_u16) = u16::try_from(scheme) else {
+                return Err(TiffError::InvalidTagValue {
+                    tag: TIFFTAG_COMPRESSION,
+                    message: format!("Invalid compression scheme {scheme}"),
+                });
             };
-            handle.emit_error("TIFFSetCompressionScheme", &err);
-            return 0;
-        };
-
-        let codec_init = {
-            // SAFETY: `TIFFFindCODEC` returns null or a valid codec descriptor.
-            let c = unsafe { TIFFFindCODEC(scheme_u16) };
-            // SAFETY: `c` was verified non-null on `Some`.
-            (!c.is_null()).then(|| unsafe { (*c).init })
-        };
-
-        let set_res = {
-            let mut pipe_ref = handle.pipe.borrow_mut();
-            let Some(pipe) = pipe_ref.as_mut() else {
-                return 0;
-            };
-            pipe.set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![scheme_u16]))
-        };
-        if let Err(err) = set_res {
-            handle.emit_error("TIFFSetCompressionScheme", &err);
-            return 0;
-        }
-        handle.reset_dir_caches();
-
-        match codec_init {
-            Some(Some(init_fn)) => {
-                // SAFETY: `pipe_ref` borrow was dropped above so `init_fn` may re-entrantly
-                // call `TIFFSetField` / `TIFFMergeFieldInfo` on `tif`.
-                unsafe { init_fn(tif, scheme) }
+            if handle.pipe.borrow().is_none() {
+                return Ok(None);
             }
-            Some(None) => 0,
-            None => 1,
-        }
-    })
+            Ok(Some(find_codec_init(scheme_u16)))
+        })
+    };
+
+    let Some(codec_init) = codec_init_opt else {
+        return 0;
+    };
+    match codec_init {
+        Some(Some(init_fn)) => ffi_guard_int(|| {
+            // SAFETY: No `pipe` borrow is held so `init_fn` may re-entrantly query/mutate `tif`.
+            unsafe { init_fn(tif, scheme) }
+        }),
+        Some(None) => 0,
+        None => 1,
+    }
 }
