@@ -47,7 +47,7 @@ fi
 
 cp -f "$BUILT_A" "$DIST_LIB/libtiff.a"
 
-if [ "${LOCALIZE_STATIC:-0}" = "1" ]; then
+if [ "${LOCALIZE_STATIC:-1}" = "1" ]; then
     echo "=== Localizing non-API symbols in libtiff.a ==="
     TMP_OBJ="$DIST_LIB/libtiff_combined.o"
     ld -r --whole-archive "$BUILT_A" -o "$TMP_OBJ"
@@ -81,7 +81,7 @@ fi
 
 # System C codec libraries (linked when Stage 4+ enables them; harmless via --as-needed or explicit)
 CODEC_LIBS=()
-if [ "${LINK_CODECS:-0}" = "1" ]; then
+if [ "${LINK_CODECS:-1}" = "1" ]; then
     CODEC_LIBS=(-lwebp -lzstd -llzma -lLerc -ljbig -ljpeg -ldeflate -lz -lstdc++)
 fi
 

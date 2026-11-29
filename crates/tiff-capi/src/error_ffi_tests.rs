@@ -25,7 +25,8 @@
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::AtomicUsize;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 
 use crate::DIAG_HANDLER_TEST_LOCK;
 use crate::handle::{ClientProcs, HandleOpenOpts, ThandleT, TiffHandle};
@@ -53,7 +54,17 @@ struct HandlerLog {
     stop_extr: c_int,
 }
 
-static mut LOG_PTR: *mut HandlerLog = null_mut();
+static LOG_STATE: Mutex<Option<(ThreadId, usize)>> = Mutex::new(None);
+
+fn with_active_log(f: impl FnOnce(&mut HandlerLog)) {
+    let guard = LOG_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((tid, ptr)) = *guard {
+        if tid == std::thread::current().id() && ptr != 0 {
+            // SAFETY: Protected by `LOG_STATE` and active only on the owning test thread.
+            f(unsafe { &mut *(ptr as *mut HandlerLog) });
+        }
+    }
+}
 
 unsafe fn fmt_c(fmt: *const c_char, ap: *mut c_void) -> String {
     let mut buf = [0_u8; 256];
@@ -77,11 +88,11 @@ unsafe fn opt_cstr(ptr: *const c_char) -> String {
 }
 
 unsafe extern "C" fn rec_glob_err(module: *const c_char, fmt: *const c_char, ap: *mut c_void) {
-    // SAFETY: Serialized by `DIAG_HANDLER_TEST_LOCK`; `LOG_PTR` points to test's `HandlerLog`.
+    // SAFETY: `module`/`fmt`/`ap` come from C varargs shim for the duration of dispatch.
     unsafe {
         let mod_s = opt_cstr(module);
         let msg = fmt_c(fmt, ap);
-        (*LOG_PTR).glob_err.push(format!("{mod_s}:{msg}"));
+        with_active_log(|log| log.glob_err.push(format!("{mod_s}:{msg}")));
     }
 }
 
@@ -91,20 +102,20 @@ unsafe extern "C" fn rec_ext_err(
     fmt: *const c_char,
     ap: *mut c_void,
 ) {
-    // SAFETY: Serialized by `DIAG_HANDLER_TEST_LOCK`; `LOG_PTR` points to test's `HandlerLog`.
+    // SAFETY: `module`/`fmt`/`ap` come from C varargs shim for the duration of dispatch.
     unsafe {
         let mod_s = opt_cstr(module);
         let msg = fmt_c(fmt, ap);
-        (*LOG_PTR).ext_err.push((cd as usize, format!("{mod_s}:{msg}")));
+        with_active_log(|log| log.ext_err.push((cd as usize, format!("{mod_s}:{msg}"))));
     }
 }
 
 unsafe extern "C" fn rec_glob_warn(module: *const c_char, fmt: *const c_char, ap: *mut c_void) {
-    // SAFETY: Serialized by `DIAG_HANDLER_TEST_LOCK`; `LOG_PTR` points to test's `HandlerLog`.
+    // SAFETY: `module`/`fmt`/`ap` come from C varargs shim for the duration of dispatch.
     unsafe {
         let mod_s = opt_cstr(module);
         let msg = fmt_c(fmt, ap);
-        (*LOG_PTR).glob_warn.push(format!("{mod_s}:{msg}"));
+        with_active_log(|log| log.glob_warn.push(format!("{mod_s}:{msg}")));
     }
 }
 
@@ -114,11 +125,11 @@ unsafe extern "C" fn rec_ext_warn(
     fmt: *const c_char,
     ap: *mut c_void,
 ) {
-    // SAFETY: Serialized by `DIAG_HANDLER_TEST_LOCK`; `LOG_PTR` points to test's `HandlerLog`.
+    // SAFETY: `module`/`fmt`/`ap` come from C varargs shim for the duration of dispatch.
     unsafe {
         let mod_s = opt_cstr(module);
         let msg = fmt_c(fmt, ap);
-        (*LOG_PTR).ext_warn.push((cd as usize, format!("{mod_s}:{msg}")));
+        with_active_log(|log| log.ext_warn.push((cd as usize, format!("{mod_s}:{msg}"))));
     }
 }
 
@@ -141,11 +152,19 @@ unsafe extern "C" fn rec_extr(
 
 #[test]
 fn test_global_handlers_va_copy_and_extr_stop_semantics() {
-    let _lock = DIAG_HANDLER_TEST_LOCK.lock().unwrap();
+    let _lock = DIAG_HANDLER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut log = HandlerLog::default();
+    struct LogResetGuard;
+    impl Drop for LogResetGuard {
+        fn drop(&mut self) {
+            *LOG_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
     // SAFETY: Test holds `DIAG_HANDLER_TEST_LOCK`; `log` and `tif` outlive all dispatches below.
     unsafe {
-        LOG_PTR = &raw mut log;
+        *LOG_STATE.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((std::thread::current().id(), &raw mut log as usize));
+        let _log_guard = LogResetGuard;
 
         assert!(libtiff_rs_get_error_handler().is_some());
         assert!(libtiff_rs_get_warning_handler().is_some());
@@ -241,6 +260,6 @@ fn test_global_handlers_va_copy_and_extr_stop_semantics() {
         TIFFWarning(c"Mod".as_ptr(), c"default-warn".as_ptr());
 
         drop(Box::from_raw(tif));
-        LOG_PTR = null_mut();
+        drop(_log_guard);
     }
 }

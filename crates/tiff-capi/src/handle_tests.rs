@@ -25,7 +25,8 @@
 use std::ffi::{CStr, CString};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 
 use tiff_core::error::{DiagArg, Diagnostic, TiffError, TiffResult};
 use tiff_core::tags::{TiffDataType, TIFFTAG_EXIFIFD};
@@ -44,7 +45,7 @@ struct CapturedDiag {
     extr_stop: c_int,
 }
 
-static mut TEST_CAPTURE: *mut CapturedDiag = null_mut();
+static CAPTURE_STATE: Mutex<Option<(ThreadId, usize)>> = Mutex::new(None);
 
 unsafe extern "C" fn capture_extr_handler(
     _tif: *mut TiffHandle,
@@ -87,13 +88,16 @@ unsafe extern "C" fn capture_global_handler(
     unsafe extern "C" {
         fn vsnprintf(s: *mut c_char, n: usize, format: *const c_char, arg: *mut c_void) -> c_int;
     }
-    // SAFETY: Serialized via `DIAG_HANDLER_TEST_LOCK`; `TEST_CAPTURE` points to live `CapturedDiag`.
+    // SAFETY: Serialized via `DIAG_HANDLER_TEST_LOCK` and `CAPTURE_STATE` on the owning thread.
     unsafe {
-        let cap_ptr = TEST_CAPTURE;
-        if cap_ptr.is_null() {
+        let cap_guard = CAPTURE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((tid, cap_addr)) = *cap_guard else {
+            return;
+        };
+        if tid != std::thread::current().id() || cap_addr == 0 {
             return;
         }
-        let state = &mut *cap_ptr;
+        let state = &mut *(cap_addr as *mut CapturedDiag);
         state.global_calls += 1;
         let mut buf = [0_u8; 512];
         let _ = vsnprintf(buf.as_mut_ptr() as *mut c_char, buf.len(), fmt, ap);
@@ -413,7 +417,15 @@ fn test_client_io_ops_and_tiff_handle_slots() {
 
 #[test]
 fn test_capi_diagnostic_dispatch_all_arg_shapes_and_ffi_guards() {
-    let _lock = DIAG_HANDLER_TEST_LOCK.lock().unwrap();
+    let _lock = DIAG_HANDLER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct CaptureResetGuard;
+    impl Drop for CaptureResetGuard {
+        fn drop(&mut self) {
+            *CAPTURE_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
     let mut cap = CapturedDiag::default();
     let tif_slot = Arc::new(AtomicUsize::new(0));
     let cd_slot = Arc::new(AtomicUsize::new(0));
@@ -439,7 +451,9 @@ fn test_capi_diagnostic_dispatch_all_arg_shapes_and_ffi_guards() {
     unsafe {
         let prev_err = crate::error_ffi::TIFFSetErrorHandler(Some(capture_global_handler));
         let prev_warn = crate::error_ffi::TIFFSetWarningHandler(Some(capture_global_handler));
-        TEST_CAPTURE = &raw mut cap;
+        *CAPTURE_STATE.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((std::thread::current().id(), &raw mut cap as usize));
+        let _cap_guard = CaptureResetGuard;
         (*handle).bind_self_ptr(handle);
 
         // ExtR stop == 0 falls through to global; ExtR stop == 1 suppresses global.
@@ -526,7 +540,7 @@ fn test_capi_diagnostic_dispatch_all_arg_shapes_and_ffi_guards() {
         emit_diagnostic_for_handle(handle, &prev_err_fallback);
 
         drop(Box::from_raw(handle));
-        TEST_CAPTURE = null_mut();
+        drop(_cap_guard);
         let _ = crate::error_ffi::TIFFSetErrorHandler(prev_err);
         let _ = crate::error_ffi::TIFFSetWarningHandler(prev_warn);
     }

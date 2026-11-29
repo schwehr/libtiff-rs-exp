@@ -42,6 +42,7 @@ use crate::handle::{
     CapiDiagnosticHandler, ClientProcs, HandleOpenOpts, RgbaGetRoutine, TiffHandle,
     TileContigRoutine, TileSeparateRoutine,
 };
+use crate::DIAG_HANDLER_TEST_LOCK;
 
 use super::*;
 
@@ -385,6 +386,9 @@ fn make_corrupt_tile_tiff() -> Vec<u8> {
 
 #[test]
 fn test_rgba_image_ok_and_emsg_truncation() {
+    let _dg = DIAG_HANDLER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut emsg = [0 as c_char; 1024];
 
     // SAFETY: Tests null pointer guards, closed handles, and stack `emsg[1024]`.
@@ -449,6 +453,9 @@ fn test_rgba_image_ok_and_emsg_truncation() {
 
 #[test]
 fn test_begin_populates_all_fields_and_side_tables() {
+    let _dg = DIAG_HANDLER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut emsg = [0 as c_char; 1024];
 
     // 1. Bilevel 1-bit MINISWHITE -> BWmap + Map
@@ -810,6 +817,9 @@ fn test_begin_populates_all_fields_and_side_tables() {
 
 #[test]
 fn test_get_mutations_orientations_and_closed_handle_safety() {
+    let _dg = DIAG_HANDLER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut emsg = [0 as c_char; 1024];
     let bytes = make_rgb_4x3_tiff(tags::ORIENTATION_TOPLEFT);
     let mut handle = TestHandle::open_bytes(bytes);
@@ -897,6 +907,9 @@ fn test_get_mutations_orientations_and_closed_handle_safety() {
 
 #[test]
 fn test_custom_get_override_and_custom_put_chaining() {
+    let _dg = DIAG_HANDLER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     struct HookCtx {
         orig_get: RgbaGetRoutine,
         orig_put_contig: TileContigRoutine,
@@ -1119,6 +1132,9 @@ fn test_custom_get_override_and_custom_put_chaining() {
 
 #[test]
 fn test_read_rgba_image_oriented_strip_and_tile_ext() {
+    let _dg = DIAG_HANDLER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     // 1. TIFFReadRGBAImage & TIFFReadRGBAImageOriented
     let rgb_bytes = make_rgb_4x3_tiff(tags::ORIENTATION_TOPLEFT);
     let h_img = TestHandle::open_bytes(rgb_bytes);
@@ -1348,6 +1364,9 @@ fn test_read_rgba_image_oriented_strip_and_tile_ext() {
 
 #[test]
 fn test_reentrant_hooks_fallback_put_variants_and_null_guards() {
+    let _dg = DIAG_HANDLER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut emsg = [0 as c_char; 1024];
 
     // 1. Separate RGBA (4 planes with alpha) + custom put.separate + re-entrant End inside put!

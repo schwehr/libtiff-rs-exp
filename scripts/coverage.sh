@@ -96,8 +96,8 @@ if [ "$RUN_CAPI_COV" = "1" ]; then
     COV_DIST="$COV_DIR/dist"
     echo "=== Building instrumented libtiff.so.6 and libtiffxx.so.6 ==="
     DIST_DIR="$COV_DIST" \
-    ALLOW_UNDEFINED_VERSION="${ALLOW_UNDEFINED_VERSION:-1}" \
-    LINK_CODECS="${LINK_CODECS:-0}" \
+    ALLOW_UNDEFINED_VERSION="${ALLOW_UNDEFINED_VERSION:-0}" \
+    LINK_CODECS="${LINK_CODECS:-1}" \
         "$ROOT/scripts/build_release_libs.sh" debug
 
     EXTRA_OBJECTS+=("$COV_DIST/lib/libtiff.so.6.3.0" "$COV_DIST/lib/libtiffxx.so.6.3.0")

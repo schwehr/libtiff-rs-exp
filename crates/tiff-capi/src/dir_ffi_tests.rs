@@ -280,6 +280,9 @@ fn test_multi_dir_navigation_checkpoint_rewrite_and_unlink() {
 
 #[test]
 fn test_custom_exif_gps_and_deferred_striles() {
+    let _dg = DIAG_HANDLER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let buf = Arc::new(Mutex::new(Vec::new()));
     let tif = open_shared_handle(Arc::clone(&buf), "w");
 

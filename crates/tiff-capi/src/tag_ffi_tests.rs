@@ -28,7 +28,7 @@ use super::*;
 use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use tiff_codecs::pipeline::TiffPipeline;
 use tiff_core::error::TiffResult;
@@ -61,7 +61,6 @@ use tiff_core::tags::{
 };
 use tiff_io::stream::{MemoryIo, TiffIo};
 
-use crate::error_ffi::TIFFSetErrorHandlerExt;
 use crate::handle::{
     make_c_doc_tag_extender, ClientProcs, HandleOpenOpts, CTiffFieldInfo, CTiffTagMethods,
 };
@@ -88,19 +87,8 @@ unsafe extern "C" {
     fn fclose(stream: *mut c_void) -> c_int;
 }
 
-static EXTENDER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-static DIAG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-fn extender_lock() -> std::sync::MutexGuard<'static, ()> {
-    EXTENDER_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
-
-fn diag_lock() -> std::sync::MutexGuard<'static, ()> {
-    DIAG_LOCK
-        .get_or_init(|| Mutex::new(()))
+fn diag_handler_lock() -> std::sync::MutexGuard<'static, ()> {
+    crate::DIAG_HANDLER_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner())
 }
@@ -280,6 +268,7 @@ fn build_written_tiff(tiled: bool, with_unknown_tags: bool, num_strips: u32) -> 
 
 #[test]
 fn test_null_guards_and_empty_handle() {
+    let _dg = diag_handler_lock();
     let empty = HandleBox::empty();
     let ep = empty.as_ptr();
 
@@ -407,6 +396,7 @@ fn test_null_guards_and_empty_handle() {
 
 #[test]
 fn test_scalar_tags_c_variadic_promotions_and_custom_scalars() {
+    let _dg = diag_handler_lock();
     let h = HandleBox::open_write("w");
     let tif = h.as_ptr();
 
@@ -590,6 +580,7 @@ fn test_scalar_tags_c_variadic_promotions_and_custom_scalars() {
 
 #[test]
 fn test_multi_arg_and_special_tags() {
+    let _dg = diag_handler_lock();
     let h = HandleBox::open_write("w");
     let tif = h.as_ptr();
 
@@ -830,7 +821,7 @@ fn test_multi_arg_and_special_tags() {
 
 #[test]
 fn test_custom_merge_extender_and_field_accessors() {
-    let _guard = extender_lock();
+    let _guard = diag_handler_lock();
 
     static EXTENDER_CALLED: AtomicBool = AtomicBool::new(false);
     static EXTENDER_MERGE_RC: AtomicBool = AtomicBool::new(false);
@@ -1038,11 +1029,8 @@ fn test_custom_merge_extender_and_field_accessors() {
         assert_eq!(TIFFFieldSetGetCountSize(f_c32), 4);
         assert_eq!(TIFFFieldSetGetSize(f_tf), 0);
 
-        {
-            let _dlock = diag_lock();
-            assert!(TIFFFieldWithTag(tif, 65999).is_null());
-            assert!(TIFFFieldWithName(tif, c_str_lit("NoSuchTagXYZ").as_ptr()).is_null());
-        }
+        assert!(TIFFFieldWithTag(tif, 65999).is_null());
+        assert!(TIFFFieldWithName(tif, c_str_lit("NoSuchTagXYZ").as_ptr()).is_null());
 
         for dt in 1..=18_i32 {
             if matches!(dt, 14 | 15) {
@@ -1066,6 +1054,7 @@ fn test_custom_merge_extender_and_field_accessors() {
 
 #[test]
 fn test_tag_methods_chaining_and_printdir() {
+    let _dg = diag_handler_lock();
     static HOOK_CALLED: AtomicUsize = AtomicUsize::new(0);
     static PRINT_HOOK_CALLED: AtomicBool = AtomicBool::new(false);
     static SAVED_VSET: OnceLock<VGetSetFn> = OnceLock::new();
@@ -1147,6 +1136,7 @@ fn test_tag_methods_chaining_and_printdir() {
 
 #[test]
 fn test_lazy_striles_anonymous_tags_and_rewrite_field() {
+    let _dg = diag_handler_lock();
     let striped_bytes = build_written_tiff(false, true, 3);
     for mode in ["rD", "rO"] {
         let h = HandleBox::open_mem(striped_bytes.clone(), mode);
@@ -1307,14 +1297,11 @@ fn test_lazy_striles_anonymous_tags_and_rewrite_field() {
     assert!(raw_ptr_to_tag_value(TiffDataType::Float, 1, f.as_mut_ptr().cast()).is_some());
     assert!(raw_ptr_to_tag_value(TiffDataType::Double, 1, d.as_mut_ptr().cast()).is_some());
     assert!(raw_ptr_to_tag_value(TiffDataType::Notype, 0, null()).is_none());
-    // SAFETY: Clears any process-wide extended error handler installed during test runs.
-    unsafe {
-        let _ = TIFFSetErrorHandlerExt(None);
-    }
 }
 
 #[test]
 fn test_codec_pseudo_tags() {
+    let _dg = diag_handler_lock();
     let hj = HandleBox::open_write("w");
     let tj = hj.as_ptr();
     // SAFETY: `tj` is a valid live writable handle with stack out-pointers.
@@ -1466,9 +1453,9 @@ fn test_codec_pseudo_tags() {
 
 #[test]
 fn test_additional_edge_cases_and_gps_fields() {
+    let _dg = diag_handler_lock();
     // 1. Extender failure inside active extender callback.
     {
-        let _guard = extender_lock();
         unsafe extern "C" fn failing_extender(tif: *mut TiffHandle) {
             let empty_name = c_str_lit("");
             let bad_fi = CTiffFieldInfo {
@@ -1675,13 +1662,13 @@ fn test_additional_edge_cases_and_gps_fields() {
 
 #[test]
 fn test_stage6b_remaining_branch_coverage() {
+    let _dg = diag_handler_lock();
     // 1. `field_count_to_c` Spp and Variable32 variants.
     assert_eq!(field_count_to_c(FieldCount::Spp), -2);
     assert_eq!(field_count_to_c(FieldCount::Variable32), -3);
 
     // 2. `TIFFMergeFieldInfo` descriptor validation errors inside & outside extender hook.
     {
-        let _guard = extender_lock();
         unsafe extern "C" fn bad_desc_extender(tif: *mut TiffHandle) {
             let nm = c_str_lit("BadReadCount");
             let bad_fi = CTiffFieldInfo {

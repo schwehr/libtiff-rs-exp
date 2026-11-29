@@ -374,10 +374,10 @@ fn release_tracked_all(tracker: &mut AllocTracker, bufs: Vec<Vec<u8>>) {
 fn emit_chunk_warning(pipe: &TiffPipeline, label: &str, chunk_idx: u32, err: &TiffError) {
     pipe.doc().diagnostic_handler().emit(&Diagnostic::warning(
         "TIFFRGBAImageGet",
-        "Failed to read {} {}: {}",
+        "Failed to read %s %u: %s",
         vec![
             DiagArg::Str(label.to_string()),
-            DiagArg::Str(chunk_idx.to_string()),
+            DiagArg::U32(chunk_idx),
             DiagArg::Str(err.to_string()),
         ],
     ));
