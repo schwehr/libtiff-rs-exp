@@ -297,23 +297,325 @@ void TIFFWarningExtR(TIFF *tif, const char *module, const char *fmt, ...) {
     va_end(ap);
 }
 
-/* Temporary Wave 6A defaults; Stage 6 Wave 6B replaces via variadic GetField/SetField/PrintDir. */
+#include <string.h>
+
+typedef struct {
+    int kind;
+    uint32_t expected_count;
+    int elem_kind;
+} LibtiffRsFieldPlan;
+
+typedef struct {
+    int kind;
+    int elem_kind;
+    uint32_t count;
+    uint64_t u64_val;
+    int64_t i64_val;
+    double f64_val;
+    uint16_t pair[2];
+    const void *p0;
+    const void *p1;
+    const void *p2;
+} LibtiffRsArgValue;
+
+enum {
+    LRS_ARG_U8 = 1,
+    LRS_ARG_I8,
+    LRS_ARG_U16,
+    LRS_ARG_I16,
+    LRS_ARG_U32,
+    LRS_ARG_I32,
+    LRS_ARG_U64,
+    LRS_ARG_I64,
+    LRS_ARG_FLOAT,
+    LRS_ARG_DOUBLE,
+    LRS_ARG_ASCII,
+    LRS_ARG_U16_PAIR,
+    LRS_ARG_COLORMAP,
+    LRS_ARG_TRANSFERFUNC,
+    LRS_ARG_INKNAMES,
+    LRS_ARG_C0_ARRAY,
+    LRS_ARG_C16_ARRAY,
+    LRS_ARG_C32_ARRAY,
+    LRS_ARG_STRILE_ARRAY,
+    LRS_ARG_PERSAMPLE,
+    LRS_ARG_SAMPLE_EXTREME_SCALAR,
+    LRS_ARG_SAMPLE_EXTREME_ARRAY,
+    LRS_ARG_MATTEING,
+    LRS_ARG_DATATYPE
+};
+
+extern TIFFTagMethods *TIFFAccessTagMethods(TIFF *tif);
+
+extern int libtiff_rs_plan_set_field(TIFF *tif, uint32_t tag, LibtiffRsFieldPlan *out_plan);
+extern int libtiff_rs_exec_set_field(TIFF *tif, uint32_t tag, const LibtiffRsArgValue *arg);
+extern int libtiff_rs_exec_get_field(TIFF *tif, uint32_t tag, int defaulted,
+                                     LibtiffRsArgValue *out_res);
+extern int libtiff_rs_format_printdir(TIFF *tif, long flags, char **out_ptr, size_t *out_len);
+extern void libtiff_rs_free_printdir_buf(char *ptr, size_t len);
+
+static int libtiff_rs_vgetfield_impl(TIFF *tif, uint32_t tag, va_list ap, int defaulted) {
+    LibtiffRsArgValue res;
+    if (tif == NULL || !libtiff_rs_exec_get_field(tif, tag, defaulted, &res)) {
+        return 0;
+    }
+
+    switch (res.kind) {
+        case LRS_ARG_U8:
+            *va_arg(ap, uint8_t *) = (uint8_t)res.u64_val;
+            return 1;
+        case LRS_ARG_U16:
+        case LRS_ARG_MATTEING:
+        case LRS_ARG_DATATYPE:
+            *va_arg(ap, uint16_t *) = (uint16_t)res.u64_val;
+            return 1;
+        case LRS_ARG_U32:
+            *va_arg(ap, uint32_t *) = (uint32_t)res.u64_val;
+            return 1;
+        case LRS_ARG_U64:
+            *va_arg(ap, uint64_t *) = res.u64_val;
+            return 1;
+        case LRS_ARG_I8:
+            *va_arg(ap, int8_t *) = (int8_t)res.i64_val;
+            return 1;
+        case LRS_ARG_I16:
+            *va_arg(ap, int16_t *) = (int16_t)res.i64_val;
+            return 1;
+        case LRS_ARG_I32:
+        case LRS_ARG_PERSAMPLE:
+            *va_arg(ap, int *) = (int)res.i64_val;
+            return 1;
+        case LRS_ARG_I64:
+            *va_arg(ap, int64_t *) = res.i64_val;
+            return 1;
+        case LRS_ARG_FLOAT:
+            *va_arg(ap, float *) = (float)res.f64_val;
+            return 1;
+        case LRS_ARG_DOUBLE:
+        case LRS_ARG_SAMPLE_EXTREME_SCALAR:
+            *va_arg(ap, double *) = res.f64_val;
+            return 1;
+        case LRS_ARG_ASCII:
+        case LRS_ARG_INKNAMES:
+            *va_arg(ap, const char **) = (const char *)res.p0;
+            return 1;
+        case LRS_ARG_U16_PAIR:
+            *va_arg(ap, uint16_t *) = res.pair[0];
+            *va_arg(ap, uint16_t *) = res.pair[1];
+            return 1;
+        case LRS_ARG_COLORMAP:
+            *va_arg(ap, const uint16_t **) = (const uint16_t *)res.p0;
+            *va_arg(ap, const uint16_t **) = (const uint16_t *)res.p1;
+            *va_arg(ap, const uint16_t **) = (const uint16_t *)res.p2;
+            return 1;
+        case LRS_ARG_TRANSFERFUNC:
+            *va_arg(ap, const uint16_t **) = (const uint16_t *)res.p0;
+            if (!defaulted || res.elem_kind == 3) {
+                *va_arg(ap, const uint16_t **) = (const uint16_t *)res.p1;
+                *va_arg(ap, const uint16_t **) = (const uint16_t *)res.p2;
+            }
+            return 1;
+        case LRS_ARG_C0_ARRAY:
+            memcpy(va_arg(ap, void *), &res.p0, sizeof(res.p0));
+            return 1;
+        case LRS_ARG_C16_ARRAY:
+            *va_arg(ap, uint16_t *) = (uint16_t)res.count;
+            memcpy(va_arg(ap, void *), &res.p0, sizeof(res.p0));
+            return 1;
+        case LRS_ARG_C32_ARRAY:
+            *va_arg(ap, uint32_t *) = res.count;
+            memcpy(va_arg(ap, void *), &res.p0, sizeof(res.p0));
+            return 1;
+        case LRS_ARG_STRILE_ARRAY:
+            *va_arg(ap, const uint64_t **) = (const uint64_t *)res.p0;
+            return 1;
+        case LRS_ARG_SAMPLE_EXTREME_ARRAY:
+            *va_arg(ap, const double **) = (const double *)res.p0;
+            return 1;
+        default:
+            return 0;
+    }
+}
+
 int libtiff_rs_default_vsetfield(TIFF *tif, uint32_t tag, va_list ap) {
-    (void)tif;
-    (void)tag;
-    (void)ap;
-    return 0;
+    LibtiffRsFieldPlan plan;
+    if (tif == NULL || !libtiff_rs_plan_set_field(tif, tag, &plan)) {
+        return 0;
+    }
+
+    LibtiffRsArgValue arg;
+    memset(&arg, 0, sizeof(arg));
+    arg.kind = plan.kind;
+    arg.elem_kind = plan.elem_kind;
+    arg.count = plan.expected_count;
+
+    switch (plan.kind) {
+        case LRS_ARG_U8:
+            arg.u64_val = (uint64_t)(uint8_t)va_arg(ap, int);
+            break;
+        case LRS_ARG_U16:
+        case LRS_ARG_MATTEING:
+        case LRS_ARG_DATATYPE:
+            arg.u64_val = (uint64_t)(uint16_t)va_arg(ap, int);
+            break;
+        case LRS_ARG_U32:
+            arg.u64_val = (uint64_t)va_arg(ap, uint32_t);
+            break;
+        case LRS_ARG_U64:
+            arg.u64_val = va_arg(ap, uint64_t);
+            break;
+        case LRS_ARG_I8:
+            arg.i64_val = (int64_t)(int8_t)va_arg(ap, int);
+            break;
+        case LRS_ARG_I16:
+            arg.i64_val = (int64_t)(int16_t)va_arg(ap, int);
+            break;
+        case LRS_ARG_I32:
+        case LRS_ARG_PERSAMPLE:
+            arg.i64_val = (int64_t)va_arg(ap, int);
+            break;
+        case LRS_ARG_I64:
+            arg.i64_val = va_arg(ap, int64_t);
+            break;
+        case LRS_ARG_FLOAT:
+        case LRS_ARG_DOUBLE:
+        case LRS_ARG_SAMPLE_EXTREME_SCALAR:
+            arg.f64_val = va_arg(ap, double);
+            break;
+        case LRS_ARG_ASCII:
+            arg.p0 = va_arg(ap, const char *);
+            break;
+        case LRS_ARG_U16_PAIR:
+            arg.pair[0] = (uint16_t)va_arg(ap, int);
+            arg.pair[1] = (uint16_t)va_arg(ap, int);
+            break;
+        case LRS_ARG_COLORMAP:
+            arg.p0 = va_arg(ap, const uint16_t *);
+            arg.p1 = va_arg(ap, const uint16_t *);
+            arg.p2 = va_arg(ap, const uint16_t *);
+            break;
+        case LRS_ARG_TRANSFERFUNC:
+            arg.p0 = va_arg(ap, const uint16_t *);
+            if (plan.elem_kind == 3) {
+                arg.p1 = va_arg(ap, const uint16_t *);
+                arg.p2 = va_arg(ap, const uint16_t *);
+            }
+            break;
+        case LRS_ARG_INKNAMES:
+            arg.count = (uint32_t)(uint16_t)va_arg(ap, int);
+            arg.p0 = va_arg(ap, const char *);
+            break;
+        case LRS_ARG_C0_ARRAY:
+        case LRS_ARG_SAMPLE_EXTREME_ARRAY:
+            arg.p0 = va_arg(ap, const void *);
+            break;
+        case LRS_ARG_C16_ARRAY:
+            arg.count = (uint32_t)(uint16_t)va_arg(ap, int);
+            arg.p0 = va_arg(ap, const void *);
+            break;
+        case LRS_ARG_C32_ARRAY:
+            arg.count = va_arg(ap, uint32_t);
+            arg.p0 = va_arg(ap, const void *);
+            break;
+        default:
+            return 0;
+    }
+
+    return libtiff_rs_exec_set_field(tif, tag, &arg);
 }
 
 int libtiff_rs_default_vgetfield(TIFF *tif, uint32_t tag, va_list ap) {
-    (void)tif;
-    (void)tag;
-    (void)ap;
-    return 0;
+    return libtiff_rs_vgetfield_impl(tif, tag, ap, 0);
 }
 
 void libtiff_rs_default_printdir(TIFF *tif, FILE *fd, long flags) {
-    (void)tif;
-    (void)fd;
-    (void)flags;
+    if (tif == NULL || fd == NULL) {
+        return;
+    }
+    char *buf = NULL;
+    size_t len = 0;
+    if (!libtiff_rs_format_printdir(tif, flags, &buf, &len) || buf == NULL) {
+        return;
+    }
+    if (len > 0) {
+        (void)fwrite(buf, 1, len, fd);
+    }
+    libtiff_rs_free_printdir_buf(buf, len);
+}
+
+__attribute__((visibility("default")))
+int TIFFVSetField(TIFF *tif, uint32_t tag, va_list ap) {
+    if (tif == NULL) {
+        return 0;
+    }
+    TIFFTagMethods *tm = TIFFAccessTagMethods(tif);
+    if (tm == NULL || tm->vsetfield == NULL) {
+        return 0;
+    }
+    return (*tm->vsetfield)(tif, tag, ap);
+}
+
+__attribute__((visibility("default")))
+int TIFFSetField(TIFF *tif, uint32_t tag, ...) {
+    va_list ap;
+    va_start(ap, tag);
+    int status = TIFFVSetField(tif, tag, ap);
+    va_end(ap);
+    return status;
+}
+
+__attribute__((visibility("default")))
+int TIFFVGetField(TIFF *tif, uint32_t tag, va_list ap) {
+    if (tif == NULL) {
+        return 0;
+    }
+    TIFFTagMethods *tm = TIFFAccessTagMethods(tif);
+    if (tm == NULL || tm->vgetfield == NULL) {
+        return 0;
+    }
+    return (*tm->vgetfield)(tif, tag, ap);
+}
+
+__attribute__((visibility("default")))
+int TIFFGetField(TIFF *tif, uint32_t tag, ...) {
+    va_list ap;
+    va_start(ap, tag);
+    int status = TIFFVGetField(tif, tag, ap);
+    va_end(ap);
+    return status;
+}
+
+__attribute__((visibility("default")))
+int TIFFVGetFieldDefaulted(TIFF *tif, uint32_t tag, va_list ap) {
+    if (tif == NULL) {
+        return 0;
+    }
+    va_list ap_copy;
+    va_copy(ap_copy, ap);
+    int ok = TIFFVGetField(tif, tag, ap_copy);
+    va_end(ap_copy);
+    if (ok) {
+        return 1;
+    }
+    return libtiff_rs_vgetfield_impl(tif, tag, ap, 1);
+}
+
+__attribute__((visibility("default")))
+int TIFFGetFieldDefaulted(TIFF *tif, uint32_t tag, ...) {
+    va_list ap;
+    va_start(ap, tag);
+    int status = TIFFVGetFieldDefaulted(tif, tag, ap);
+    va_end(ap);
+    return status;
+}
+
+__attribute__((visibility("default")))
+void TIFFPrintDirectory(TIFF *tif, FILE *fd, long flags) {
+    if (tif == NULL) {
+        return;
+    }
+    TIFFTagMethods *tm = TIFFAccessTagMethods(tif);
+    if (tm != NULL && tm->printdir != NULL) {
+        (*tm->printdir)(tif, fd, flags);
+    }
 }
