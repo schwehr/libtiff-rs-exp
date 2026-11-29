@@ -26,11 +26,13 @@
 
 pub mod ccitt;
 pub mod codec;
+pub mod deflate;
 pub mod dump;
 pub mod jbig_codec;
 pub mod jpeg_codec;
 pub mod lerc_codec;
 pub mod logluv;
+pub mod lzma_codec;
 pub mod lzw;
 pub mod next;
 pub mod ojpeg_codec;
@@ -42,6 +44,7 @@ pub mod registry;
 pub mod thunderscan;
 pub mod webp_codec;
 pub mod zlib_raw;
+pub mod zstd_codec;
 
 pub use codec::{
     ChunkInfo, CodecHooksAdapter, CompressionBombGuard, CompressionCodec, UserChunkLayout,
