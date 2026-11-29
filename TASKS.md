@@ -42,11 +42,11 @@
 - [x] Pass Stage 4 4-model code review and close all findings in `BUGS.md`
 
 ## Stage 5: `tiff-rgba` (`#![forbid(unsafe_code)]`) & `tiff-rust` (`#![forbid(unsafe_code)]`)
-- [ ] Implement full `tiff-rgba` pipeline (all photometrics, bit depths, planar configs, all 8 orientations, associated/unassociated alpha, YCbCr/CIELab/LogLuv, custom `put` hook adapter)
-- [ ] Implement safe idiomatic `tiff-rust` public API + doc tests
-- [ ] Verify differential pixel-exact RGBA tests vs system `libtiff.so.6`
-- [ ] Pass `cargo test --workspace`, `./scripts/check_hygiene.sh`, and >= 98% coverage across Stage 1–5 crates
-- [ ] Pass Stage 5 4-model code review and close all findings in `BUGS.md`
+- [x] Implement full `tiff-rgba` pipeline (all photometrics, bit depths, planar configs, all 8 orientations, associated/unassociated alpha, YCbCr/CIELab/LogLuv, custom `put` hook adapter)
+- [x] Implement safe idiomatic `tiff-rust` public API + doc tests
+- [x] Verify differential pixel-exact RGBA tests vs system `libtiff.so.6`
+- [x] Pass `cargo test --workspace`, `./scripts/check_hygiene.sh`, and >= 98% coverage across Stage 1–5 crates
+- [x] Pass Stage 5 4-model code review and close all findings in `BUGS.md`
 
 ## Stage 6: `tiff-capi` & `libtiffxx`
 - [ ] Implement `c_shim/variadic_shim.c` (real `va_copy`, `TIFFAccessTagMethods` chaining, `fmt`-preserving error/warning emission) and Rust `tag_ffi`, `error_ffi`, `options_ffi`, `alloc_ffi` (`libc` malloc/calloc/realloc/free)
