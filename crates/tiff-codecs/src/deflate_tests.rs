@@ -41,7 +41,9 @@ use tiff_core::tags::{
 use tiff_io::codec_hooks::{CodecDirSnapshot, CodecFieldVal, NoopCodecIoContext};
 use tiff_io::{FileIo, NoopDiagnosticHandler, TagValue};
 
-use super::{non_null_handle, DeflateCodec, DeflateSubCodec, LibdeflateCompressorGuard};
+use super::{
+    encode_to_spare, non_null_handle, DeflateCodec, DeflateSubCodec, LibdeflateCompressorGuard,
+};
 use crate::codec::{ChunkInfo, CompressionBombGuard, CompressionCodec};
 use crate::pipeline::TiffPipeline;
 use crate::registry::CodecRegistry;
@@ -152,9 +154,13 @@ fn scheme_identity_clone_debug_cleanup() {
     assert_eq!(boxed.scheme(), COMPRESSION_ADOBE_DEFLATE);
 
     let dir = dir_snapshot(PREDICTOR_NONE, SAMPLEFORMAT_UINT, 8);
+    assert_eq!(cloned.max_compression_ratio(&dir), 1032);
+    assert_eq!(cloned.vget_field(TIFFTAG_PREDICTOR), None);
     cloned.setup_encode(&dir).unwrap();
+    assert_eq!(cloned.vget_field(TIFFTAG_PREDICTOR), None);
     let mut io = NoopCodecIoContext::default();
     cloned.setup_decode(&dir, &mut io).unwrap();
+    assert_eq!(cloned.vget_field(TIFFTAG_PREDICTOR), None);
     cloned.pre_encode(0, &dir).unwrap();
     cloned.pre_decode(0, &dir).unwrap();
     let mut tmp = Vec::new();
@@ -163,7 +169,15 @@ fn scheme_identity_clone_debug_cleanup() {
         .encode_chunk(b"hello", &mut tmp, &chunk_info(5), &mut tracker)
         .unwrap();
     assert!(format!("{cloned:?}").contains("has_libdeflate_enc: true"));
+    cloned
+        .vset_field(TIFFTAG_PREDICTOR, CodecFieldVal::U16(PREDICTOR_HORIZONTAL))
+        .unwrap();
+    assert_eq!(
+        cloned.vget_field(TIFFTAG_PREDICTOR),
+        Some(CodecFieldVal::U16(PREDICTOR_HORIZONTAL))
+    );
     cloned.cleanup();
+    assert_eq!(cloned.vget_field(TIFFTAG_PREDICTOR), None);
     assert!(format!("{cloned:?}").contains("has_libdeflate_enc: false"));
     assert!(cloned
         .setup_encode(&dir_snapshot(99, SAMPLEFORMAT_UINT, 8))
@@ -325,6 +339,31 @@ fn roundtrip_levels_subcodecs_and_reuse() {
     enc_codec.setup_encode(&dir).unwrap();
     dec_codec.setup_decode(&dir, &mut io).unwrap();
 
+    // Quality mapping parity (`tif_zip.c:436-440`): -1 -> 7, 1..=5 -> q, 6..=9 -> q + 1, 10..=12 -> q.
+    assert_eq!(DeflateCodec::effective_libdeflate_level(-1), 7);
+    assert_eq!(DeflateCodec::effective_libdeflate_level(1), 1);
+    assert_eq!(DeflateCodec::effective_libdeflate_level(5), 5);
+    assert_eq!(DeflateCodec::effective_libdeflate_level(6), 7);
+    assert_eq!(DeflateCodec::effective_libdeflate_level(9), 10);
+    assert_eq!(DeflateCodec::effective_libdeflate_level(12), 12);
+
+    // `zipquality == 0` under default Libdeflate subcodec routes encoding to zlib level 0 (stored blocks).
+    enc_codec
+        .vset_field(TIFFTAG_ZIPQUALITY, CodecFieldVal::I32(0))
+        .unwrap();
+    enc_codec
+        .vset_field(
+            TIFFTAG_DEFLATE_SUBCODEC,
+            CodecFieldVal::I32(DEFLATE_SUBCODEC_LIBDEFLATE),
+        )
+        .unwrap();
+    let mut q0_bytes = Vec::new();
+    enc_codec
+        .encode_chunk(b"ABCDEF", &mut q0_bytes, &chunk_info(6), &mut tracker)
+        .unwrap();
+    assert_eq!(&q0_bytes[..3], &[0x78, 0x01, 0x01]);
+    assert_eq!(enc_codec.subcodec(), DeflateSubCodec::Libdeflate);
+
     for &level in &[-1i32, 0, 1, 6, 9, 12] {
         enc_codec
             .vset_field(TIFFTAG_ZIPQUALITY, CodecFieldVal::I32(level))
@@ -406,7 +445,7 @@ fn roundtrip_levels_subcodecs_and_reuse() {
 }
 
 #[test]
-fn multi_member_fallback_and_error_paths() {
+fn trailing_bytes_overlong_strip_and_error_paths() {
     let mut enc = DeflateCodec::legacy_deflate();
     let mut dec = DeflateCodec::legacy_deflate();
     let mut tracker = tracker_unlimited();
@@ -420,40 +459,52 @@ fn multi_member_fallback_and_error_paths() {
     enc.encode_chunk(part2, &mut c2, &chunk_info(part2.len()), &mut tracker)
         .unwrap();
 
+    // Stops cleanly after the first complete zlib stream and ignores trailing members or garbage (`tif_zip.c`).
     let mut combined = Vec::new();
     combined.extend_from_slice(&c1);
     combined.extend_from_slice(&c2);
     let expected = [part1.as_slice(), part2.as_slice()].concat();
-    let mut out = vec![0u8; expected.len()];
-    let n = dec
-        .decode_chunk(&combined, &mut out, &chunk_info(expected.len()), &mut tracker)
-        .unwrap();
-    assert_eq!(n, expected.len());
-    assert_eq!(out, expected);
-
-    // Trailing corrupt garbage after first valid member falls back and errors cleanly.
     let mut bad_tail = c1.clone();
     bad_tail.extend_from_slice(&[0xff, 0x00, 0x11, 0x22]);
-    let mut out_bad_tail = vec![0u8; expected.len()];
-    assert!(dec
-        .decode_chunk(
-            &bad_tail,
-            &mut out_bad_tail,
-            &chunk_info(expected.len()),
-            &mut tracker
-        )
-        .is_err());
 
-    // Insufficient output buffer triggers LIBDEFLATE_INSUFFICIENT_SPACE error.
-    let small_len = part1.len() - 5;
-    let mut small = vec![0u8; small_len];
-    let err_small = dec
-        .decode_chunk(&c1, &mut small, &chunk_info(small_len), &mut tracker)
-        .unwrap_err();
-    assert!(matches!(err_small, TiffError::Codec { .. }));
-    assert!(dec
-        .decode_chunk(&c1, &mut small, &chunk_info(part1.len()), &mut tracker)
-        .is_err());
+    for sub in [DEFLATE_SUBCODEC_LIBDEFLATE, DEFLATE_SUBCODEC_ZLIB] {
+        dec.vset_field(TIFFTAG_DEFLATE_SUBCODEC, CodecFieldVal::I32(sub))
+            .unwrap();
+
+        let mut out = vec![0u8; expected.len()];
+        let n = dec
+            .decode_chunk(&combined, &mut out, &chunk_info(part1.len()), &mut tracker)
+            .unwrap();
+        assert_eq!(n, part1.len());
+        assert_eq!(&out[..n], part1);
+
+        let mut out_bad_tail = vec![0u8; expected.len()];
+        let n_tail = dec
+            .decode_chunk(&bad_tail, &mut out_bad_tail, &chunk_info(part1.len()), &mut tracker)
+            .unwrap();
+        assert_eq!(n_tail, part1.len());
+        assert_eq!(&out_bad_tail[..n_tail], part1);
+
+        // Stream longer than strip fills `out` cleanly via prefix extraction without erroring.
+        let small_len = part1.len() - 5;
+        let mut small = vec![0u8; small_len];
+        let n_overlong = dec
+            .decode_chunk(&c1, &mut small, &chunk_info(small_len), &mut tracker)
+            .unwrap();
+        assert_eq!(n_overlong, small_len);
+        assert_eq!(&small[..], &part1[..small_len]);
+
+        // Caller buffer smaller than `expected_decoded_bytes` still fails capacity check.
+        assert!(dec
+            .decode_chunk(&c1, &mut small, &chunk_info(part1.len()), &mut tracker)
+            .is_err());
+
+        // Genuine truncated stream still fails closed.
+        let mut trunc_out = vec![0u8; part1.len()];
+        assert!(dec
+            .decode_chunk(&c1[..c1.len() - 4], &mut trunc_out, &chunk_info(part1.len()), &mut tracker)
+            .is_err());
+    }
 
     // Empty input edge cases for both subcodecs.
     for sub in [DEFLATE_SUBCODEC_LIBDEFLATE, DEFLATE_SUBCODEC_ZLIB] {
@@ -517,7 +568,7 @@ fn multi_member_fallback_and_error_paths() {
     ));
     dec.set_max_ratio(2048);
 
-    // CompressionBombGuard check before decompressing.
+    // CompressionBombGuard check before decompressing AND clamped slice on expected_decoded_bytes == 0.
     let huge = chunk_info(10 * 1024 * 1024);
     let mut big_out = vec![0u8; 10 * 1024 * 1024];
     assert!(matches!(
@@ -525,7 +576,26 @@ fn multi_member_fallback_and_error_paths() {
         Err(TiffError::CompressionBomb { .. })
     ));
 
-    // AllocTracker limit during encode_chunk for both subcodecs.
+    dec.set_max_ratio(2);
+    let limit = c_zeros.len() * 2;
+    let mut sentinel_out = vec![0xAA_u8; zeros.len()];
+    assert!(matches!(
+        dec.decode_chunk(&c_zeros, &mut sentinel_out, &chunk_info(0), &mut tracker),
+        Err(TiffError::CompressionBomb { .. })
+    ));
+    assert!(sentinel_out[limit..].iter().all(|&b| b == 0xAA));
+    dec.set_max_ratio(2048);
+
+    // AllocTracker limit during encode_chunk + encode_to_spare rollback on encode error.
+    let mut prefixed = vec![0x55_u8; 3];
+    assert!(encode_to_spare(&mut prefixed, 16, &mut tracker, "test", &mut |_| {
+        Err(TiffError::Codec {
+            scheme: COMPRESSION_ADOBE_DEFLATE,
+            message: "synthetic encode failure".to_string(),
+        })
+    })
+    .is_err());
+    assert_eq!(prefixed, vec![0x55_u8; 3]);
     for sub in [DEFLATE_SUBCODEC_LIBDEFLATE, DEFLATE_SUBCODEC_ZLIB] {
         enc.vset_field(TIFFTAG_DEFLATE_SUBCODEC, CodecFieldVal::I32(sub))
             .unwrap();

@@ -29,18 +29,19 @@
 //! from [`AllocTracker`] / `OpenOptions` memory limits.
 
 use std::ffi::{c_char, c_int, c_void, CStr};
-use std::mem::{align_of, offset_of, size_of};
+use std::mem::{align_of, offset_of, size_of, MaybeUninit};
 use std::ptr::NonNull;
 
 use tiff_core::alloc::AllocTracker;
 use tiff_core::error::{TiffError, TiffResult};
 use tiff_core::tags::{
-    COMPRESSION_ZSTD, PREDICTOR_NONE, SAMPLEFORMAT_IEEEFP, TIFFTAG_PREDICTOR, TIFFTAG_ZSTD_LEVEL,
+    COMPRESSION_ZSTD, SAMPLEFORMAT_IEEEFP, TIFFTAG_PREDICTOR, TIFFTAG_ZSTD_LEVEL,
 };
 use tiff_io::codec_hooks::{CodecDirSnapshot, CodecFieldVal, CodecIoContext};
 use tiff_io::field::{codec_fields_for_scheme, FieldDescriptor};
 
 use crate::codec::{check_out_capacity, ChunkInfo, CompressionBombGuard, CompressionCodec};
+use crate::deflate::{clamp_output_limit, encode_to_spare};
 use crate::predictor::PredictorKind;
 
 /// Default `TIFFTAG_ZSTD_LEVEL` matching upstream `tif_zstd.c`.
@@ -49,6 +50,8 @@ const DEFAULT_ZSTD_LEVEL: i32 = 9;
 const DEFAULT_WINDOW_LOG_MAX: u32 = 27;
 /// Default compression bomb ratio limit (accommodates legitimate uniform strips under Zstd RLE blocks).
 const DEFAULT_MAX_BOMB_RATIO: u64 = 100_000;
+/// Upstream LibTIFF `TIFFGetMaxCompressionRatio` value for ZSTD (`0`, unbounded).
+const TIFF_ZSTD_MAX_COMPRESSION_RATIO: u64 = 0;
 
 pub(crate) mod ffi {
     use std::ffi::{c_char, c_int, c_uint, c_void};
@@ -201,8 +204,8 @@ pub(crate) fn non_null_handle<T>(raw: *mut T, op: &str) -> TiffResult<NonNull<T>
 
 /// RAII owner for an allocated `ZSTD_CCtx`.
 #[derive(Debug)]
-struct ZstdCCtxGuard {
-    ptr: NonNull<ffi::ZstdCCtx>,
+pub(crate) struct ZstdCCtxGuard {
+    pub(crate) ptr: NonNull<ffi::ZstdCCtx>,
     configured_level: Option<i32>,
 }
 
@@ -211,7 +214,7 @@ struct ZstdCCtxGuard {
 unsafe impl Send for ZstdCCtxGuard {}
 
 impl ZstdCCtxGuard {
-    fn new() -> TiffResult<Self> {
+    pub(crate) fn new() -> TiffResult<Self> {
         // SAFETY: `ZSTD_createCCtx` allocates and initializes a new context or returns NULL.
         let ptr = non_null_handle(unsafe { ffi::ZSTD_createCCtx() }, "ZSTD_createCCtx()")?;
         Ok(Self {
@@ -220,25 +223,52 @@ impl ZstdCCtxGuard {
         })
     }
 
-    fn set_param(&mut self, param: c_int, value: i32) -> TiffResult<()> {
+    pub(crate) fn set_param(&mut self, param: c_int, value: i32) -> TiffResult<()> {
         // SAFETY: `self.ptr` is uniquely owned and `ZSTD_CCtx_setParameter` validates `param`.
         let rc = unsafe { ffi::ZSTD_CCtx_setParameter(self.ptr.as_ptr(), param, value as c_int) };
         check_zstd_code(rc, "ZSTD_CCtx_setParameter")?;
         Ok(())
     }
 
-    fn compress_into(&mut self, input: &[u8], out: &mut [u8]) -> TiffResult<usize> {
-        // SAFETY: `self.ptr` is uniquely owned; `input` and `out` are valid disjoint byte slices.
+    pub(crate) fn set_level(&mut self, level: i32) -> TiffResult<()> {
+        if self.configured_level != Some(level) {
+            self.set_param(ffi::ZSTD_C_COMPRESSION_LEVEL, level)?;
+            self.configured_level = Some(level);
+        }
+        Ok(())
+    }
+
+    fn compress_raw(
+        &mut self,
+        input: &[u8],
+        out_ptr: *mut c_void,
+        out_len: usize,
+    ) -> TiffResult<usize> {
+        // SAFETY: `self.ptr` is uniquely owned; `input` and `out_ptr..out_ptr + out_len` are
+        // valid disjoint regions.
         let rc = unsafe {
             ffi::ZSTD_compress2(
                 self.ptr.as_ptr(),
-                out.as_mut_ptr().cast::<c_void>(),
-                out.len(),
+                out_ptr,
+                out_len,
                 input.as_ptr().cast::<c_void>(),
                 input.len(),
             )
         };
         check_zstd_code(rc, "ZSTD_compress2")
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn compress_into(&mut self, input: &[u8], out: &mut [u8]) -> TiffResult<usize> {
+        self.compress_raw(input, out.as_mut_ptr().cast::<c_void>(), out.len())
+    }
+
+    pub(crate) fn compress_into_uninit(
+        &mut self,
+        input: &[u8],
+        out: &mut [MaybeUninit<u8>],
+    ) -> TiffResult<usize> {
+        self.compress_raw(input, out.as_mut_ptr().cast::<c_void>(), out.len())
     }
 }
 
@@ -253,7 +283,7 @@ impl Drop for ZstdCCtxGuard {
 
 /// RAII owner for an allocated `ZSTD_DCtx`.
 #[derive(Debug)]
-struct ZstdDCtxGuard {
+pub(crate) struct ZstdDCtxGuard {
     ptr: NonNull<ffi::ZstdDCtx>,
     window_log_max: Option<i32>,
 }
@@ -263,7 +293,7 @@ struct ZstdDCtxGuard {
 unsafe impl Send for ZstdDCtxGuard {}
 
 impl ZstdDCtxGuard {
-    fn new() -> TiffResult<Self> {
+    pub(crate) fn new() -> TiffResult<Self> {
         // SAFETY: `ZSTD_createDCtx` allocates and initializes a new context or returns NULL.
         let ptr = non_null_handle(unsafe { ffi::ZSTD_createDCtx() }, "ZSTD_createDCtx()")?;
         Ok(Self {
@@ -272,7 +302,7 @@ impl ZstdDCtxGuard {
         })
     }
 
-    fn prepare(&mut self, window_log_max: i32) -> TiffResult<()> {
+    pub(crate) fn prepare(&mut self, window_log_max: i32) -> TiffResult<()> {
         // SAFETY: `self.ptr` is uniquely owned; resetting session preserves sticky parameters.
         unsafe {
             let _ = ffi::ZSTD_DCtx_reset(self.ptr.as_ptr(), ffi::ZSTD_RESET_SESSION_ONLY);
@@ -292,7 +322,7 @@ impl ZstdDCtxGuard {
         Ok(())
     }
 
-    fn decompress_step(
+    pub(crate) fn decompress_step(
         &mut self,
         in_buf: &mut ffi::ZstdInBuffer,
         out_buf: &mut ffi::ZstdOutBuffer,
@@ -322,7 +352,7 @@ impl Drop for ZstdDCtxGuard {
 #[derive(Debug)]
 pub struct ZstdCodec {
     level: i32,
-    predictor: u16,
+    predictor: Option<u16>,
     max_ratio: u64,
     cctx: Option<ZstdCCtxGuard>,
     dctx: Option<ZstdDCtxGuard>,
@@ -351,7 +381,7 @@ impl ZstdCodec {
     pub fn new() -> Self {
         Self {
             level: DEFAULT_ZSTD_LEVEL,
-            predictor: PREDICTOR_NONE,
+            predictor: None,
             max_ratio: DEFAULT_MAX_BOMB_RATIO,
             cctx: None,
             dctx: None,
@@ -375,13 +405,19 @@ impl ZstdCodec {
         self.level
     }
 
+    /// Returns the upstream `TIFFGetMaxCompressionRatio` bound for ZSTD (`0`, unbounded).
+    #[allow(dead_code)]
+    pub(crate) fn max_compression_ratio(&self, _dir: &CodecDirSnapshot) -> u64 {
+        TIFF_ZSTD_MAX_COMPRESSION_RATIO
+    }
+
     fn window_log_bounds() -> (i32, i32) {
         // SAFETY: `ZSTD_dParam_getBounds` inspects a constant parameter enum value only.
         let bounds = unsafe { ffi::ZSTD_dParam_getBounds(ffi::ZSTD_D_WINDOW_LOG_MAX) };
         (bounds.lower_bound, bounds.upper_bound)
     }
 
-    fn alloc_limit_error(tracker: &AllocTracker, requested: usize) -> TiffError {
+    pub(crate) fn alloc_limit_error(tracker: &AllocTracker, requested: usize) -> TiffError {
         let max_single = tracker.max_single();
         let max_cum = tracker.max_cumulated();
         if max_single > 0 && requested > max_single {
@@ -397,7 +433,7 @@ impl ZstdCodec {
         }
     }
 
-    fn compute_window_log_max(tracker: &AllocTracker) -> TiffResult<(i32, bool)> {
+    pub(crate) fn compute_window_log_max(tracker: &AllocTracker) -> TiffResult<(i32, bool)> {
         let (min_log, max_log) = Self::window_log_bounds();
         let max_single = tracker.max_single();
         let max_cum = tracker.max_cumulated();
@@ -428,7 +464,7 @@ impl ZstdCodec {
         Ok((log2.clamp(min_log, max_log), true))
     }
 
-    fn validate_dir_predictor(&mut self, dir: &CodecDirSnapshot) -> TiffResult<()> {
+    fn validate_dir_predictor(&self, dir: &CodecDirSnapshot) -> TiffResult<()> {
         let kind = PredictorKind::from_u16(dir.predictor)?;
         let supported = match kind {
             PredictorKind::None => true,
@@ -447,8 +483,28 @@ impl ZstdCodec {
                 dir.bits_per_sample
             )));
         }
-        self.predictor = dir.predictor;
         Ok(())
+    }
+
+    fn map_decompress_err(
+        code: usize,
+        limited_by_tracker: bool,
+        window_log_max: i32,
+        tracker: &AllocTracker,
+    ) -> TiffError {
+        // SAFETY: `ZSTD_getErrorCode` inspects an integer code only.
+        let err_code = unsafe { ffi::ZSTD_getErrorCode(code) };
+        if err_code == ffi::ZSTD_ERROR_FRAME_PARAMETER_WINDOW_TOO_LARGE && limited_by_tracker {
+            let min_excess = 1usize
+                .checked_shl((window_log_max as u32).saturating_add(1))
+                .unwrap_or(usize::MAX);
+            Self::alloc_limit_error(tracker, min_excess)
+        } else {
+            TiffError::Codec {
+                scheme: COMPRESSION_ZSTD,
+                message: format!("ZSTD_decompressStream: {}", zstd_error_name(code)),
+            }
+        }
     }
 
     fn codec_val_as_i32(tag: u32, val: CodecFieldVal) -> TiffResult<i32> {
@@ -511,7 +567,7 @@ impl CompressionCodec for ZstdCodec {
                     message: format!("invalid predictor {pred}"),
                 })?;
                 PredictorKind::from_u16(pred_u16)?;
-                self.predictor = pred_u16;
+                self.predictor = Some(pred_u16);
                 Ok(true)
             }
             _ => Ok(false),
@@ -521,7 +577,7 @@ impl CompressionCodec for ZstdCodec {
     fn vget_field(&self, tag: u32) -> Option<CodecFieldVal> {
         match tag {
             TIFFTAG_ZSTD_LEVEL => Some(CodecFieldVal::I32(self.level)),
-            TIFFTAG_PREDICTOR => Some(CodecFieldVal::U16(self.predictor)),
+            TIFFTAG_PREDICTOR => self.predictor.map(CodecFieldVal::U16),
             _ => None,
         }
     }
@@ -546,6 +602,7 @@ impl CompressionCodec for ZstdCodec {
         tracker: &mut AllocTracker,
     ) -> TiffResult<usize> {
         check_out_capacity(self.scheme(), self.name(), out.len(), chunk.expected_decoded_bytes)?;
+        tracker.check_limit(chunk.expected_decoded_bytes, "ZstdCodec::decode_chunk")?;
         if input.is_empty() {
             return if out.is_empty() && chunk.expected_decoded_bytes == 0 {
                 Ok(0)
@@ -574,17 +631,11 @@ impl CompressionCodec for ZstdCodec {
             });
         }
         if content_size != ffi::ZSTD_CONTENTSIZE_UNKNOWN {
-            if content_size > out.len() as u64 {
-                return Err(TiffError::Codec {
-                    scheme: COMPRESSION_ZSTD,
-                    message: format!(
-                        "zstd frame content size ({content_size} bytes) exceeds output buffer ({} bytes)",
-                        out.len()
-                    ),
-                });
-            }
-            bomb_guard.check_output(input.len(), content_size)?;
+            // Permit overlong streams (`content_size > out.len()`) when within bomb ratio limits.
+            bomb_guard.check_output(input.len(), content_size.min(out.len() as u64))?;
         }
+
+        let cap = clamp_output_limit(out.len(), input.len(), self.max_ratio);
 
         let (window_log_max, limited_by_tracker) = Self::compute_window_log_max(tracker)?;
         let dctx = match self.dctx {
@@ -598,23 +649,49 @@ impl CompressionCodec for ZstdCodec {
             size: input.len(),
             pos: 0,
         };
-        let mut out_buf = ffi::ZstdOutBuffer {
-            dst: out.as_mut_ptr().cast::<c_void>(),
-            size: out.len(),
-            pos: 0,
-        };
+        let mut out_pos = 0usize;
+        let mut probe = [0_u8; 1];
 
         loop {
             let prev_in = in_buf.pos;
-            let prev_out = out_buf.pos;
+            let probing = out_pos == cap && cap < out.len();
+            let mut out_buf = if probing {
+                ffi::ZstdOutBuffer {
+                    dst: probe.as_mut_ptr().cast::<c_void>(),
+                    size: 1,
+                    pos: 0,
+                }
+            } else {
+                ffi::ZstdOutBuffer {
+                    dst: out[out_pos..cap].as_mut_ptr().cast::<c_void>(),
+                    size: cap - out_pos,
+                    pos: 0,
+                }
+            };
             match dctx.decompress_step(&mut in_buf, &mut out_buf) {
                 Ok(rc) => {
-                    bomb_guard.check_output(in_buf.pos, out_buf.pos as u64)?;
-                    if rc == 0 && in_buf.pos >= in_buf.size {
-                        tracker.check_limit(out_buf.pos, "ZstdCodec::decode_chunk")?;
-                        return Ok(out_buf.pos);
+                    if probing {
+                        if out_buf.pos > 0 {
+                            return Err(TiffError::CompressionBomb {
+                                decoded: (out_pos as u64).saturating_add(1),
+                                limit: cap as u64,
+                            });
+                        }
+                    } else {
+                        out_pos += out_buf.pos;
                     }
-                    if in_buf.pos == prev_in && out_buf.pos == prev_out {
+                    if rc == 0 {
+                        // Stop after the first complete frame and ignore trailing garbage (`tif_zstd.c`).
+                        bomb_guard.check_output(in_buf.pos, out_pos as u64)?;
+                        tracker.check_limit(out_pos, "ZstdCodec::decode_chunk")?;
+                        return Ok(out_pos);
+                    }
+                    if out_pos == out.len() && !out.is_empty() {
+                        // Stream longer than strip filled `out` cleanly before end-of-frame.
+                        tracker.check_limit(out_pos, "ZstdCodec::decode_chunk")?;
+                        return Ok(out_pos);
+                    }
+                    if in_buf.pos == prev_in && out_buf.pos == 0 {
                         return Err(TiffError::Codec {
                             scheme: COMPRESSION_ZSTD,
                             message: "zstd stream incomplete or exceeds output buffer capacity"
@@ -623,20 +700,12 @@ impl CompressionCodec for ZstdCodec {
                     }
                 }
                 Err(code) => {
-                    // SAFETY: `ZSTD_getErrorCode` inspects an integer code only.
-                    let err_code = unsafe { ffi::ZSTD_getErrorCode(code) };
-                    if err_code == ffi::ZSTD_ERROR_FRAME_PARAMETER_WINDOW_TOO_LARGE
-                        && limited_by_tracker
-                    {
-                        let min_excess = 1usize
-                            .checked_shl((window_log_max as u32).saturating_add(1))
-                            .unwrap_or(usize::MAX);
-                        return Err(Self::alloc_limit_error(tracker, min_excess));
-                    }
-                    return Err(TiffError::Codec {
-                        scheme: COMPRESSION_ZSTD,
-                        message: format!("ZSTD_decompressStream: {}", zstd_error_name(code)),
-                    });
+                    return Err(Self::map_decompress_err(
+                        code,
+                        limited_by_tracker,
+                        window_log_max,
+                        tracker,
+                    ));
                 }
             }
         }
@@ -658,26 +727,24 @@ impl CompressionCodec for ZstdCodec {
         tracker: &mut AllocTracker,
     ) -> TiffResult<()> {
         // SAFETY: `ZSTD_compressBound` computes the worst-case output size from `input.len()`.
-        let bound = unsafe { ffi::ZSTD_compressBound(input.len()) };
-        let start = out.len();
-        tracker.try_reserve_vec(out, bound, "ZstdCodec::encode_chunk")?;
-        out.resize(start + bound, 0);
+        let bound = check_zstd_code(
+            unsafe { ffi::ZSTD_compressBound(input.len()) },
+            "ZSTD_compressBound",
+        )?;
 
         let level = self.level;
         let cctx = match self.cctx {
             Some(ref mut c) => c,
             None => self.cctx.insert(ZstdCCtxGuard::new()?),
         };
-        if cctx.configured_level != Some(level) {
-            cctx.set_param(ffi::ZSTD_C_COMPRESSION_LEVEL, level)?;
-            cctx.configured_level = Some(level);
-        }
-        let written = cctx.compress_into(input, &mut out[start..])?;
-        out.truncate(start + written);
-        Ok(())
+        cctx.set_level(level)?;
+        encode_to_spare(out, bound, tracker, "ZstdCodec::encode_chunk", &mut |spare| {
+            cctx.compress_into_uninit(input, spare)
+        })
     }
 
     fn cleanup(&mut self) {
+        self.predictor = None;
         self.cctx = None;
         self.dctx = None;
     }

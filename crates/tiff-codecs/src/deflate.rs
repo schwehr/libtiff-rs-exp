@@ -31,14 +31,15 @@
 
 use std::ffi::{c_int, c_void};
 use std::fmt;
+use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
 use tiff_core::alloc::AllocTracker;
 use tiff_core::error::{TiffError, TiffResult};
 use tiff_core::tags::{
     COMPRESSION_ADOBE_DEFLATE, COMPRESSION_DEFLATE, DEFLATE_SUBCODEC_LIBDEFLATE,
-    DEFLATE_SUBCODEC_ZLIB, PREDICTOR_NONE, SAMPLEFORMAT_IEEEFP, TIFFTAG_DEFLATE_SUBCODEC,
-    TIFFTAG_PREDICTOR, TIFFTAG_ZIPQUALITY,
+    DEFLATE_SUBCODEC_ZLIB, SAMPLEFORMAT_IEEEFP, TIFFTAG_DEFLATE_SUBCODEC, TIFFTAG_PREDICTOR,
+    TIFFTAG_ZIPQUALITY,
 };
 use tiff_io::codec_hooks::{CodecDirSnapshot, CodecFieldVal, CodecIoContext};
 use tiff_io::field::{codec_fields_for_scheme, FieldDescriptor};
@@ -55,10 +56,12 @@ const MIN_ZIP_QUALITY: i32 = -1;
 const MAX_ZIP_QUALITY: i32 = 12;
 /// Default `TIFFTAG_ZIPQUALITY` matching upstream `tif_zip.c`.
 const DEFAULT_ZIP_QUALITY: i32 = -1;
-/// Default `libdeflate` compression level corresponding to `zipquality == -1`.
-const DEFAULT_LIBDEFLATE_LEVEL: i32 = 6;
+/// Default `libdeflate` compression level corresponding to `zipquality == -1` (`tif_zip.c:436`).
+const DEFAULT_LIBDEFLATE_LEVEL: i32 = 7;
 /// Default compression bomb ratio limit (`RFC 1951` max Deflate ratio is ~1032:1).
 const DEFAULT_MAX_BOMB_RATIO: u64 = 2048;
+/// Upstream LibTIFF `TIFFGetMaxCompressionRatio` value for ZIP/Deflate (`tif_zip.c`).
+const TIFF_ZIP_MAX_COMPRESSION_RATIO: u64 = 1032;
 
 mod ffi {
     use std::ffi::{c_int, c_void};
@@ -79,7 +82,6 @@ mod ffi {
     }
 
     pub(super) const LIBDEFLATE_SUCCESS: c_int = 0;
-    pub(super) const LIBDEFLATE_INSUFFICIENT_SPACE: c_int = 3;
 
     extern "C" {
         pub(super) fn libdeflate_alloc_compressor(
@@ -169,16 +171,21 @@ impl LibdeflateCompressorGuard {
         unsafe { ffi::libdeflate_zlib_compress_bound(self.ptr.as_ptr(), in_len) }
     }
 
-    pub(crate) fn compress_into(&mut self, input: &[u8], out: &mut [u8]) -> TiffResult<usize> {
-        // SAFETY: `self.ptr` is uniquely owned; `input` and `out` are non-overlapping valid byte
-        // slices whose bounds (`input.len()`, `out.len()`) are passed accurately to libdeflate.
+    fn compress_raw(
+        &mut self,
+        input: &[u8],
+        out_ptr: *mut c_void,
+        out_len: usize,
+    ) -> TiffResult<usize> {
+        // SAFETY: `self.ptr` is uniquely owned; `input` and `out_ptr..out_ptr + out_len` are valid
+        // non-overlapping byte regions passed accurately to libdeflate.
         let written = unsafe {
             ffi::libdeflate_zlib_compress(
                 self.ptr.as_ptr(),
                 input.as_ptr().cast::<c_void>(),
                 input.len(),
-                out.as_mut_ptr().cast::<c_void>(),
-                out.len(),
+                out_ptr,
+                out_len,
             )
         };
         if written == 0 {
@@ -188,6 +195,19 @@ impl LibdeflateCompressorGuard {
             });
         }
         Ok(written)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compress_into(&mut self, input: &[u8], out: &mut [u8]) -> TiffResult<usize> {
+        self.compress_raw(input, out.as_mut_ptr().cast::<c_void>(), out.len())
+    }
+
+    fn compress_into_uninit(
+        &mut self,
+        input: &[u8],
+        out: &mut [MaybeUninit<u8>],
+    ) -> TiffResult<usize> {
+        self.compress_raw(input, out.as_mut_ptr().cast::<c_void>(), out.len())
     }
 }
 
@@ -243,6 +263,40 @@ impl LibdeflateDecompressorGuard {
     }
 }
 
+pub(crate) fn clamp_output_limit(out_len: usize, input_len: usize, max_ratio: u64) -> usize {
+    if max_ratio > 0 {
+        let ratio_cap = (input_len as u64).saturating_mul(max_ratio);
+        out_len.min(usize::try_from(ratio_cap).unwrap_or(usize::MAX))
+    } else {
+        out_len
+    }
+}
+
+pub(crate) fn encode_to_spare(
+    out: &mut Vec<u8>,
+    bound: usize,
+    tracker: &mut AllocTracker,
+    module: &str,
+    encode_fn: &mut dyn FnMut(&mut [MaybeUninit<u8>]) -> TiffResult<usize>,
+) -> TiffResult<()> {
+    let start = out.len();
+    tracker.try_reserve_vec(out, bound, module)?;
+    let spare = out.spare_capacity_mut();
+    match encode_fn(&mut spare[..bound]) {
+        Ok(written) => {
+            // SAFETY: `encode_fn` wrote `written <= bound` initialized bytes into `spare[..bound]`.
+            unsafe {
+                out.set_len(start + written);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            out.truncate(start);
+            Err(err)
+        }
+    }
+}
+
 impl Drop for LibdeflateDecompressorGuard {
     fn drop(&mut self) {
         // SAFETY: `self.ptr` was allocated by `libdeflate_alloc_decompressor` and is freed once.
@@ -257,7 +311,7 @@ pub struct DeflateCodec {
     scheme: u16,
     zip_quality: i32,
     subcodec: DeflateSubCodec,
-    predictor: u16,
+    predictor: Option<u16>,
     max_ratio: u64,
     libdeflate_enc: Option<LibdeflateCompressorGuard>,
     libdeflate_dec: Option<LibdeflateDecompressorGuard>,
@@ -307,7 +361,7 @@ impl DeflateCodec {
                 scheme,
                 zip_quality: DEFAULT_ZIP_QUALITY,
                 subcodec: DeflateSubCodec::Libdeflate,
-                predictor: PREDICTOR_NONE,
+                predictor: None,
                 max_ratio: DEFAULT_MAX_BOMB_RATIO,
                 libdeflate_enc: None,
                 libdeflate_dec: None,
@@ -343,11 +397,17 @@ impl DeflateCodec {
         self.subcodec
     }
 
-    fn effective_libdeflate_level(zip_quality: i32) -> i32 {
-        if zip_quality < 0 {
-            DEFAULT_LIBDEFLATE_LEVEL
-        } else {
-            zip_quality.min(MAX_ZIP_QUALITY)
+    /// Returns the upstream `TIFFGetMaxCompressionRatio` bound for Deflate (`1032`).
+    #[allow(dead_code)]
+    pub(crate) fn max_compression_ratio(&self, _dir: &CodecDirSnapshot) -> u64 {
+        TIFF_ZIP_MAX_COMPRESSION_RATIO
+    }
+
+    pub(crate) fn effective_libdeflate_level(zip_quality: i32) -> i32 {
+        match zip_quality {
+            q if q < 0 => DEFAULT_LIBDEFLATE_LEVEL,
+            q @ 6..=9 => q + 1,
+            q => q.min(MAX_ZIP_QUALITY),
         }
     }
 
@@ -359,7 +419,7 @@ impl DeflateCodec {
         }
     }
 
-    fn validate_dir_predictor(&mut self, dir: &CodecDirSnapshot) -> TiffResult<()> {
+    fn validate_dir_predictor(&self, dir: &CodecDirSnapshot) -> TiffResult<()> {
         let kind = PredictorKind::from_u16(dir.predictor)?;
         let supported = match kind {
             PredictorKind::None => true,
@@ -378,7 +438,6 @@ impl DeflateCodec {
                 dir.bits_per_sample
             )));
         }
-        self.predictor = dir.predictor;
         Ok(())
     }
 
@@ -394,7 +453,7 @@ impl DeflateCodec {
             Some(ref mut dec) => dec,
             None => self.zlib_dec.insert(InflateDecoder::new()?),
         };
-        let tail = zdec.decompress_bounded(tail_in, tail_out, bomb_guard.max_ratio)?;
+        let tail = zdec.decompress_prefix_bounded(tail_in, tail_out, bomb_guard.max_ratio)?;
         let total_out = out_off + tail;
         bomb_guard.check_output(total_in_len, total_out as u64)?;
         Ok(total_out)
@@ -406,42 +465,24 @@ impl DeflateCodec {
         out: &mut [u8],
         bomb_guard: CompressionBombGuard,
     ) -> TiffResult<usize> {
-        let scheme = self.scheme;
+        let clamped_len = clamp_output_limit(out.len(), input.len(), bomb_guard.max_ratio);
         let dec = match self.libdeflate_dec {
             Some(ref mut dec) => dec,
             None => self.libdeflate_dec.insert(LibdeflateDecompressorGuard::new()?),
         };
-        let mut in_off = 0usize;
-        let mut out_off = 0usize;
 
-        while in_off < input.len() {
-            match dec.decompress_ex(&input[in_off..], &mut out[out_off..]) {
-                Ok((consumed, produced)) => {
-                    in_off += consumed;
-                    out_off += produced;
-                    bomb_guard.check_output(in_off, out_off as u64)?;
-                }
-                Err(rc) => {
-                    if rc == ffi::LIBDEFLATE_INSUFFICIENT_SPACE && in_off == 0 {
-                        return Err(TiffError::Codec {
-                            scheme,
-                            message: "deflate stream decoded size exceeds output buffer capacity"
-                                .to_string(),
-                        });
-                    }
-                    // Fall back to streaming zlib_raw when libdeflate rejects an edge stream.
-                    return self.fallback_zlib_decode(
-                        &input[in_off..],
-                        &mut out[out_off..],
-                        out_off,
-                        input.len(),
-                        bomb_guard,
-                    );
-                }
+        // Decode only the first complete zlib stream and ignore trailing bytes (`tif_zip.c` parity).
+        match dec.decompress_ex(input, &mut out[..clamped_len]) {
+            Ok((consumed, produced)) => {
+                bomb_guard.check_output(consumed, produced as u64)?;
+                Ok(produced)
+            }
+            Err(_) => {
+                // Fall back to streaming zlib_raw on overlong strips (`LIBDEFLATE_INSUFFICIENT_SPACE`),
+                // bomb limit hits, or edge streams rejected by libdeflate.
+                self.fallback_zlib_decode(input, out, 0, input.len(), bomb_guard)
             }
         }
-
-        Ok(out_off)
     }
 
     fn codec_val_as_i32(tag: u32, val: CodecFieldVal) -> TiffResult<i32> {
@@ -516,7 +557,7 @@ impl CompressionCodec for DeflateCodec {
                     message: format!("invalid predictor {pred}"),
                 })?;
                 PredictorKind::from_u16(pred_u16)?;
-                self.predictor = pred_u16;
+                self.predictor = Some(pred_u16);
                 Ok(true)
             }
             _ => Ok(false),
@@ -527,7 +568,7 @@ impl CompressionCodec for DeflateCodec {
         match tag {
             TIFFTAG_ZIPQUALITY => Some(CodecFieldVal::I32(self.zip_quality)),
             TIFFTAG_DEFLATE_SUBCODEC => Some(CodecFieldVal::I32(self.subcodec as i32)),
-            TIFFTAG_PREDICTOR => Some(CodecFieldVal::U16(self.predictor)),
+            TIFFTAG_PREDICTOR => self.predictor.map(CodecFieldVal::U16),
             _ => None,
         }
     }
@@ -595,35 +636,30 @@ impl CompressionCodec for DeflateCodec {
         _chunk: &ChunkInfo,
         tracker: &mut AllocTracker,
     ) -> TiffResult<()> {
-        match self.subcodec {
-            DeflateSubCodec::Libdeflate => {
-                let level = Self::effective_libdeflate_level(self.zip_quality);
-                let comp = match self.libdeflate_enc {
-                    Some(ref mut c) => c,
-                    None => self
-                        .libdeflate_enc
-                        .insert(LibdeflateCompressorGuard::new(level)?),
-                };
-                let bound = comp.compress_bound(input.len());
-                let start = out.len();
-                tracker.try_reserve_vec(out, bound, "DeflateCodec::encode_chunk")?;
-                out.resize(start + bound, 0);
-                let written = comp.compress_into(input, &mut out[start..])?;
-                out.truncate(start + written);
-                Ok(())
-            }
-            DeflateSubCodec::Zlib => {
-                let level = Self::effective_zlib_level(self.zip_quality);
-                let enc = match self.zlib_enc {
-                    Some(ref mut e) => e,
-                    None => self.zlib_enc.insert(DeflateEncoder::new(level)?),
-                };
-                enc.compress_into(input, out, tracker)
-            }
+        if self.subcodec == DeflateSubCodec::Zlib || self.zip_quality == 0 {
+            let level = Self::effective_zlib_level(self.zip_quality);
+            let enc = match self.zlib_enc {
+                Some(ref mut e) => e,
+                None => self.zlib_enc.insert(DeflateEncoder::new(level)?),
+            };
+            enc.compress_into(input, out, tracker)
+        } else {
+            let level = Self::effective_libdeflate_level(self.zip_quality);
+            let comp = match self.libdeflate_enc {
+                Some(ref mut c) => c,
+                None => self
+                    .libdeflate_enc
+                    .insert(LibdeflateCompressorGuard::new(level)?),
+            };
+            let bound = comp.compress_bound(input.len());
+            encode_to_spare(out, bound, tracker, "DeflateCodec::encode_chunk", &mut |spare| {
+                comp.compress_into_uninit(input, spare)
+            })
         }
     }
 
     fn cleanup(&mut self) {
+        self.predictor = None;
         self.libdeflate_enc = None;
         self.libdeflate_dec = None;
         self.zlib_enc = None;
