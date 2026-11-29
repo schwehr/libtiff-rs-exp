@@ -49,13 +49,13 @@
 - [x] Pass Stage 5 4-model code review and close all findings in `BUGS.md`
 
 ## Stage 6: `tiff-capi` & `libtiffxx`
-- [ ] Implement `c_shim/variadic_shim.c` (real `va_copy`, `TIFFAccessTagMethods` chaining, `fmt`-preserving error/warning emission) and Rust `tag_ffi`, `error_ffi`, `options_ffi`, `alloc_ffi` (`libc` malloc/calloc/realloc/free)
-- [ ] Implement all 204 `libtiff.so.6` symbols + 12 static helpers (`_TIFFcalloc`, LogLuv) + `c_shim/tiffxx.cpp` (`TIFFStreamOpen` with `try/catch (...)` & `"rm"`/`"wm"` padding) + `build_release_libs.sh` (with `LOCALIZE_STATIC=1` & `LINK_CODECS=1`)
-- [ ] Verify `_Static_assert` C/Rust struct layout parity (`TIFFRGBAImage`, `TIFFYCbCrToRGB`, `TIFFCIELabToRGB`, `TIFFDisplay`, `TIFFCodec`, `TIFFTagMethods`, `TIFFFieldInfo`)
-- [ ] Compile & pass `tests/c_abi/` suite (with both `gcc` and `clang`, testing `libtiff.so.6`, `libtiff.a` via `libtiff-4.pc`, `libtiffxx.so.6`, multi-threaded error isolation, and ASan/UBSan leak checks)
-- [ ] Pass `./scripts/verify_abi.sh` (exact 204 symbols, RELRO/NX, headers, downstream closure)
-- [ ] Pass `cargo test --workspace`, `./scripts/check_hygiene.sh`, and >= 98% coverage across ALL crates & C/C++ shims
-- [ ] Pass Stage 6 4-model code review and close all findings in `BUGS.md`
+- [x] Implement `c_shim/variadic_shim.c` (real `va_copy`, `TIFFAccessTagMethods` chaining, `fmt`-preserving error/warning emission) and Rust `tag_ffi`, `error_ffi`, `options_ffi`, `alloc_ffi` (`libc` malloc/calloc/realloc/free)
+- [x] Implement all 204 `libtiff.so.6` symbols + 12 static helpers (`_TIFFcalloc`, LogLuv) + `c_shim/tiffxx.cpp` (`TIFFStreamOpen` with `try/catch (...)` & `"rm"`/`"wm"` padding) + `build_release_libs.sh` (with `LOCALIZE_STATIC=1` & `LINK_CODECS=1`)
+- [x] Verify `_Static_assert` C/Rust struct layout parity (`TIFFRGBAImage`, `TIFFYCbCrToRGB`, `TIFFCIELabToRGB`, `TIFFDisplay`, `TIFFCodec`, `TIFFTagMethods`, `TIFFFieldInfo`)
+- [x] Compile & pass `tests/c_abi/` suite (with both `gcc` and `clang`, testing `libtiff.so.6`, `libtiff.a` via `libtiff-4.pc`, `libtiffxx.so.6`, multi-threaded error isolation, and ASan/UBSan leak checks)
+- [x] Pass `./scripts/verify_abi.sh` (exact 204 symbols, RELRO/NX, headers, downstream closure)
+- [x] Pass `cargo test --workspace`, `./scripts/check_hygiene.sh`, and >= 98% coverage across ALL crates & C/C++ shims
+- [x] Pass Stage 6 4-model code review and close all findings in `BUGS.md`
 
 ## Stage 7: Downstream Verification, Benchmarks, Fuzzing & Release Audit
 - [ ] Pass `tests/downstream/test_imagemagick.sh` (real ImageMagick 7.1.2 drop-in, `LD_DEBUG=libs` verified)
