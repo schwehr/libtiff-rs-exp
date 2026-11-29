@@ -32,6 +32,7 @@ pub mod error_ffi;
 pub mod handle;
 pub mod io_ffi;
 pub mod options_ffi;
+pub mod rgba_ffi;
 pub mod swab_ffi;
 
 use std::ffi::c_char;
