@@ -540,4 +540,38 @@ fn test_capi_diagnostic_dispatch_all_arg_shapes_and_ffi_guards() {
     ffi_guard_void(|| panic!("boom"));
     let _: TiffResult<()> = Ok(());
     let _ = CString::new("x");
+
+    unsafe extern "C" fn sample_c_extender(tif: *mut TiffHandle) {
+        if let Some(reg_ptr) = active_extender_registry(tif) {
+            // SAFETY: Pushed by `make_c_doc_tag_extender` with unique `&mut FieldRegistry`.
+            let _ = unsafe { &mut *reg_ptr };
+        }
+    }
+    let slot = Arc::new(AtomicUsize::new(0));
+    let mut dummy_handle = TiffHandle::new(
+        "ext.tif",
+        0,
+        -1,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::clone(&slot),
+        ClientProcs::default(),
+        HandleOpenOpts::default(),
+        None,
+    );
+    let prev_ext = set_c_tag_extender(Some(sample_c_extender));
+    assert!(get_c_tag_extender().is_some());
+    let doc_ext = make_c_doc_tag_extender(Arc::clone(&slot));
+    let mut reg = FieldRegistry::core_tiff();
+    let ident = tiff_io::DocIdentity {
+        name: "ext.tif".into(),
+        mode: tiff_io::OpenMode::parse("r").expect("mode"),
+        clientdata_token: 0,
+    };
+    doc_ext(&mut reg, &ident).expect("null ptr slot no-ops");
+    slot.store(&mut dummy_handle as *mut TiffHandle as usize, Ordering::Release);
+    doc_ext(&mut reg, &ident).expect("bound extender executes");
+    let _ = set_c_tag_extender(prev_ext);
+    if prev_ext.is_none() {
+        assert!(get_c_tag_extender().is_none());
+    }
 }

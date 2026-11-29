@@ -32,13 +32,14 @@ use std::io;
 use std::mem::{align_of, offset_of, size_of};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use tiff_core::alloc::OpenOptions;
 use tiff_core::color::{CieLabToRgb, TiffDisplay};
 use tiff_core::error::{DiagArg, Diagnostic, TiffError, TiffResult};
 use tiff_core::tags::TiffDataType;
+use tiff_io::directory::{DocTagExtender, TiffDocument};
 use tiff_io::field::{FieldDescriptor, FieldInfo, FieldRegistry};
 use tiff_io::stream::{ClientIoOps, DiagnosticHandler, SeekOrigin};
 use tiff_codecs::TiffPipeline;
@@ -801,6 +802,60 @@ pub fn active_extender_registry(tif: *const TiffHandle) -> Option<*mut FieldRegi
             .find(|(handle_ptr, _)| *handle_ptr == key)
             .map(|(_, reg)| *reg)
     })
+}
+
+static GLOBAL_C_TAG_EXTENDER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+/// Installs the global C `TIFFExtendProc` callback (`TIFFSetTagExtender`), returning the
+/// previously installed callback.
+pub fn set_c_tag_extender(extender: TIFFExtendProc) -> TIFFExtendProc {
+    let ptr = match extender {
+        Some(f) => f as *mut c_void,
+        None => null_mut(),
+    };
+    let prev = GLOBAL_C_TAG_EXTENDER.swap(ptr, Ordering::AcqRel);
+    if prev.is_null() {
+        None
+    } else {
+        // SAFETY: Pointer came from a valid `TIFFExtendProc` function pointer of identical size.
+        Some(unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut TiffHandle)>(prev) })
+    }
+}
+
+/// Returns the currently installed global C `TIFFExtendProc` callback.
+pub fn get_c_tag_extender() -> TIFFExtendProc {
+    let ptr = GLOBAL_C_TAG_EXTENDER.load(Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: Pointer came from a valid `TIFFExtendProc` function pointer of identical size.
+        Some(unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut TiffHandle)>(ptr) })
+    }
+}
+
+/// Constructs a per-document [`DocTagExtender`] bridging C `TIFFExtendProc` callbacks into
+/// [`TiffDocument::default_directory`] via the thread-local active-extender stack.
+pub fn make_c_doc_tag_extender(tif_ptr_slot: Arc<AtomicUsize>) -> DocTagExtender {
+    Arc::new(move |reg, _identity| {
+        let Some(ext) = get_c_tag_extender() else {
+            return Ok(());
+        };
+        let tif_ptr = tif_ptr_slot.load(Ordering::Acquire) as *mut TiffHandle;
+        if tif_ptr.is_null() {
+            return Ok(());
+        }
+        // SAFETY: `reg` stays uniquely borrowed across `ext(tif_ptr)` until `_guard` drops.
+        let _guard = unsafe { push_active_extender(tif_ptr, reg as *mut FieldRegistry) };
+        // SAFETY: Caller installed a valid `TIFFExtendProc` expecting a live `TIFF *`.
+        unsafe { ext(tif_ptr) };
+        Ok(())
+    })
+}
+
+/// Ensures `pipe` resets its directory caches cleanly via `TiffDocument::free_directory` too.
+#[allow(dead_code)]
+pub fn cleanup_handle_doc_caches(doc: &mut TiffDocument) {
+    doc.free_directory();
 }
 
 /// [`ClientIoOps`] implementation delegating positional/callback I/O to C `TIFF*Proc` pointers
