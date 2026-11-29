@@ -33,6 +33,11 @@
 #include <cstdint>
 #include <cstdio>
 
+static_assert(sizeof(std::streamsize) == sizeof(tmsize_t),
+              "std::streamsize must match tmsize_t width");
+static_assert(sizeof(std::ios::off_type) == sizeof(uint64_t),
+              "std::ios::off_type must match uint64_t width");
+
 namespace {
 
 struct TiffIsData {
@@ -60,9 +65,6 @@ static tmsize_t _tiffisReadProc(thandle_t fd, void *buf, tmsize_t size) {
             return static_cast<tmsize_t>(-1);
         }
         std::streamsize request_size = static_cast<std::streamsize>(size);
-        if (static_cast<tmsize_t>(request_size) != size) {
-            return static_cast<tmsize_t>(-1);
-        }
         data->stream->read(static_cast<char *>(buf), request_size);
         return static_cast<tmsize_t>(data->stream->gcount());
     } catch (...) {
@@ -82,9 +84,6 @@ static tmsize_t _tiffosWriteProc(thandle_t fd, void *buf, tmsize_t size) {
             return static_cast<tmsize_t>(-1);
         }
         std::streamsize request_size = static_cast<std::streamsize>(size);
-        if (static_cast<tmsize_t>(request_size) != size) {
-            return static_cast<tmsize_t>(-1);
-        }
         os->write(static_cast<const char *>(buf), request_size);
         if (os->fail()) {
             return static_cast<tmsize_t>(-1);
@@ -130,17 +129,11 @@ static uint64_t _tiffosSeekProc(thandle_t fd, uint64_t off, int whence) {
             }
             case SEEK_CUR: {
                 std::ios::off_type offset = static_cast<std::ios::off_type>(off);
-                if (static_cast<uint64_t>(offset) != off) {
-                    return static_cast<uint64_t>(-1);
-                }
                 os->seekp(offset, std::ios::cur);
                 break;
             }
             case SEEK_END: {
                 std::ios::off_type offset = static_cast<std::ios::off_type>(off);
-                if (static_cast<uint64_t>(offset) != off) {
-                    return static_cast<uint64_t>(-1);
-                }
                 os->seekp(offset, std::ios::end);
                 break;
             }
@@ -149,7 +142,9 @@ static uint64_t _tiffosSeekProc(thandle_t fd, uint64_t off, int whence) {
         }
 
         // Work around ostringstream refusing to seek past EOF by zero-filling intermediate gap.
-        if (os->fail()) {
+        // Only applies to forward seeks (SEEK_SET or positive SEEK_CUR/SEEK_END offset); negative
+        // SEEK_CUR/SEEK_END offsets that seek before BOF must fail rather than wrap to 2^64.
+        if (os->fail() && (whence == SEEK_SET || static_cast<std::ios::off_type>(off) > 0)) {
             std::ios::iostate old_state = os->rdstate();
             std::ios::pos_type origin = std::ios::pos_type(-1);
 
@@ -169,15 +164,17 @@ static uint64_t _tiffosSeekProc(thandle_t fd, uint64_t off, int whence) {
             }
             os->clear(old_state);
 
-            if (origin != std::ios::pos_type(-1)) {
+            if (origin != std::ios::pos_type(-1) && static_cast<std::streamoff>(origin) >= 0) {
                 uint64_t orig_u = static_cast<uint64_t>(origin);
                 uint64_t start_u = static_cast<uint64_t>(data->start_pos);
-                if (off <= UINT64_MAX - orig_u && (orig_u + off) > start_u) {
+                if (off <= static_cast<uint64_t>(INT64_MAX) - orig_u && (orig_u + off) > start_u) {
                     uint64_t target = orig_u + off;
                     os->clear(os->rdstate() & ~std::ios::failbit);
                     os->seekp(0, std::ios::end);
                     std::ios::pos_type end_pos = os->tellp();
-                    if (end_pos != std::ios::pos_type(-1) && target >= static_cast<uint64_t>(end_pos)) {
+                    if (end_pos != std::ios::pos_type(-1) &&
+                        static_cast<std::streamoff>(end_pos) >= 0 &&
+                        target >= static_cast<uint64_t>(end_pos)) {
                         uint64_t num_fill = target - static_cast<uint64_t>(end_pos);
                         for (uint64_t i = 0; i < num_fill; i++) {
                             os->put('\0');
@@ -225,17 +222,11 @@ static uint64_t _tiffisSeekProc(thandle_t fd, uint64_t off, int whence) {
             }
             case SEEK_CUR: {
                 std::ios::off_type offset = static_cast<std::ios::off_type>(off);
-                if (static_cast<uint64_t>(offset) != off) {
-                    return static_cast<uint64_t>(-1);
-                }
                 is->seekg(offset, std::ios::cur);
                 break;
             }
             case SEEK_END: {
                 std::ios::off_type offset = static_cast<std::ios::off_type>(off);
-                if (static_cast<uint64_t>(offset) != off) {
-                    return static_cast<uint64_t>(-1);
-                }
                 is->seekg(offset, std::ios::end);
                 break;
             }

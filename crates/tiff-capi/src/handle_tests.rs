@@ -363,6 +363,61 @@ fn test_client_io_ops_and_tiff_handle_slots() {
     assert!(bad_ops.write(&[1]).is_err());
     assert!(bad_ops.seek(u64::MAX, SeekOrigin::Start).is_err());
 
+    unsafe extern "C" fn over_rw(_: ThandleT, _: *mut c_void, len: TmsizeT) -> TmsizeT {
+        len.saturating_add(1)
+    }
+    let mut over_ops = CClientIoOps::new(
+        Arc::clone(&cd_arc),
+        ClientProcs {
+            read_proc: Some(over_rw),
+            write_proc: Some(over_rw),
+            ..ClientProcs::default()
+        },
+    );
+    assert!(over_ops.read(&mut rbuf).is_err());
+    assert!(over_ops.write(&[1]).is_err());
+
+    {
+        let mut cleanup_target = Box::new(MockTarget {
+            data: Vec::new(),
+            pos: 0,
+            fail_close: false,
+            fail_size: false,
+        });
+        let cleanup_cd = Arc::new(AtomicUsize::new(
+            &mut *cleanup_target as *mut MockTarget as usize,
+        ));
+        let cleanup_ops = CClientIoOps::new(
+            cleanup_cd,
+            ClientProcs {
+                read_proc: Some(mock_read),
+                write_proc: Some(mock_write),
+                seek_proc: Some(mock_seek),
+                close_proc: Some(mock_close),
+                size_proc: Some(mock_size),
+                map_proc: None,
+                unmap_proc: None,
+            },
+        );
+        let client_io =
+            tiff_io::stream::ClientCallbackIo::new(Box::new(cleanup_ops), "cleanup_doc.tif");
+        let mut cleanup_doc = TiffDocument::open_client(
+            client_io,
+            "w",
+            tiff_core::alloc::OpenOptions::default(),
+            Arc::new(CapiDiagnosticHandler::new(
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicUsize::new(0)),
+                HandleOpenOpts::default(),
+            )),
+            None,
+            0,
+            None,
+        )
+        .expect("open cleanup_doc");
+        cleanup_handle_doc_caches(&mut cleanup_doc);
+    }
+
     let mut empty_ops = CClientIoOps::new(Arc::new(AtomicUsize::new(0)), ClientProcs::default());
     assert!(empty_ops.read(&mut rbuf).is_err());
     assert!(empty_ops.write(&[1]).is_err());
