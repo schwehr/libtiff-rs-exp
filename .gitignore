@@ -1,0 +1,13 @@
+target/
+dist/
+coverage/
+*.profraw
+*.profdata
+*.gcda
+*.gcno
+*.gcov
+*.o
+*.so
+*.so.*
+*.a
+.DS_Store
