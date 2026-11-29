@@ -270,19 +270,44 @@ int main(void) {
 EOF
 
 CC_BIN="${CC:-gcc}"
-echo "=== Building C comparison benchmark against $SYS_LIBTIFF ==="
-"$CC_BIN" -O3 "$C_SRC" "$SYS_LIBTIFF" -Wl,-rpath,/usr/lib/x86_64-linux-gnu -o "$C_BIN"
+DIST_DIR="${DIST_DIR:-$ROOT/dist}"
+DIST_LIB="$DIST_DIR/lib"
+DIST_INC="$DIST_DIR/include"
+OUR_LIBTIFF="$DIST_LIB/libtiff.so.6"
+
+if [ ! -f "$OUR_LIBTIFF" ] || [ ! -f "$DIST_INC/tiffio.h" ]; then
+    echo "=== Building missing release artifacts in $DIST_DIR ==="
+    DIST_DIR="$DIST_DIR" "$ROOT/scripts/build_release_libs.sh" release
+fi
+
+C_BIN_SYS="$TMP_DIR/c_bench_sys"
+C_BIN_OURS="$TMP_DIR/c_bench_ours"
+
+echo "=== Building C comparison benchmark against System $SYS_LIBTIFF ==="
+"$CC_BIN" -O3 "$C_SRC" "$SYS_LIBTIFF" -Wl,-rpath,/usr/lib/x86_64-linux-gnu -o "$C_BIN_SYS"
+
+echo "=== Building C comparison benchmark against libtiff-rs C ABI ($OUR_LIBTIFF) ==="
+"$CC_BIN" -O3 -I"$DIST_INC" "$C_SRC" "$OUR_LIBTIFF" -Wl,-rpath,"$DIST_LIB" -o "$C_BIN_OURS"
+
+if ! ldd "$C_BIN_OURS" | grep -Fq "$(readlink -f "$DIST_LIB")"; then
+    echo "ERROR: c_bench_ours did not resolve libtiff.so.6 from $DIST_LIB" >&2
+    ldd "$C_BIN_OURS" >&2
+    exit 1
+fi
 
 echo "=== Building Rust release codec benchmark (tiff-codecs/examples/codec_bench.rs) ==="
 cargo build --release -p tiff-codecs --example codec_bench --quiet
 RS_BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/examples/codec_bench"
 
 RS_OUT="$TMP_DIR/rs.txt"
-C_OUT="$TMP_DIR/c.txt"
-"$RS_BIN" > "$RS_OUT"
-"$C_BIN" > "$C_OUT"
+C_OURS_OUT="$TMP_DIR/c_ours.txt"
+C_SYS_OUT="$TMP_DIR/c_sys.txt"
 
-python3 - "$RS_OUT" "$C_OUT" <<'PY'
+"$RS_BIN" > "$RS_OUT"
+LD_LIBRARY_PATH="$DIST_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$C_BIN_OURS" > "$C_OURS_OUT"
+"$C_BIN_SYS" > "$C_SYS_OUT"
+
+python3 - "$RS_OUT" "$C_OURS_OUT" "$C_SYS_OUT" <<'PY'
 import sys
 
 def parse(path):
@@ -299,17 +324,30 @@ def parse(path):
     return order, rows
 
 order, rs = parse(sys.argv[1])
-_, c = parse(sys.argv[2])
+_, ours = parse(sys.argv[2])
+_, c_sys = parse(sys.argv[3])
 
 print("")
-print("=== Codec Throughput Comparison: libtiff-rs vs system libtiff.so.6 ===")
-print(f"{'Codec':<24} | {'Rust Enc':>12} | {'C Enc':>12} | {'Enc Ratio':>9} | {'Rust Dec':>12} | {'C Dec':>12} | {'Dec Ratio':>9} | {'Rust Bytes':>11} | {'C Bytes':>11}")
-print("-" * 134)
+print("=== Codec Throughput Comparison (MB/s): Rust tiff-codecs vs libtiff-rs C ABI (dist/lib/libtiff.so.6) vs System libtiff.so.6 ===")
+header = (
+    f"{'Codec':<22} | {'Rust Enc':>8} | {'C-ABI Enc':>9} | {'Sys Enc':>8} | {'R/Sys':>6} | {'C/Sys':>6} | "
+    f"{'Rust Dec':>8} | {'C-ABI Dec':>9} | {'Sys Dec':>8} | {'R/Sys':>6} | {'C/Sys':>6} | "
+    f"{'Rust B':>8} | {'C-ABI B':>8} | {'Sys B':>8}"
+)
+print(header)
+print("-" * len(header))
 for label in order:
     r_enc, r_dec, r_sz = rs[label]
-    c_enc, c_dec, c_sz = c[label]
-    enc_ratio = r_enc / c_enc if c_enc > 0 else 0.0
-    dec_ratio = r_dec / c_dec if c_dec > 0 else 0.0
-    print(f"{label:<24} | {r_enc:7.1f} MB/s | {c_enc:7.1f} MB/s | {enc_ratio:8.2f}x | {r_dec:7.1f} MB/s | {c_dec:7.1f} MB/s | {dec_ratio:8.2f}x | {r_sz:11d} | {c_sz:11d}")
+    o_enc, o_dec, o_sz = ours[label]
+    s_enc, s_dec, s_sz = c_sys[label]
+    r_enc_ratio = r_enc / s_enc if s_enc > 0 else 0.0
+    o_enc_ratio = o_enc / s_enc if s_enc > 0 else 0.0
+    r_dec_ratio = r_dec / s_dec if s_dec > 0 else 0.0
+    o_dec_ratio = o_dec / s_dec if s_dec > 0 else 0.0
+    print(
+        f"{label:<22} | {r_enc:8.1f} | {o_enc:9.1f} | {s_enc:8.1f} | {r_enc_ratio:5.2f}x | {o_enc_ratio:5.2f}x | "
+        f"{r_dec:8.1f} | {o_dec:9.1f} | {s_dec:8.1f} | {r_dec_ratio:5.2f}x | {o_dec_ratio:5.2f}x | "
+        f"{r_sz:8d} | {o_sz:8d} | {s_sz:8d}"
+    )
 print("")
 PY
