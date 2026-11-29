@@ -11,12 +11,12 @@
 - [x] Pass Stage 0 4-model code review (`fable-5.2-high`, `gemini-4-neon-high`, `opus-5.5-high`, `auto`) and resolve all findings in `BUGS.md`
 
 ## Stage 1: `tiff-core` (`#![forbid(unsafe_code)]`, tests in `*_tests.rs`)
-- [ ] Implement `tags.rs`: all TIFF/EXIF/GPS/pseudo tags, compression/photometric/sample/predictor/orientation/fax constants, `TiffDataType` & `data_width`
-- [ ] Implement `error.rs`, `math.rs`, `alloc.rs`: `TiffError`, structured `Diagnostic` (preserving upstream `fmt` templates), exact LibTIFF 4.7.2 checked math (`multiply_*`, `add_*`, `cast_*`, `compute_*`, `clamp_*`), `OpenOptions` & `AllocTracker` with `try_reserve_exact`
-- [ ] Implement `swab.rs`: endian swap helpers (`u16`, `u32`, `u64`, `f32`, `f64`, `triples`, arrays) & `BitRevTable` / `reverse_bits`
-- [ ] Implement `color.rs`: `YCbCrToRgb`, `CieLabToRgb`, and SGI LogL/LogLuv/uv/XYZ math (verified vs upstream formulas & edge inputs)
-- [ ] Pass `cargo test -p tiff-core`, `./scripts/check_hygiene.sh`, and `./scripts/coverage.sh -p tiff-core` (>= 98% production lines & regions)
-- [ ] Pass Stage 1 4-model code review and close all findings in `BUGS.md`
+- [x] Implement `tags.rs`: all TIFF/EXIF/GPS/pseudo tags, compression/photometric/sample/predictor/orientation/fax constants, `TiffDataType` & `data_width`
+- [x] Implement `error.rs`, `math.rs`, `alloc.rs`: `TiffError`, structured `Diagnostic` (preserving upstream `fmt` templates), exact LibTIFF 4.7.2 checked math (`multiply_*`, `add_*`, `cast_*`, `compute_*`, `clamp_*`), `OpenOptions` & `AllocTracker` with `try_reserve_exact`
+- [x] Implement `swab.rs`: endian swap helpers (`u16`, `u32`, `u64`, `f32`, `f64`, `triples`, arrays) & `BitRevTable` / `reverse_bits`
+- [x] Implement `color.rs`: `YCbCrToRgb`, `CieLabToRgb`, and SGI LogL/LogLuv/uv/XYZ math (verified vs upstream formulas & edge inputs)
+- [x] Pass `cargo test -p tiff-core`, `./scripts/check_hygiene.sh`, and `./scripts/coverage.sh -p tiff-core` (>= 98% production lines & regions)
+- [x] Pass Stage 1 4-model code review and close all findings in `BUGS.md`
 
 ## Stage 2: `tiff-io` (`#![forbid(unsafe_code)]`, tests in `*_tests.rs`)
 - [ ] Implement `stream.rs` & `header.rs`: `TiffIo` backends (`FileIo` via `pread`, `FdIo`, `MemoryIo`, `ClientCallbackIo`), mode parser (`r/w/a/+/4/8/m/D/O/...`), Classic/BigTIFF/MDI headers

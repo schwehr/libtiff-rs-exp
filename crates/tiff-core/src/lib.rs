@@ -36,7 +36,7 @@ pub mod tags;
 #[cfg(test)]
 mod lib_tests;
 
-/// Returns the crate version string for smoke testing Stage 0 scaffolding.
+/// Returns the `tiff-core` library version string.
 pub fn core_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }

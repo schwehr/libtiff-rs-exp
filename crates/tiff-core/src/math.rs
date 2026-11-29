@@ -40,82 +40,86 @@ const _: () =
 ///
 /// Zero operands return `Ok(0)`; overflow produces [`TiffError::IntegerOverflow`] with
 /// `"Integer overflow in %s"`.
-pub fn multiply_32(first: u32, second: u32, module: &'static str) -> TiffResult<u32> {
+pub fn multiply_32(first: u32, second: u32, module: &str) -> TiffResult<u32> {
     first
         .checked_mul(second)
-        .ok_or_else(|| TiffError::integer_overflow(module))
+        .ok_or_else(|| TiffError::integer_overflow(module.to_owned()))
 }
 
 /// Checked `u64` multiplication matching `_TIFFMultiply64`.
 ///
 /// Zero operands return `Ok(0)`; overflow produces [`TiffError::IntegerOverflow`] with
 /// `"Integer overflow in %s"`.
-pub fn multiply_64(first: u64, second: u64, module: &'static str) -> TiffResult<u64> {
+pub fn multiply_64(first: u64, second: u64, module: &str) -> TiffResult<u64> {
     first
         .checked_mul(second)
-        .ok_or_else(|| TiffError::integer_overflow(module))
+        .ok_or_else(|| TiffError::integer_overflow(module.to_owned()))
 }
 
 /// Checked `u64` addition matching `_TIFFAdd64`.
-pub fn add_64(first: u64, second: u64, module: &'static str) -> TiffResult<u64> {
+pub fn add_64(first: u64, second: u64, module: &str) -> TiffResult<u64> {
     first
         .checked_add(second)
-        .ok_or_else(|| TiffError::integer_overflow(module))
+        .ok_or_else(|| TiffError::integer_overflow(module.to_owned()))
 }
 
 /// Checked positive `isize` (`tmsize_t`) multiplication matching `_TIFFMultiplySSize`.
 ///
 /// Rejects `first <= 0` or `second <= 0` with `"Invalid argument to _TIFFMultiplySSize() in %s"`,
 /// and rejects products exceeding `isize::MAX` with `"Integer overflow in %s"`.
-pub fn multiply_ssize(first: isize, second: isize, module: &'static str) -> TiffResult<isize> {
+pub fn multiply_ssize(first: isize, second: isize, module: &str) -> TiffResult<isize> {
     if first <= 0 || second <= 0 {
-        return Err(TiffError::invalid_argument(module, FMT_INVALID_MUL_SSIZE));
+        return Err(TiffError::invalid_argument(
+            module.to_owned(),
+            FMT_INVALID_MUL_SSIZE,
+        ));
     }
     first
         .checked_mul(second)
-        .ok_or_else(|| TiffError::integer_overflow(module))
+        .ok_or_else(|| TiffError::integer_overflow(module.to_owned()))
 }
 
 /// Checked non-negative `isize` (`tmsize_t`) addition matching `_TIFFAddSSize`.
 ///
 /// Rejects `first < 0` or `second < 0` with `"Invalid argument to _TIFFAddSSize() in %s"`
 /// (allowing `0`), and rejects sums exceeding `isize::MAX` with `"Integer overflow in %s"`.
-pub fn add_ssize(first: isize, second: isize, module: &'static str) -> TiffResult<isize> {
+pub fn add_ssize(first: isize, second: isize, module: &str) -> TiffResult<isize> {
     if first < 0 || second < 0 {
-        return Err(TiffError::invalid_argument(module, FMT_INVALID_ADD_SSIZE));
+        return Err(TiffError::invalid_argument(
+            module.to_owned(),
+            FMT_INVALID_ADD_SSIZE,
+        ));
     }
     first
         .checked_add(second)
-        .ok_or_else(|| TiffError::integer_overflow(module))
+        .ok_or_else(|| TiffError::integer_overflow(module.to_owned()))
 }
 
 /// Checked conversion from `u64` to `isize` (`tmsize_t`) matching `_TIFFCastUInt64ToSSize`.
 ///
 /// Rejects values exceeding [`TIFF_TMSIZE_T_MAX`] with `"Integer overflow"`.
-pub fn cast_u64_to_ssize(val: u64, module: &'static str) -> TiffResult<isize> {
-    isize::try_from(val).map_err(|_| TiffError::integer_overflow_unnamed(module))
+pub fn cast_u64_to_ssize(val: u64, module: &str) -> TiffResult<isize> {
+    isize::try_from(val).map_err(|_| TiffError::integer_overflow_unnamed(module.to_owned()))
 }
 
 /// Checked conversion from `u64` to `u32` matching `_TIFFCastUInt64ToUInt32`.
 ///
 /// Rejects values exceeding `u32::MAX` with `"Integer overflow"`.
-pub fn cast_u64_to_u32(val: u64, module: &'static str) -> TiffResult<u32> {
-    u32::try_from(val).map_err(|_| TiffError::integer_overflow_unnamed(module))
+pub fn cast_u64_to_u32(val: u64, module: &str) -> TiffResult<u32> {
+    u32::try_from(val).map_err(|_| TiffError::integer_overflow_unnamed(module.to_owned()))
 }
+
+const _: () = assert!(u32::MAX as u128 <= isize::MAX as u128);
 
 /// Computes byte offset of `row` matching `_TIFFComputeRowOffset`.
 ///
 /// Returns `Ok(0)` immediately when `row == 0` (even if `row_size <= 0`), and delegates to
 /// [`multiply_ssize`] when `row > 0`.
-pub fn compute_row_offset(row_size: isize, row: u32, module: &'static str) -> TiffResult<isize> {
+pub fn compute_row_offset(row_size: isize, row: u32, module: &str) -> TiffResult<isize> {
     if row == 0 {
         return Ok(0);
     }
-    #[cfg(target_pointer_width = "32")]
-    let row_ssize = isize::try_from(row).map_err(|_| TiffError::integer_overflow(module))?;
-    #[cfg(not(target_pointer_width = "32"))]
-    let row_ssize = row as isize;
-    multiply_ssize(row_size, row_ssize, module)
+    multiply_ssize(row_size, row as isize, module)
 }
 
 /// Computes bit offset `pixel * spp * bps` matching `_TIFFComputeBitOffset`.
@@ -139,10 +143,10 @@ pub const fn compute_row_size_64(width: u32, spp: u16, bps: u16) -> u64 {
 }
 
 /// Overflow-safe ceiling division `ceil(x / y)` (`TIFFhowmany_64`), rejecting `y == 0`.
-pub fn howmany_64(x: u64, y: u64, module: &'static str) -> TiffResult<u64> {
+pub fn howmany_64(x: u64, y: u64, module: &str) -> TiffResult<u64> {
     if y == 0 {
         return Err(TiffError::invalid_argument(
-            module,
+            module.to_owned(),
             "Division by zero in %s",
         ));
     }
@@ -151,7 +155,7 @@ pub fn howmany_64(x: u64, y: u64, module: &'static str) -> TiffResult<u64> {
 
 /// Overflow-safe round-up of `x` to a multiple of `y` (`TIFFroundup_64`), rejecting `y == 0`
 /// or `u64` overflow.
-pub fn roundup_64(x: u64, y: u64, module: &'static str) -> TiffResult<u64> {
+pub fn roundup_64(x: u64, y: u64, module: &str) -> TiffResult<u64> {
     let blocks = howmany_64(x, y, module)?;
     multiply_64(blocks, y, module)
 }

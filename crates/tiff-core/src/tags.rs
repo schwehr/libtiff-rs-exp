@@ -126,6 +126,16 @@ impl TiffDataType {
             None => 0,
         }
     }
+
+    /// Returns the byte width for a raw `u32` type code matching C `TIFFDataWidth(TIFFDataType)`
+    /// without truncating values `>= 65536`.
+    pub const fn data_width_from_u32(raw: u32) -> u32 {
+        if raw > u16::MAX as u32 {
+            0
+        } else {
+            Self::data_width_from_u16(raw as u16)
+        }
+    }
 }
 
 impl TryFrom<u16> for TiffDataType {
@@ -963,6 +973,7 @@ pub const TIFFTAG_ILLUMINANTDATA1: u32 = 52533;
 /// &data for the second calibration illuminant
 pub const TIFFTAG_ILLUMINANTDATA2: u32 = 52534;
 /// &data for the third calibration illuminant
+// Deliberately retains upstream `include/tiff.h` value `53535` (DNG 1.6 spec uses 52535) for ABI parity.
 pub const TIFFTAG_ILLUMINANTDATA3: u32 = 53535;
 /// dimensions of CFA pattern
 pub const TIFFTAG_EP_CFAREPEATPATTERNDIM: u32 = 33421;
@@ -1406,3 +1417,12 @@ pub const GPSTAG_DATESTAMP: u32 = 29;
 pub const GPSTAG_DIFFERENTIAL: u32 = 30;
 /// Indicates horizontal positioning errors in meters.
 pub const GPSTAG_GPSHPOSITIONINGERROR: u32 = 31;
+
+/// `TIFFPrintDirectory` formatting flags (`TIFFPRINT_*` in `include/tiffio.h`).
+pub const TIFFPRINT_NONE: i64 = 0x0;
+pub const TIFFPRINT_STRIPS: i64 = 0x1;
+pub const TIFFPRINT_CURVES: i64 = 0x2;
+pub const TIFFPRINT_COLORMAP: i64 = 0x4;
+pub const TIFFPRINT_JPEGQTABLES: i64 = 0x100;
+pub const TIFFPRINT_JPEGACTABLES: i64 = 0x200;
+pub const TIFFPRINT_JPEGDCTABLES: i64 = 0x200;

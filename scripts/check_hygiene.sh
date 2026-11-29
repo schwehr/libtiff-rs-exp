@@ -18,9 +18,9 @@ do
 done
 
 echo "=== Checking zero crates.io dependencies in Cargo.lock ==="
-if grep -q 'source = "registry+' "$ROOT/Cargo.lock"; then
-    echo "ERROR: Cargo.lock contains external crates.io registry dependencies!" >&2
-    grep -B2 'source = "registry+' "$ROOT/Cargo.lock" >&2
+if grep -Eq '^source = ' "$ROOT/Cargo.lock"; then
+    echo "ERROR: Cargo.lock contains external registry or git dependencies!" >&2
+    grep -n -B2 -E '^source = ' "$ROOT/Cargo.lock" >&2
     exit 1
 fi
 echo "OK: Zero crates.io dependencies in Cargo.lock."

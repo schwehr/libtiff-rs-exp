@@ -51,7 +51,6 @@ fn test_scalar_swab() {
     swab_f32(&mut vf32);
     assert_eq!(vf32.to_bits(), orig_f32_bits);
 
-    // Preserve exact bit pattern for signaling/payload NaNs across round-trip.
     let mut snan32 = f32::from_bits(0x7f80_1234);
     swab_f32(&mut snan32);
     assert_eq!(snan32.to_bits(), 0x3412_807f);
@@ -81,9 +80,10 @@ fn test_array_swab_empty_single_multi() {
     swab_array_of_u16(&mut one16);
     assert_eq!(one16, [0xcdab_u16]);
 
-    let mut arr16 = [0x0102_u16, 0x0304, 0x0506, 0x0708, 0xaabb];
+    let mut arr16: Vec<u16> = (0..73).map(|i| 0x0100 + i).collect();
+    let expected16: Vec<u16> = arr16.iter().map(|v| v.swap_bytes()).collect();
     swab_array_of_u16(&mut arr16);
-    assert_eq!(arr16, [0x0201_u16, 0x0403, 0x0605, 0x0807, 0xbbaa]);
+    assert_eq!(arr16, expected16);
 
     let mut empty32: [u32; 0] = [];
     swab_array_of_u32(&mut empty32);
@@ -92,9 +92,10 @@ fn test_array_swab_empty_single_multi() {
     swab_array_of_u32(&mut one32);
     assert_eq!(one32, [0x0403_0201_u32]);
 
-    let mut arr32 = [0x1122_3344_u32, 0x5566_7788, 0x99aa_bbcc];
+    let mut arr32: Vec<u32> = (0..67).map(|i| 0x1122_3300 + i).collect();
+    let expected32: Vec<u32> = arr32.iter().map(|v| v.swap_bytes()).collect();
     swab_array_of_u32(&mut arr32);
-    assert_eq!(arr32, [0x4433_2211_u32, 0x8877_6655, 0xccbb_aa99]);
+    assert_eq!(arr32, expected32);
 
     let mut empty64: [u64; 0] = [];
     swab_array_of_u64(&mut empty64);
@@ -103,14 +104,18 @@ fn test_array_swab_empty_single_multi() {
     swab_array_of_u64(&mut one64);
     assert_eq!(one64, [0x0807_0605_0403_0201_u64]);
 
-    let mut arr64 = [0x0102_0304_0506_0708_u64, 0x1122_3344_5566_7788];
+    let mut arr64: Vec<u64> = (0..65).map(|i| 0x0102_0304_0506_0700 + i).collect();
+    let expected64: Vec<u64> = arr64.iter().map(|v| v.swap_bytes()).collect();
     swab_array_of_u64(&mut arr64);
-    assert_eq!(arr64, [0x0807_0605_0403_0201_u64, 0x8877_6655_4433_2211]);
+    assert_eq!(arr64, expected64);
 
     let mut empty_f32: [f32; 0] = [];
     swab_array_of_f32(&mut empty_f32);
+    let mut one_f32 = [-0.0_f32];
+    swab_array_of_f32(&mut one_f32);
+    assert_eq!(one_f32[0].to_bits(), (-0.0_f32).to_bits().swap_bytes());
 
-    let mut arr_f32 = [1.0_f32, -2.5_f32, 0.0_f32];
+    let mut arr_f32 = [1.0_f32, -2.5_f32, -0.0_f32, f32::INFINITY, f32::NEG_INFINITY];
     let expected_f32: Vec<u32> = arr_f32.iter().map(|v| v.to_bits().swap_bytes()).collect();
     swab_array_of_f32(&mut arr_f32);
     assert_eq!(
@@ -120,8 +125,11 @@ fn test_array_swab_empty_single_multi() {
 
     let mut empty_f64: [f64; 0] = [];
     swab_array_of_f64(&mut empty_f64);
+    let mut one_f64 = [f64::INFINITY];
+    swab_array_of_f64(&mut one_f64);
+    assert_eq!(one_f64[0].to_bits(), f64::INFINITY.to_bits().swap_bytes());
 
-    let mut arr_f64 = [core::f64::consts::PI, -1e-12_f64];
+    let mut arr_f64 = [core::f64::consts::PI, -1e-12_f64, -0.0_f64, f64::NEG_INFINITY];
     let expected_f64: Vec<u64> = arr_f64.iter().map(|v| v.to_bits().swap_bytes()).collect();
     swab_array_of_f64(&mut arr_f64);
     assert_eq!(
@@ -134,39 +142,77 @@ fn test_array_swab_empty_single_multi() {
 fn test_swab_triples_and_byte_groups() {
     let mut empty: [u8; 0] = [];
     swab_array_of_triples(&mut empty);
+    swab_16bit_data(&mut empty);
+    swab_32bit_data(&mut empty);
+    swab_64bit_data(&mut empty);
 
     let mut short1 = [0xaa];
     swab_array_of_triples(&mut short1);
+    swab_16bit_data(&mut short1);
     assert_eq!(short1, [0xaa]);
 
-    let mut short2 = [0xaa, 0xbb];
-    swab_array_of_triples(&mut short2);
-    assert_eq!(short2, [0xaa, 0xbb]);
+    let mut short3 = [0xaa, 0xbb, 0xcc];
+    swab_32bit_data(&mut short3);
+    swab_64bit_data(&mut short3);
+    assert_eq!(short3, [0xaa, 0xbb, 0xcc]);
 
-    let mut single_triple = [1, 2, 3];
-    swab_array_of_triples(&mut single_triple);
-    assert_eq!(single_triple, [3, 2, 1]);
-
-    // Trailing 2 bytes beyond complete triples stay untouched.
-    let mut triples_with_tail = [1, 2, 3, 4, 5, 6, 7, 8];
+    let mut triples_with_tail: Vec<u8> = (0..101).collect();
+    let expected_triples: Vec<u8> = triples_with_tail
+        .chunks(3)
+        .flat_map(|c| {
+            if c.len() == 3 {
+                vec![c[2], c[1], c[0]]
+            } else {
+                c.to_vec()
+            }
+        })
+        .collect();
     swab_array_of_triples(&mut triples_with_tail);
-    assert_eq!(triples_with_tail, [3, 2, 1, 6, 5, 4, 7, 8]);
+    assert_eq!(triples_with_tail, expected_triples);
 
-    let mut b16 = [1, 2, 3, 4, 5];
+    let mut b16: Vec<u8> = (0..131).collect();
+    let exp16: Vec<u8> = b16
+        .chunks(2)
+        .flat_map(|c| if c.len() == 2 { vec![c[1], c[0]] } else { c.to_vec() })
+        .collect();
     swab_16bit_data(&mut b16);
-    assert_eq!(b16, [2, 1, 4, 3, 5]);
+    assert_eq!(b16, exp16);
 
-    let mut b32 = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let mut b32: Vec<u8> = (0..133).collect();
+    let exp32: Vec<u8> = b32
+        .chunks(4)
+        .flat_map(|c| {
+            if c.len() == 4 {
+                vec![c[3], c[2], c[1], c[0]]
+            } else {
+                c.to_vec()
+            }
+        })
+        .collect();
     swab_32bit_data(&mut b32);
-    assert_eq!(b32, [4, 3, 2, 1, 8, 7, 6, 5, 9]);
+    assert_eq!(b32, exp32);
 
-    let mut b64 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let mut b64: Vec<u8> = (0..139).collect();
+    let exp64: Vec<u8> = b64
+        .chunks(8)
+        .flat_map(|c| {
+            if c.len() == 8 {
+                let mut v = c.to_vec();
+                v.reverse();
+                v
+            } else {
+                c.to_vec()
+            }
+        })
+        .collect();
     swab_64bit_data(&mut b64);
-    assert_eq!(b64, [8, 7, 6, 5, 4, 3, 2, 1, 9, 10]);
+    assert_eq!(b64, exp64);
 }
 
 #[test]
 fn test_bit_rev_tables_and_reverse_bits() {
+    assert_eq!(build_no_bit_rev_table(), NO_BIT_REV_TABLE);
+    assert_eq!(build_bit_rev_table(), BIT_REV_TABLE);
     for i in 0..=255u8 {
         assert_eq!(NO_BIT_REV_TABLE[i as usize], i);
         assert_eq!(BIT_REV_TABLE[i as usize], i.reverse_bits());

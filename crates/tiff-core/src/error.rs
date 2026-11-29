@@ -24,6 +24,7 @@
 
 //! Error types and structured `printf`-template diagnostics matching LibTIFF 4.7.2.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::io;
 
@@ -34,6 +35,9 @@ mod error_tests;
 /// Result type alias using [`TiffError`].
 pub type TiffResult<T> = Result<T, TiffError>;
 
+/// Maximum field width or precision accepted by [`format_printf`] to prevent OOM DoS.
+pub const MAX_PRINTF_WIDTH: usize = 1024;
+
 /// Upstream LibTIFF error template for named integer overflows.
 pub const FMT_INTEGER_OVERFLOW_IN: &str = "Integer overflow in %s";
 /// Upstream LibTIFF error template for unnamed integer overflows.
@@ -41,7 +45,7 @@ pub const FMT_INTEGER_OVERFLOW: &str = "Integer overflow";
 /// Upstream LibTIFF error template when classic 32-bit file size is exceeded.
 pub const FMT_MAX_FILE_SIZE_EXCEEDED: &str = "Maximum TIFF file size exceeded";
 /// Upstream LibTIFF warning template for unrecognized IFD tags.
-pub const FMT_UNKNOWN_FIELD: &str = "Unknown field with tag %d (0x%x) encountered";
+pub const FMT_UNKNOWN_FIELD: &str = "Unknown field with tag %u (0x%x) encountered";
 /// Upstream LibTIFF error template for invalid signed multiply arguments.
 pub const FMT_INVALID_MUL_SSIZE: &str = "Invalid argument to _TIFFMultiplySSize() in %s";
 /// Upstream LibTIFF error template for invalid signed add arguments.
@@ -55,21 +59,26 @@ pub const FMT_ALLOC_CUMULATED_LIMIT: &str =
 /// Upstream LibTIFF error template when an element allocation fails or overflows.
 pub const FMT_ALLOC_FAILED_ELEMENTS: &str =
     "Failed to allocate memory for %s (%ld elements of %ld bytes each)";
+/// Upstream LibTIFF warning template for cyclic IFD chains.
+pub const FMT_IFD_LOOP: &str =
+    "TIFF directory %d has IFD looping to directory %u at offset 0x%lx (%lu)";
+/// Upstream LibTIFF error template when a required directory field is missing.
+pub const FMT_MISSING_TAG: &str = "TIFF directory is missing required \"%s\" field";
 
 /// Typed argument for a structured [`Diagnostic`], preserving C `va_list` argument width.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DiagArg {
     /// String argument (`%s`).
     Str(String),
-    /// Signed 32-bit integer (`%d`, `%i`).
+    /// Signed 32-bit integer (`%d`, `%i`, `%c`).
     I32(i32),
-    /// Unsigned 32-bit integer (`%u`, `%x`, `%X`).
+    /// Unsigned 32-bit integer (`%u`, `%x`, `%X`, `%o`).
     U32(u32),
     /// Signed 64-bit integer (`%ld`, `%zd`).
     I64(i64),
     /// Unsigned 64-bit integer (`%lu`, `%lx`, `%lX`, `%zu`).
     U64(u64),
-    /// Double-precision floating-point argument (`%f`, `%g`).
+    /// Double-precision floating-point argument (`%f`, `%g`, `%e`).
     F64(f64),
 }
 
@@ -84,12 +93,16 @@ impl DiagArg {
         }
     }
 
-    fn as_u64(&self) -> Option<u64> {
+    fn as_u64_for_printf(&self, is_long: bool) -> Option<u64> {
         match *self {
             Self::U32(v) => Some(u64::from(v)),
             Self::U64(v) => Some(v),
-            Self::I32(v) => u64::try_from(v).ok(),
-            Self::I64(v) => u64::try_from(v).ok(),
+            Self::I32(v) => Some(if is_long {
+                (v as i64) as u64
+            } else {
+                u64::from(v as u32)
+            }),
+            Self::I64(v) => Some(v as u64),
             Self::Str(_) | Self::F64(_) => None,
         }
     }
@@ -126,8 +139,8 @@ impl DiagArg {
 pub struct Diagnostic {
     /// `true` for warning diagnostics (`TIFFWarning*`), `false` for errors (`TIFFError*`).
     pub is_warning: bool,
-    /// Originating LibTIFF module/function name (e.g. `"TIFFReadDirectory"`).
-    pub module: &'static str,
+    /// Originating LibTIFF module/function name or file handle name (e.g. `"TIFFReadDirectory"`).
+    pub module: Cow<'static, str>,
     /// Upstream `printf`-style format string template.
     pub fmt: &'static str,
     /// Typed arguments corresponding to placeholders in `fmt`.
@@ -136,20 +149,28 @@ pub struct Diagnostic {
 
 impl Diagnostic {
     /// Constructs an error diagnostic.
-    pub fn error(module: &'static str, fmt: &'static str, args: Vec<DiagArg>) -> Self {
+    pub fn error(
+        module: impl Into<Cow<'static, str>>,
+        fmt: &'static str,
+        args: Vec<DiagArg>,
+    ) -> Self {
         Self {
             is_warning: false,
-            module,
+            module: module.into(),
             fmt,
             args,
         }
     }
 
     /// Constructs a warning diagnostic.
-    pub fn warning(module: &'static str, fmt: &'static str, args: Vec<DiagArg>) -> Self {
+    pub fn warning(
+        module: impl Into<Cow<'static, str>>,
+        fmt: &'static str,
+        args: Vec<DiagArg>,
+    ) -> Self {
         Self {
             is_warning: true,
-            module,
+            module: module.into(),
             fmt,
             args,
         }
@@ -172,9 +193,32 @@ impl fmt::Display for Diagnostic {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PrintfSpec {
+    alt_form: bool,
+    zero_pad: bool,
+    left_align: bool,
+    plus_sign: bool,
+    space_sign: bool,
+    is_long: bool,
+    width: usize,
+    precision: Option<usize>,
+}
+
+fn parse_capped_uint(bytes: &[u8], i: &mut usize) -> usize {
+    let mut val = 0_usize;
+    while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+        let d = (bytes[*i] - b'0') as usize;
+        val = val.saturating_mul(10).saturating_add(d).min(MAX_PRINTF_WIDTH);
+        *i += 1;
+    }
+    val
+}
+
 /// Formats a C `printf`-style format string using typed [`DiagArg`] values.
 ///
-/// Never panics on malformed format specifiers or mismatched argument counts.
+/// UTF-8 safe and bounded (`width`/`precision` capped at [`MAX_PRINTF_WIDTH`]) so untrusted
+/// format strings cannot panic on non-ASCII char boundaries or trigger OOM aborts.
 pub fn format_printf(fmt_str: &str, args: &[DiagArg]) -> String {
     let bytes = fmt_str.as_bytes();
     let mut out = String::with_capacity(fmt_str.len());
@@ -203,35 +247,43 @@ pub fn format_printf(fmt_str: &str, args: &[DiagArg]) -> String {
             continue;
         }
 
-        // Parse optional flags (`#`, `0`), width, `.precision`, and length (`l`/`ll`/`z`).
-        let mut alt_form = false;
-        let mut zero_pad = false;
-        while i < bytes.len() && matches!(bytes[i], b'#' | b'0') {
-            if bytes[i] == b'#' {
-                alt_form = true;
-            } else {
-                zero_pad = true;
+        let mut spec = PrintfSpec {
+            alt_form: false,
+            zero_pad: false,
+            left_align: false,
+            plus_sign: false,
+            space_sign: false,
+            is_long: false,
+            width: 0,
+            precision: None,
+        };
+
+        while i < bytes.len() && matches!(bytes[i], b'#' | b'0' | b'-' | b'+' | b' ') {
+            match bytes[i] {
+                b'#' => spec.alt_form = true,
+                b'0' => spec.zero_pad = true,
+                b'-' => spec.left_align = true,
+                b'+' => spec.plus_sign = true,
+                b' ' => spec.space_sign = true,
+                _ => unreachable!(),
             }
             i += 1;
         }
-
-        let width_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
+        if spec.left_align {
+            spec.zero_pad = false;
         }
-        let width: usize = fmt_str[width_start..i].parse().unwrap_or(0);
 
-        let mut precision: Option<usize> = None;
+        spec.width = parse_capped_uint(bytes, &mut i);
+
         if i < bytes.len() && bytes[i] == b'.' {
             i += 1;
-            let prec_start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            precision = Some(fmt_str[prec_start..i].parse().unwrap_or(0));
+            spec.precision = Some(parse_capped_uint(bytes, &mut i));
         }
 
         while i < bytes.len() && matches!(bytes[i], b'l' | b'z' | b'h') {
+            if matches!(bytes[i], b'l' | b'z') {
+                spec.is_long = true;
+            }
             i += 1;
         }
 
@@ -240,14 +292,15 @@ pub fn format_printf(fmt_str: &str, args: &[DiagArg]) -> String {
             break;
         }
 
-        let conv = bytes[i];
-        i += 1;
+        // Advance by full UTF-8 character width so multi-byte characters after '%' never panic.
+        let ch = fmt_str[i..].chars().next().expect("i < bytes.len()");
+        i += ch.len_utf8();
         let Some(arg) = args.get(arg_idx) else {
             out.push_str(&fmt_str[spec_start..i]);
             continue;
         };
 
-        if format_specifier(&mut out, conv, arg, alt_form, zero_pad, width, precision) {
+        if ch.is_ascii() && format_specifier(&mut out, ch as u8, arg, spec) {
             arg_idx += 1;
         } else {
             out.push_str(&fmt_str[spec_start..i]);
@@ -257,100 +310,137 @@ pub fn format_printf(fmt_str: &str, args: &[DiagArg]) -> String {
     out
 }
 
-fn format_specifier(
-    out: &mut String,
-    conv: u8,
-    arg: &DiagArg,
-    alt_form: bool,
-    zero_pad: bool,
-    width: usize,
-    precision: Option<usize>,
-) -> bool {
+fn pad_field(out: &mut String, prefix: &str, body: &str, spec: PrintfSpec) {
+    let content_len = prefix.len() + body.len();
+    if spec.width <= content_len {
+        out.push_str(prefix);
+        out.push_str(body);
+        return;
+    }
+    let pad = spec.width - content_len;
+    if spec.left_align {
+        out.push_str(prefix);
+        out.push_str(body);
+        for _ in 0..pad {
+            out.push(' ');
+        }
+    } else if spec.zero_pad {
+        out.push_str(prefix);
+        for _ in 0..pad {
+            out.push('0');
+        }
+        out.push_str(body);
+    } else {
+        for _ in 0..pad {
+            out.push(' ');
+        }
+        out.push_str(prefix);
+        out.push_str(body);
+    }
+}
+
+fn format_specifier(out: &mut String, conv: u8, arg: &DiagArg, spec: PrintfSpec) -> bool {
     match conv {
         b's' => {
-            out.push_str(&arg.fmt_fallback());
+            let full = arg.fmt_fallback();
+            let text = match spec.precision {
+                Some(max_bytes) if full.len() > max_bytes => {
+                    let mut cut = max_bytes;
+                    while cut > 0 && !full.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    &full[..cut]
+                }
+                _ => full.as_str(),
+            };
+            pad_field(out, "", text, PrintfSpec { zero_pad: false, ..spec });
+            true
+        }
+        b'c' => {
+            let ch = arg
+                .as_i64()
+                .and_then(|v| u8::try_from(v).ok())
+                .map(|b| (b as char).to_string())
+                .unwrap_or_else(|| arg.fmt_fallback());
+            pad_field(out, "", &ch, PrintfSpec { zero_pad: false, ..spec });
             true
         }
         b'd' | b'i' => {
-            let rendered = match arg.as_i64() {
-                Some(v) => format_int_width(v, zero_pad, width),
-                None => arg.fmt_fallback(),
-            };
-            out.push_str(&rendered);
+            if let Some(v) = arg.as_i64() {
+                let (sign, mag) = if v < 0 {
+                    ("-", v.unsigned_abs().to_string())
+                } else if spec.plus_sign {
+                    ("+", v.to_string())
+                } else if spec.space_sign {
+                    (" ", v.to_string())
+                } else {
+                    ("", v.to_string())
+                };
+                pad_field(out, sign, &mag, spec);
+            } else {
+                out.push_str(&arg.fmt_fallback());
+            }
             true
         }
         b'u' => {
-            let rendered = match arg.as_u64() {
-                Some(v) => format_uint_width(v, zero_pad, width),
-                None => arg.fmt_fallback(),
-            };
-            out.push_str(&rendered);
+            if let Some(v) = arg.as_u64_for_printf(spec.is_long) {
+                pad_field(out, "", &v.to_string(), spec);
+            } else {
+                out.push_str(&arg.fmt_fallback());
+            }
+            true
+        }
+        b'o' => {
+            if let Some(v) = arg.as_u64_for_printf(spec.is_long) {
+                let digits = format!("{v:o}");
+                let prefix = if spec.alt_form && v != 0 { "0" } else { "" };
+                pad_field(out, prefix, &digits, spec);
+            } else {
+                out.push_str(&arg.fmt_fallback());
+            }
             true
         }
         b'x' | b'X' => {
-            let upper = conv == b'X';
-            let rendered = match arg.as_u64() {
-                Some(v) => format_hex(v, upper, alt_form, zero_pad, width),
-                None => arg.fmt_fallback(),
-            };
-            out.push_str(&rendered);
+            if let Some(v) = arg.as_u64_for_printf(spec.is_long) {
+                let upper = conv == b'X';
+                let digits = if upper {
+                    format!("{v:X}")
+                } else {
+                    format!("{v:x}")
+                };
+                let prefix = if spec.alt_form && v != 0 {
+                    if upper { "0X" } else { "0x" }
+                } else {
+                    ""
+                };
+                pad_field(out, prefix, &digits, spec);
+            } else {
+                out.push_str(&arg.fmt_fallback());
+            }
             true
         }
-        b'f' | b'g' => {
-            let rendered = match arg.as_f64() {
-                Some(v) => match precision {
-                    Some(p) => format!("{v:.p$}"),
-                    None => format!("{v}"),
-                },
-                None => arg.fmt_fallback(),
-            };
-            out.push_str(&rendered);
+        b'f' | b'g' | b'e' => {
+            if let Some(v) = arg.as_f64() {
+                let prec = spec.precision.unwrap_or(6);
+                let rendered = if conv == b'e' {
+                    format!("{v:.prec$e}")
+                } else if conv == b'f' || spec.precision.is_some() {
+                    format!("{v:.prec$}")
+                } else {
+                    format!("{v}")
+                };
+                pad_field(out, "", &rendered, spec);
+            } else {
+                out.push_str(&arg.fmt_fallback());
+            }
             true
         }
         _ => false,
     }
 }
 
-fn format_int_width(v: i64, zero_pad: bool, width: usize) -> String {
-    if zero_pad && width > 0 {
-        format!("{v:0width$}")
-    } else {
-        v.to_string()
-    }
-}
-
-fn format_uint_width(v: u64, zero_pad: bool, width: usize) -> String {
-    if zero_pad && width > 0 {
-        format!("{v:0width$}")
-    } else {
-        v.to_string()
-    }
-}
-
-fn format_hex(v: u64, upper: bool, alt_form: bool, zero_pad: bool, width: usize) -> String {
-    let digits = if upper {
-        format!("{v:X}")
-    } else {
-        format!("{v:x}")
-    };
-    let prefix = if alt_form && v != 0 {
-        if upper {
-            "0X"
-        } else {
-            "0x"
-        }
-    } else {
-        ""
-    };
-    if zero_pad && width > prefix.len() + digits.len() {
-        let pad = width - prefix.len() - digits.len();
-        format!("{prefix}{}{digits}", "0".repeat(pad))
-    } else {
-        format!("{prefix}{digits}")
-    }
-}
-
 /// Unified error type for `libtiff-rs`.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum TiffError {
     /// Underlying I/O failure.
@@ -362,34 +452,40 @@ pub enum TiffError {
     InvalidHeader(String),
     /// Invalid argument passed to a TIFF routine.
     InvalidArgument {
-        module: &'static str,
+        module: Cow<'static, str>,
         fmt: &'static str,
     },
     /// Checked arithmetic overflow.
-    IntegerOverflow { module: &'static str, named: bool },
+    IntegerOverflow {
+        module: Cow<'static, str>,
+        named: bool,
+    },
     /// Memory allocation failure.
     OutOfMemory {
-        module: &'static str,
+        module: Cow<'static, str>,
         requested: usize,
     },
     /// Allocation rejected by [`crate::alloc::OpenOptions`] memory limits.
     AllocationLimitExceeded {
-        module: &'static str,
+        module: Cow<'static, str>,
         requested: usize,
         current: usize,
         limit: usize,
         cumulated: bool,
     },
     /// Classic 32-bit TIFF 4 GiB offset limit exceeded.
-    MaxFileSizeExceeded { module: &'static str },
+    MaxFileSizeExceeded { module: Cow<'static, str> },
     /// Encountered an unknown TIFF field tag.
-    UnknownTag { module: &'static str, tag: u32 },
+    UnknownTag {
+        module: Cow<'static, str>,
+        tag: u32,
+    },
     /// Malformed or out-of-bounds IFD structure.
     InvalidIfd(String),
     /// Detected cyclic IFD chain.
     IfdLoop { dir_index: u32, offset: u64 },
     /// Required TIFF tag is missing.
-    MissingTag(u32),
+    MissingTag { tag: u32, name: Cow<'static, str> },
     /// Tag count, type, or value is invalid.
     InvalidTagValue { tag: u32, message: String },
     /// Unsupported TIFF feature, bit depth, or photometric mode.
@@ -404,35 +500,45 @@ pub enum TiffError {
 
 impl TiffError {
     /// Creates an [`Self::IntegerOverflow`] emitting `"Integer overflow in %s"`.
-    pub fn integer_overflow(module: &'static str) -> Self {
+    pub fn integer_overflow(module: impl Into<Cow<'static, str>>) -> Self {
         Self::IntegerOverflow {
-            module,
+            module: module.into(),
             named: true,
         }
     }
 
     /// Creates an [`Self::IntegerOverflow`] emitting `"Integer overflow"`.
-    pub fn integer_overflow_unnamed(module: &'static str) -> Self {
+    pub fn integer_overflow_unnamed(module: impl Into<Cow<'static, str>>) -> Self {
         Self::IntegerOverflow {
-            module,
+            module: module.into(),
             named: false,
         }
     }
 
     /// Creates an [`Self::InvalidArgument`] with an upstream format template taking `module`.
-    pub fn invalid_argument(module: &'static str, fmt: &'static str) -> Self {
-        Self::InvalidArgument { module, fmt }
+    pub fn invalid_argument(module: impl Into<Cow<'static, str>>, fmt: &'static str) -> Self {
+        Self::InvalidArgument {
+            module: module.into(),
+            fmt,
+        }
     }
 
     /// Creates an [`Self::OutOfMemory`] error.
-    pub fn out_of_memory(module: &'static str, requested: usize) -> Self {
-        Self::OutOfMemory { module, requested }
+    pub fn out_of_memory(module: impl Into<Cow<'static, str>>, requested: usize) -> Self {
+        Self::OutOfMemory {
+            module: module.into(),
+            requested,
+        }
     }
 
     /// Creates an [`Self::AllocationLimitExceeded`] error for the single-allocation limit.
-    pub fn single_alloc_limit(module: &'static str, requested: usize, limit: usize) -> Self {
+    pub fn single_alloc_limit(
+        module: impl Into<Cow<'static, str>>,
+        requested: usize,
+        limit: usize,
+    ) -> Self {
         Self::AllocationLimitExceeded {
-            module,
+            module: module.into(),
             requested,
             current: 0,
             limit,
@@ -441,14 +547,17 @@ impl TiffError {
     }
 
     /// Creates an [`Self::AllocationLimitExceeded`] error for the cumulated allocation limit.
+    ///
+    /// Note: Argument order matches upstream LibTIFF (`current`, `requested`, `limit`) so
+    /// `"Cumulated memory allocation of %lu + %lu bytes is beyond the %lu..."` matches 4.7.2.
     pub fn cumulated_alloc_limit(
-        module: &'static str,
-        requested: usize,
+        module: impl Into<Cow<'static, str>>,
         current: usize,
+        requested: usize,
         limit: usize,
     ) -> Self {
         Self::AllocationLimitExceeded {
-            module,
+            module: module.into(),
             requested,
             current,
             limit,
@@ -460,27 +569,29 @@ impl TiffError {
     pub fn to_diagnostic(&self) -> Diagnostic {
         match self {
             Self::Io { message, .. } => {
-                Diagnostic::error("TiffIo", "%s", vec![DiagArg::Str(message.clone())])
+                Diagnostic::error("TIFFRead", "%s", vec![DiagArg::Str(message.clone())])
             }
             Self::InvalidHeader(msg) => {
                 Diagnostic::error("TIFFOpen", "%s", vec![DiagArg::Str(msg.clone())])
             }
-            Self::InvalidArgument { module, fmt } => {
-                Diagnostic::error(module, fmt, vec![DiagArg::Str((*module).to_owned())])
-            }
+            Self::InvalidArgument { module, fmt } => Diagnostic::error(
+                module.clone(),
+                fmt,
+                vec![DiagArg::Str(module.as_ref().to_owned())],
+            ),
             Self::IntegerOverflow { module, named } => {
                 if *named {
                     Diagnostic::error(
-                        module,
+                        module.clone(),
                         FMT_INTEGER_OVERFLOW_IN,
-                        vec![DiagArg::Str((*module).to_owned())],
+                        vec![DiagArg::Str(module.as_ref().to_owned())],
                     )
                 } else {
-                    Diagnostic::error(module, FMT_INTEGER_OVERFLOW, Vec::new())
+                    Diagnostic::error(module.clone(), FMT_INTEGER_OVERFLOW, Vec::new())
                 }
             }
             Self::OutOfMemory { module, requested } => Diagnostic::error(
-                module,
+                module.clone(),
                 "Out of memory allocating %lu bytes",
                 vec![DiagArg::U64(*requested as u64)],
             ),
@@ -493,46 +604,47 @@ impl TiffError {
             } => {
                 if *cumulated {
                     Diagnostic::error(
-                        module,
+                        module.clone(),
                         FMT_ALLOC_CUMULATED_LIMIT,
                         vec![
-                            DiagArg::U64(*requested as u64),
                             DiagArg::U64(*current as u64),
+                            DiagArg::U64(*requested as u64),
                             DiagArg::U64(*limit as u64),
                         ],
                     )
                 } else {
                     Diagnostic::error(
-                        module,
+                        module.clone(),
                         FMT_ALLOC_SINGLE_LIMIT,
                         vec![DiagArg::U64(*requested as u64), DiagArg::U64(*limit as u64)],
                     )
                 }
             }
             Self::MaxFileSizeExceeded { module } => {
-                Diagnostic::error(module, FMT_MAX_FILE_SIZE_EXCEEDED, Vec::new())
+                Diagnostic::error(module.clone(), FMT_MAX_FILE_SIZE_EXCEEDED, Vec::new())
             }
             Self::UnknownTag { module, tag } => Diagnostic::warning(
-                module,
+                module.clone(),
                 FMT_UNKNOWN_FIELD,
-                vec![DiagArg::I32(*tag as i32), DiagArg::U32(*tag)],
+                vec![DiagArg::U32(*tag), DiagArg::U32(*tag)],
             ),
             Self::InvalidIfd(msg) => {
                 Diagnostic::error("TIFFReadDirectory", "%s", vec![DiagArg::Str(msg.clone())])
             }
-            Self::IfdLoop { dir_index, offset } => Diagnostic::error(
-                "TIFFReadDirectory",
-                "TIFF directory %u has IFD looping at offset 0x%lx (%lu)",
+            Self::IfdLoop { dir_index, offset } => Diagnostic::warning(
+                "_TIFFCheckDirNumberAndOffset",
+                FMT_IFD_LOOP,
                 vec![
+                    DiagArg::I32(*dir_index as i32),
                     DiagArg::U32(*dir_index),
                     DiagArg::U64(*offset),
                     DiagArg::U64(*offset),
                 ],
             ),
-            Self::MissingTag(tag) => Diagnostic::error(
+            Self::MissingTag { name, .. } => Diagnostic::error(
                 "TIFFReadDirectory",
-                "TIFF directory is missing required tag %u (0x%x)",
-                vec![DiagArg::U32(*tag), DiagArg::U32(*tag)],
+                FMT_MISSING_TAG,
+                vec![DiagArg::Str(name.as_ref().to_owned())],
             ),
             Self::InvalidTagValue { tag, message } => Diagnostic::error(
                 "TIFFSetField",
@@ -540,10 +652,10 @@ impl TiffError {
                 vec![DiagArg::U32(*tag), DiagArg::Str(message.clone())],
             ),
             Self::Unsupported(msg) => {
-                Diagnostic::error("libtiff", "%s", vec![DiagArg::Str(msg.clone())])
+                Diagnostic::error("TIFFClientOpen", "%s", vec![DiagArg::Str(msg.clone())])
             }
             Self::Codec { scheme, message } => Diagnostic::error(
-                "TIFFCodec",
+                "TIFFReadEncodedStrip",
                 "Codec %u error: %s",
                 vec![
                     DiagArg::U32(u32::from(*scheme)),
@@ -551,7 +663,7 @@ impl TiffError {
                 ],
             ),
             Self::CompressionBomb { decoded, limit } => Diagnostic::error(
-                "TIFFCodec",
+                "TIFFReadEncodedStrip",
                 "Decompressed size %lu exceeds limit %lu",
                 vec![DiagArg::U64(*decoded), DiagArg::U64(*limit)],
             ),

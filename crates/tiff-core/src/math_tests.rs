@@ -58,7 +58,6 @@ fn test_multiply_32_and_64_and_add_64() {
 
 #[test]
 fn test_multiply_ssize_and_add_ssize() {
-    // Rejects <= 0 on either operand.
     assert_eq!(
         multiply_ssize(0, 5, "ms"),
         Err(TiffError::invalid_argument("ms", FMT_INVALID_MUL_SSIZE))
@@ -75,6 +74,10 @@ fn test_multiply_ssize_and_add_ssize() {
         multiply_ssize(5, -2, "ms"),
         Err(TiffError::invalid_argument("ms", FMT_INVALID_MUL_SSIZE))
     );
+    assert_eq!(
+        multiply_ssize(isize::MIN, -1, "ms"),
+        Err(TiffError::invalid_argument("ms", FMT_INVALID_MUL_SSIZE))
+    );
     assert_eq!(multiply_ssize(1, isize::MAX, "ms"), Ok(isize::MAX));
     assert_eq!(multiply_ssize(6, 7, "ms"), Ok(42));
     assert_eq!(
@@ -82,7 +85,6 @@ fn test_multiply_ssize_and_add_ssize() {
         Err(TiffError::integer_overflow("ms"))
     );
 
-    // add_ssize allows 0, rejects < 0.
     assert_eq!(add_ssize(0, 0, "as"), Ok(0));
     assert_eq!(add_ssize(0, isize::MAX, "as"), Ok(isize::MAX));
     assert_eq!(add_ssize(10, 20, "as"), Ok(30));
@@ -92,6 +94,10 @@ fn test_multiply_ssize_and_add_ssize() {
     );
     assert_eq!(
         add_ssize(5, -1, "as"),
+        Err(TiffError::invalid_argument("as", FMT_INVALID_ADD_SSIZE))
+    );
+    assert_eq!(
+        add_ssize(isize::MIN, 0, "as"),
         Err(TiffError::invalid_argument("as", FMT_INVALID_ADD_SSIZE))
     );
     assert_eq!(
@@ -122,12 +128,11 @@ fn test_casts() {
 
 #[test]
 fn test_compute_row_and_bit_offsets_and_row_size() {
-    // row == 0 returns 0 even if row_size <= 0.
     assert_eq!(compute_row_offset(-5, 0, "ro"), Ok(0));
+    assert_eq!(compute_row_offset(isize::MIN, 0, "ro"), Ok(0));
     assert_eq!(compute_row_offset(0, 0, "ro"), Ok(0));
     assert_eq!(compute_row_offset(1024, 0, "ro"), Ok(0));
 
-    // row > 0 delegates to multiply_ssize (rejecting row_size <= 0 or overflow).
     assert_eq!(
         compute_row_offset(-5, 1, "ro"),
         Err(TiffError::invalid_argument("ro", FMT_INVALID_MUL_SSIZE))
@@ -137,6 +142,10 @@ fn test_compute_row_and_bit_offsets_and_row_size() {
         Err(TiffError::invalid_argument("ro", FMT_INVALID_MUL_SSIZE))
     );
     assert_eq!(compute_row_offset(1024, 4, "ro"), Ok(4096));
+    assert_eq!(
+        compute_row_offset(1, u32::MAX, "ro"),
+        Ok(u32::MAX as isize)
+    );
     assert_eq!(
         compute_row_offset(isize::MAX, 2, "ro"),
         Err(TiffError::integer_overflow("ro"))
@@ -161,30 +170,46 @@ fn test_compute_row_and_bit_offsets_and_row_size() {
 fn test_howmany_and_roundup_64() {
     assert_eq!(howmany_64(0, 8, "hm"), Ok(0));
     assert_eq!(howmany_64(9, 8, "hm"), Ok(2));
+    assert_eq!(howmany_64(u64::MAX, 1, "hm"), Ok(u64::MAX));
+    assert_eq!(howmany_64(u64::MAX, u64::MAX, "hm"), Ok(1));
     assert_eq!(howmany_64(u64::MAX, 2, "hm"), Ok((u64::MAX >> 1) + 1));
-    assert!(howmany_64(10, 0, "hm").is_err());
+    assert_eq!(
+        howmany_64(0, 0, "hm"),
+        Err(TiffError::invalid_argument("hm", "Division by zero in %s"))
+    );
+    assert_eq!(
+        howmany_64(10, 0, "hm"),
+        Err(TiffError::invalid_argument("hm", "Division by zero in %s"))
+    );
 
     assert_eq!(roundup_64(0, 8, "ru"), Ok(0));
+    assert_eq!(roundup_64(8, 8, "ru"), Ok(8));
     assert_eq!(roundup_64(9, 8, "ru"), Ok(16));
+    assert_eq!(roundup_64(u64::MAX - 7, 8, "ru"), Ok(u64::MAX - 7));
     assert_eq!(
-        roundup_64(u64::MAX, 8, "ru"),
+        roundup_64(u64::MAX - 6, 8, "ru"),
         Err(TiffError::integer_overflow("ru"))
     );
-    assert!(roundup_64(9, 0, "ru").is_err());
+    assert_eq!(
+        roundup_64(9, 0, "ru"),
+        Err(TiffError::invalid_argument("ru", "Division by zero in %s"))
+    );
 }
 
 #[test]
 fn test_clamp_double_to_u32_matches_libtiff_472() {
+    assert_eq!(clamp_double_to_u32(-f64::MIN_POSITIVE), 0);
     assert_eq!(clamp_double_to_u32(-1.0), 0);
     assert_eq!(clamp_double_to_u32(-0.0), 0);
     assert_eq!(clamp_double_to_u32(0.0), 0);
     assert_eq!(clamp_double_to_u32(0.5), 0);
     assert_eq!(clamp_double_to_u32(42.9), 42);
+    assert_eq!(clamp_double_to_u32(f64::from(u32::MAX) - 0.1), u32::MAX - 1);
     assert_eq!(clamp_double_to_u32(f64::from(u32::MAX)), u32::MAX);
+    assert_eq!(clamp_double_to_u32(f64::from(u32::MAX) + 0.5), u32::MAX);
     assert_eq!(clamp_double_to_u32(f64::from(u32::MAX) + 1.0), u32::MAX);
     assert_eq!(clamp_double_to_u32(f64::INFINITY), u32::MAX);
     assert_eq!(clamp_double_to_u32(f64::NEG_INFINITY), 0);
-    // Verified LibTIFF 4.7.2 binary ABI quirk: NaN clamps to u32::MAX.
     assert_eq!(clamp_double_to_u32(f64::NAN), u32::MAX);
     assert_eq!(clamp_double_to_u32(-f64::NAN), u32::MAX);
 }

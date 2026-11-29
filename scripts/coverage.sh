@@ -255,8 +255,13 @@ for fn in expected:
     if s is None:
         continue
     rel = fn[len(root) + 1:] if fn.startswith(root + "/") else fn
+    fl_p = pct(s["lines"])
+    fr_p = pct(s["regions"])
     if s["lines"]["count"] == 0 or s["regions"]["count"] == 0:
         print(f"ERROR: Zero instrumented lines/regions in {rel}", file=sys.stderr)
+        failed = True
+    elif fl_p < min_cov or fr_p < min_cov:
+        print(f"ERROR: File {rel} below {min_cov:.2f}% (lines={fl_p:.2f}%, regions={fr_p:.2f}%)", file=sys.stderr)
         failed = True
     if rel.startswith("c_shim/"):
         c_shim_files.append((rel, s))

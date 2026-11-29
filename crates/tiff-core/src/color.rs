@@ -26,6 +26,10 @@
 
 use core::cell::Cell;
 use core::fmt;
+use std::sync::OnceLock;
+
+use crate::error::TiffError;
+pub use crate::tags::{SGILOGENCODE_NODITHER, SGILOGENCODE_RANDITHER};
 
 /// CIE D65 standard illuminant white point X coordinate.
 pub const D65_X0: f32 = 95.0470;
@@ -51,11 +55,6 @@ pub const V_NEU: f64 = 0.473684211;
 /// Quantization scale for 8-bit `(u', v')` encoding in SGI LogLuv.
 pub const UVSCALE: f64 = 410.0;
 
-/// SGI LogLuv encoding control: truncate without dithering.
-pub const SGILOGENCODE_NODITHER: i32 = 0;
-/// SGI LogLuv encoding control: add uniform `[-0.5, +0.5]` random dither.
-pub const SGILOGENCODE_RANDITHER: i32 = 1;
-
 const YCBCR_SHIFT: i32 = 16;
 const YCBCR_ONE_HALF: i32 = 1 << (YCBCR_SHIFT - 1);
 
@@ -74,7 +73,7 @@ const LOGL16_MIN_Y: f64 = 5.4136769e-20;
 const LOGL10_MAX_Y: f64 = 15.742;
 const LOGL10_MIN_Y: f64 = 0.00024283;
 
-/// Errors returned when initializing color conversion tables with invalid parameters.
+/// Errors returned when validating color conversion parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorError {
     /// YCbCr luma coefficients contain non-finite/negative values or zero green luma.
@@ -93,11 +92,9 @@ impl fmt::Display for ColorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidLumaCoefficients => {
-                f.write_str("invalid or zero YCbCr luma coefficients")
+                f.write_str("Invalid values for YCbCrCoefficients tag")
             }
-            Self::InvalidRefBlackWhite => {
-                f.write_str("invalid or degenerate YCbCr reference black/white values")
-            }
+            Self::InvalidRefBlackWhite => f.write_str("Invalid values for ReferenceBlackWhite tag"),
             Self::InvalidDisplayMatrix => {
                 f.write_str("invalid or non-invertible display XYZ-to-luminance matrix")
             }
@@ -112,6 +109,49 @@ impl fmt::Display for ColorError {
 }
 
 impl std::error::Error for ColorError {}
+
+impl From<ColorError> for TiffError {
+    fn from(err: ColorError) -> Self {
+        match err {
+            ColorError::InvalidLumaCoefficients | ColorError::InvalidRefBlackWhite => {
+                Self::InvalidTagValue {
+                    tag: match err {
+                        ColorError::InvalidLumaCoefficients => crate::tags::TIFFTAG_YCBCRCOEFFICIENTS,
+                        _ => crate::tags::TIFFTAG_REFERENCEBLACKWHITE,
+                    },
+                    message: err.to_string(),
+                }
+            }
+            _ => Self::Unsupported(err.to_string()),
+        }
+    }
+}
+
+/// Computes a clamped YCbCr->RGB sample triple directly from split table slices, matching
+/// C `TIFFYCbCrtoRGB`.
+#[inline]
+#[allow(clippy::too_many_arguments, clippy::manual_clamp)]
+pub fn ycbcr_to_rgb_with_tables(
+    y: u32,
+    cb: i32,
+    cr: i32,
+    y_tab: &[i32; 256],
+    cr_r_tab: &[i32; 256],
+    cb_b_tab: &[i32; 256],
+    cr_g_tab: &[i32; 256],
+    cb_g_tab: &[i32; 256],
+) -> (u32, u32, u32) {
+    let yi = y.min(255) as usize;
+    let cbi = cb.max(0).min(255) as usize;
+    let cri = cr.max(0).min(255) as usize;
+    let y_val = y_tab[yi];
+    let r = (y_val + cr_r_tab[cri]).max(0).min(255) as u32;
+    let g = (y_val + ((cr_g_tab[cri] + cb_g_tab[cbi]) >> YCBCR_SHIFT))
+        .max(0)
+        .min(255) as u32;
+    let b = (y_val + cb_b_tab[cbi]).max(0).min(255) as u32;
+    (r, g, b)
+}
 
 /// Lookup-table state for YCbCr-to-RGB conversion matching upstream `TIFFYCbCrToRGB`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,12 +168,8 @@ impl YCbCrToRgb {
     /// Zero-based index inside [`YCbCrToRgb::clamp_buffer`] where `0..=255` identity starts.
     pub const CLAMP_OFFSET: usize = 256;
 
-    /// Initializes YCbCr-to-RGB conversion tables matching `TIFFYCbCrToRGBInit`.
-    ///
-    /// Returns `Err` for NaN/Inf/negative/zero-green `luma` or non-finite,
-    /// out-of-range, or zero-span `ref_black_white` values without panicking
-    /// or dividing by zero.
-    pub fn init(luma: [f32; 3], ref_black_white: &[f32; 6]) -> Result<Self, ColorError> {
+    /// Strictly validates parameters and initializes YCbCr-to-RGB conversion tables.
+    pub fn init(luma: &[f32; 3], ref_black_white: &[f32; 6]) -> Result<Self, ColorError> {
         if luma.iter().any(|&v| !v.is_finite()) || luma[0] < 0.0 || luma[1] <= 0.0 || luma[2] < 0.0
         {
             return Err(ColorError::InvalidLumaCoefficients);
@@ -149,13 +185,21 @@ impl YCbCrToRgb {
         let d6 = (ref_black_white[3] - 128.0_f32) - d5;
         let d7 = ref_black_white[4] - 128.0_f32;
         let d8 = (ref_black_white[5] - 128.0_f32) - d7;
-        let y_black = ref_black_white[0];
-        let y_range = ref_black_white[1] - y_black;
+        let y_range = ref_black_white[1] - ref_black_white[0];
 
         if d6 == 0.0 || d8 == 0.0 || y_range == 0.0 {
             return Err(ColorError::InvalidRefBlackWhite);
         }
 
+        Ok(Self::init_lenient(luma, ref_black_white))
+    }
+
+    /// Total (never-failing) initialization matching upstream C `TIFFYCbCrToRGBInit`.
+    ///
+    /// Substitutes `1.0` for zero `ReferenceBlackWhite` spans and uses safe clamping on `NaN` /
+    /// out-of-range inputs so C ABI callers and tolerant `tiff-rgba` decoders work identically
+    /// to LibTIFF 4.7.2.
+    pub fn init_lenient(luma: &[f32; 3], ref_black_white: &[f32; 6]) -> Self {
         let mut clamptab = [0_u8; 1024];
         for (i, slot) in clamptab[256..512].iter_mut().enumerate() {
             *slot = i as u8;
@@ -169,9 +213,24 @@ impl YCbCrToRgb {
         let d3_fix = fix_clamped(d3);
         let d4_fix = -fix_clamped((luma[2] * d3) / luma[1]);
 
-        let d5_i = d5 as i32;
-        let d7_i = d7 as i32;
-        let yb_i = y_black as i32;
+        let d5 = ref_black_white[2] - 128.0_f32;
+        let raw_d6 = (ref_black_white[3] - 128.0_f32) - d5;
+        let d6 = if raw_d6 == 0.0 { 1.0_f32 } else { raw_d6 };
+        let d7 = ref_black_white[4] - 128.0_f32;
+        let raw_d8 = (ref_black_white[5] - 128.0_f32) - d7;
+        let d8 = if raw_d8 == 0.0 { 1.0_f32 } else { raw_d8 };
+        let y_black = ref_black_white[0];
+        let raw_y_range = ref_black_white[1] - y_black;
+        let y_range = if raw_y_range == 0.0 {
+            1.0_f32
+        } else {
+            raw_y_range
+        };
+
+        // Widen to i64 so extreme RBW values cannot overflow i32 subtraction before Code2V.
+        let d5_i = i64::from(d5 as i32);
+        let d7_i = i64::from(d7 as i32);
+        let yb_i = i64::from(y_black as i32);
 
         let mut cr_r_tab = [0_i32; 256];
         let mut cb_b_tab = [0_i32; 256];
@@ -179,7 +238,7 @@ impl YCbCrToRgb {
         let mut cb_g_tab = [0_i32; 256];
         let mut y_tab = [0_i32; 256];
 
-        for i in 0..256_i32 {
+        for i in 0..256_i64 {
             let idx = i as usize;
             let cr_v = code_to_v((i - 128) - d7_i, 127.0_f32, d8);
             let cb_v = code_to_v((i - 128) - d5_i, 127.0_f32, d6);
@@ -192,29 +251,45 @@ impl YCbCrToRgb {
             y_tab[idx] = y_v;
         }
 
-        Ok(Self {
+        Self {
             clamptab,
             cr_r_tab,
             cb_b_tab,
             cr_g_tab,
             cb_g_tab,
             y_tab,
-        })
+        }
     }
 
     /// Converts a YCbCr sample triple `(y, cb, cr)` into clamped 8-bit `(r, g, b)`
     /// matching upstream `TIFFYCbCrtoRGB`.
     #[inline]
     pub fn ycbcr_to_rgb(&self, y: u32, cb: i32, cr: i32) -> (u32, u32, u32) {
-        let yi = y.min(255) as usize;
-        let cbi = cb.clamp(0, 255) as usize;
-        let cri = cr.clamp(0, 255) as usize;
-        let y_val = self.y_tab[yi];
-        let r = (y_val + self.cr_r_tab[cri]).clamp(0, 255) as u32;
+        ycbcr_to_rgb_with_tables(
+            y,
+            cb,
+            cr,
+            &self.y_tab,
+            &self.cr_r_tab,
+            &self.cb_b_tab,
+            &self.cr_g_tab,
+            &self.cb_g_tab,
+        )
+    }
+
+    /// Fast path converting 8-bit `(y, cb, cr)` bytes directly into `[r, g, b]`.
+    #[inline]
+    #[allow(clippy::manual_clamp)]
+    pub fn ycbcr8_to_rgb8(&self, y: u8, cb: u8, cr: u8) -> [u8; 3] {
+        let y_val = self.y_tab[y as usize];
+        let cbi = cb as usize;
+        let cri = cr as usize;
+        let r = (y_val + self.cr_r_tab[cri]).max(0).min(255) as u8;
         let g = (y_val + ((self.cr_g_tab[cri] + self.cb_g_tab[cbi]) >> YCBCR_SHIFT))
-            .clamp(0, 255) as u32;
-        let b = (y_val + self.cb_b_tab[cbi]).clamp(0, 255) as u32;
-        (r, g, b)
+            .max(0)
+            .min(255) as u8;
+        let b = (y_val + self.cb_b_tab[cbi]).max(0).min(255) as u8;
+        [r, g, b]
     }
 
     /// Returns the 1024-byte clamping buffer (`[0; 256]`, `0..=255`, `[255; 512]`).
@@ -256,7 +331,7 @@ impl YCbCrToRgb {
 
 #[inline]
 fn fix_clamped(x: f32) -> i32 {
-    if x < 0.0 {
+    if x.is_nan() || x < 0.0 {
         0
     } else if x > 2.0 {
         2 << YCBCR_SHIFT
@@ -266,9 +341,10 @@ fn fix_clamped(x: f32) -> i32 {
 }
 
 #[inline]
-fn code_to_v(diff: i32, cr: f32, range: f32) -> i32 {
+#[allow(clippy::manual_clamp)]
+fn code_to_v(diff: i64, cr: f32, range: f32) -> i32 {
     let v = (diff as f32) * cr / range;
-    v.clamp(-4096.0_f32, 4096.0_f32) as i32
+    v.max(-4096.0_f32).min(4096.0_f32) as i32
 }
 
 /// Display device characteristics matching C `TIFFDisplay` in `tiffio.h`.
@@ -328,27 +404,39 @@ impl TiffDisplay {
     }
 }
 
-/// CIE `L*a*b*` 1976-to-XYZ-to-RGB converter matching upstream `TIFFCIELabToRGB`.
+/// CIE `L*a*b*` 1976-to-XYZ-to-RGB converter matching upstream C `TIFFCIELabToRGB` layout.
+#[repr(C)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct CieLabToRgb {
-    range: usize,
-    rstep: f32,
-    gstep: f32,
-    bstep: f32,
-    x0: f32,
-    y0: f32,
-    z0: f32,
-    display: TiffDisplay,
-    yr2r: [f32; CIELABTORGB_TABLE_RANGE + 1],
-    yg2g: [f32; CIELABTORGB_TABLE_RANGE + 1],
-    yb2b: [f32; CIELABTORGB_TABLE_RANGE + 1],
+    /// Size of conversion table (`1500` as C `int`).
+    pub range: i32,
+    /// Red luminance step size (`rstep`).
+    pub rstep: f32,
+    /// Green luminance step size (`gstep`).
+    pub gstep: f32,
+    /// Blue luminance step size (`bstep`).
+    pub bstep: f32,
+    /// Reference white X coordinate.
+    pub x0: f32,
+    /// Reference white Y coordinate.
+    pub y0: f32,
+    /// Reference white Z coordinate.
+    pub z0: f32,
+    /// Display profile parameters.
+    pub display: TiffDisplay,
+    /// Conversion table of `Yr` to red pixel intensity.
+    pub yr2r: [f32; CIELABTORGB_TABLE_RANGE + 1],
+    /// Conversion table of `Yg` to green pixel intensity.
+    pub yg2g: [f32; CIELABTORGB_TABLE_RANGE + 1],
+    /// Conversion table of `Yb` to blue pixel intensity.
+    pub yb2b: [f32; CIELABTORGB_TABLE_RANGE + 1],
 }
 
+const _: () = assert!(core::mem::size_of::<TiffDisplay>() == 84);
+const _: () = assert!(core::mem::size_of::<CieLabToRgb>() == 18124);
+
 impl CieLabToRgb {
-    /// Initializes CIE Lab-to-RGB state matching upstream `TIFFCIELabToRGBInit`.
-    ///
-    /// Validates white-point positivity, matrix finiteness and invertibility,
-    /// positive display gamma values, and strictly increasing luminance bounds.
+    /// Strictly validates parameters and initializes CIE Lab-to-RGB state.
     pub fn init(display: &TiffDisplay, ref_white: &[f32; 3]) -> Result<Self, ColorError> {
         if ref_white.iter().any(|&v| !v.is_finite() || v <= 0.0) {
             return Err(ColorError::InvalidReferenceWhite);
@@ -364,7 +452,8 @@ impl CieLabToRgb {
                 * ((m[1][0] as f64) * (m[2][2] as f64) - (m[1][2] as f64) * (m[2][0] as f64))
             + (m[0][2] as f64)
                 * ((m[1][0] as f64) * (m[2][1] as f64) - (m[1][1] as f64) * (m[2][0] as f64));
-        if !det.is_finite() || det.abs() <= 1e-12 {
+        // Finite f32 matrix entries have |entry| <= 3.4e38, so det in f64 is <= ~1e116 (always finite).
+        if det.abs() <= 1e-12 {
             return Err(ColorError::InvalidDisplayMatrix);
         }
 
@@ -391,34 +480,55 @@ impl CieLabToRgb {
         }
 
         let rstep = (display.d_ycr - display.d_y0r) / (CIELABTORGB_TABLE_RANGE as f32);
-        if !rstep.is_finite() || rstep <= 0.0 {
+        let gspan = display.d_ycg - display.d_y0g;
+        let bspan = display.d_ycb - display.d_y0b;
+        if !rstep.is_finite() || rstep <= 0.0 || !gspan.is_finite() || !bspan.is_finite() {
             return Err(ColorError::InvalidDisplayParams);
         }
 
-        // Upstream LibTIFF 4.7.2 sets rstep, gstep, and bstep identically from d_YCR - d_Y0R.
-        let gstep = rstep;
-        let bstep = rstep;
+        Ok(Self::init_lenient(display, ref_white))
+    }
 
-        let mut yr2r = [0.0_f32; CIELABTORGB_TABLE_RANGE + 1];
-        let mut yg2g = [0.0_f32; CIELABTORGB_TABLE_RANGE + 1];
-        let mut yb2b = [0.0_f32; CIELABTORGB_TABLE_RANGE + 1];
-        fill_gamma_table(&mut yr2r, display.d_vrwr, display.d_gamma_r);
-        fill_gamma_table(&mut yg2g, display.d_vrwg, display.d_gamma_g);
-        fill_gamma_table(&mut yb2b, display.d_vrwb, display.d_gamma_b);
+    /// Allocates a heap-boxed [`CieLabToRgb`] directly without placing an 18 KB temporary on stack.
+    pub fn init_boxed(display: &TiffDisplay, ref_white: &[f32; 3]) -> Result<Box<Self>, ColorError> {
+        Self::init(display, ref_white).map(Box::new)
+    }
 
-        Ok(Self {
-            range: CIELABTORGB_TABLE_RANGE,
-            rstep,
-            gstep,
-            bstep,
+    /// Total (never-failing) initialization matching upstream C `TIFFCIELabToRGBInit`.
+    pub fn init_lenient(display: &TiffDisplay, ref_white: &[f32; 3]) -> Self {
+        let mut out = Self {
+            range: CIELABTORGB_TABLE_RANGE as i32,
+            rstep: 0.0,
+            gstep: 0.0,
+            bstep: 0.0,
             x0: ref_white[0],
             y0: ref_white[1],
             z0: ref_white[2],
             display: *display,
-            yr2r,
-            yg2g,
-            yb2b,
-        })
+            yr2r: [0.0_f32; CIELABTORGB_TABLE_RANGE + 1],
+            yg2g: [0.0_f32; CIELABTORGB_TABLE_RANGE + 1],
+            yb2b: [0.0_f32; CIELABTORGB_TABLE_RANGE + 1],
+        };
+        out.init_in_place(display, ref_white);
+        out
+    }
+
+    /// Initializes an existing caller-allocated [`CieLabToRgb`] buffer in place (`TIFFCIELabToRGBInit`).
+    pub fn init_in_place(&mut self, display: &TiffDisplay, ref_white: &[f32; 3]) {
+        self.range = CIELABTORGB_TABLE_RANGE as i32;
+        self.display = *display;
+        self.x0 = ref_white[0];
+        self.y0 = ref_white[1];
+        self.z0 = ref_white[2];
+
+        // Upstream LibTIFF 4.7.2 sets rstep, gstep, and bstep identically from d_YCR - d_Y0R.
+        self.rstep = (display.d_ycr - display.d_y0r) / (CIELABTORGB_TABLE_RANGE as f32);
+        self.gstep = self.rstep;
+        self.bstep = self.rstep;
+
+        fill_gamma_table(&mut self.yr2r, display.d_vrwr, display.d_gamma_r);
+        fill_gamma_table(&mut self.yg2g, display.d_vrwg, display.d_gamma_g);
+        fill_gamma_table(&mut self.yb2b, display.d_vrwb, display.d_gamma_b);
     }
 
     /// Converts 8-bit CIE `L*a*b*` coordinates into CIE XYZ, matching `TIFFCIELabToXYZ`.
@@ -432,6 +542,7 @@ impl CieLabToRgb {
     }
 
     /// Converts 16-bit CIE `L*a*b*` coordinates into CIE XYZ, matching `TIFFCIELab16ToXYZ`.
+    #[inline]
     pub fn cielab16_to_xyz(&self, l: u32, a: i32, b: i32) -> (f32, f32, f32) {
         let l_star = (l as f32) * 100.0_f32 / 65535.0_f32;
         let (y, tmp) = if l_star < 8.856_f32 {
@@ -462,6 +573,7 @@ impl CieLabToRgb {
     }
 
     /// Converts CIE XYZ coordinates to display RGB pixel values, matching `TIFFXYZToRGB`.
+    #[inline]
     pub fn xyz_to_rgb(&self, x: f32, y: f32, z: f32) -> (u32, u32, u32) {
         let m = &self.display.d_mat;
         let yr = (m[0][0] * x + m[0][1] * y) + m[0][2] * z;
@@ -498,7 +610,7 @@ impl CieLabToRgb {
     /// Returns the lookup table range (`1500`).
     #[inline]
     pub fn range(&self) -> usize {
-        self.range
+        self.range as usize
     }
 
     /// Returns the red luminance step size (`rstep`).
@@ -569,15 +681,30 @@ fn channel_from_luminance(
     vrw: u32,
     table: &[f32; CIELABTORGB_TABLE_RANGE + 1],
 ) -> u32 {
-    let clamped = y_lum.max(y0).min(yc);
-    let idx = (((clamped - y0) / step) as usize).min(CIELABTORGB_TABLE_RANGE);
-    let v = table[idx];
-    let rounded = if v > 0.0 { v + 0.5 } else { v - 0.5 };
-    (rounded.max(0.0) as u32).min(vrw)
+    // Rejects NaN and <= y0 cleanly on a single branch matching upstream RINT/clamping.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    if !(y_lum > y0) {
+        return 0;
+    }
+    if y_lum >= yc {
+        return vrw;
+    }
+    let idx = (((y_lum - y0) / step) as u32).min(CIELABTORGB_TABLE_RANGE as u32) as usize;
+    ((f64::from(table[idx]) + 0.5) as u32).min(vrw)
 }
 
+// Thread-local LCG used for `SGILOGENCODE_RANDITHER` (replaces C `rand()` deterministically per thread).
 thread_local! {
     static DITHER_STATE: Cell<u32> = const { Cell::new(0x1357_9bdf) };
+}
+
+#[inline]
+fn next_dither_jitter() -> f64 {
+    DITHER_STATE.with(|cell| {
+        let next = cell.get().wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        cell.set(next);
+        (((next >> 16) & 0x7fff) as f64) * (1.0 / 32_767.0) - 0.5
+    })
 }
 
 #[inline]
@@ -585,16 +712,12 @@ fn tiff_itrunc(x: f64, em: i32) -> i32 {
     if em == SGILOGENCODE_NODITHER {
         x as i32
     } else {
-        let jitter = DITHER_STATE.with(|cell| {
-            let next = cell.get().wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            cell.set(next);
-            ((next >> 16) & 0x7fff) as f64 / 32_767.0 - 0.5
-        });
-        (x + jitter) as i32
+        (x + next_dither_jitter()) as i32
     }
 }
 
 /// Decodes a 16-bit signed SGI LogL value to CIE Y luminance, matching `LogL16toY`.
+#[inline]
 pub fn logl16_to_y(l16: i32) -> f64 {
     let mag = l16 & 0x7fff;
     if mag == 0 {
@@ -611,39 +734,60 @@ pub fn logl16_to_y(l16: i32) -> f64 {
 }
 
 /// Encodes a CIE Y luminance to 16-bit signed SGI LogL, matching `LogL16fromY`.
+#[inline]
 pub fn logl16_from_y(y: f64, em: i32) -> i32 {
+    const INV_LN2: f64 = 1.0 / core::f64::consts::LN_2;
     if y >= LOGL16_MAX_Y {
         0x7fff
     } else if y <= -LOGL16_MAX_Y {
         0xffff
     } else if y > LOGL16_MIN_Y {
-        tiff_itrunc(256.0 * (y.log2() + 64.0), em)
+        tiff_itrunc(256.0 * (INV_LN2 * y.ln() + 64.0), em)
     } else if y < -LOGL16_MIN_Y {
-        (!0x7fff_i32) | tiff_itrunc(256.0 * ((-y).log2() + 64.0), em)
+        (!0x7fff_i32) | tiff_itrunc(256.0 * (INV_LN2 * (-y).ln() + 64.0), em)
     } else {
         0
     }
 }
 
+fn logl10_lut() -> &'static [f64; 1024] {
+    static LUT: OnceLock<[f64; 1024]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut arr = [0.0_f64; 1024];
+        let mut i = 1usize;
+        while i < 1024 {
+            arr[i] = (((i as f64) + 0.5) * (core::f64::consts::LN_2 / 64.0)
+                - 12.0 * core::f64::consts::LN_2)
+                .exp();
+            i += 1;
+        }
+        arr
+    })
+}
+
 /// Decodes a 10-bit SGI LogL value to CIE Y luminance, matching `LogL10toY`.
+#[inline]
 pub fn logl10_to_y(l10: i32) -> f64 {
-    if l10 == 0 {
-        return 0.0;
+    if (0..1024).contains(&l10) {
+        logl10_lut()[l10 as usize]
+    } else {
+        (((l10 as f64) + 0.5) * (core::f64::consts::LN_2 / 64.0) - 12.0 * core::f64::consts::LN_2)
+            .exp()
     }
-    (((l10 as f64) + 0.5) * (core::f64::consts::LN_2 / 64.0) - 12.0 * core::f64::consts::LN_2)
-        .exp()
 }
 
 /// Encodes a CIE Y luminance to 10-bit SGI LogL (`0..=1023`), matching `LogL10fromY`.
 ///
 /// Non-positive and NaN inputs map cleanly to `0`; `+inf` and values `>= 15.742` map to `1023`.
+#[inline]
 pub fn logl10_from_y(y: f64, em: i32) -> i32 {
+    const INV_LN2: f64 = 1.0 / core::f64::consts::LN_2;
     if y >= LOGL10_MAX_Y {
         0x3ff
     } else if y.is_nan() || y <= LOGL10_MIN_Y {
         0
     } else {
-        tiff_itrunc(64.0 * (y.log2() + 12.0), em).clamp(0, 0x3ff)
+        tiff_itrunc(64.0 * (INV_LN2 * y.ln() + 12.0), em).clamp(0, 0x3ff)
     }
 }
 
@@ -839,7 +983,7 @@ const OOG_TABLE: [i32; 100] = [
 #[inline]
 fn oog_encode(u: f64, v: f64) -> i32 {
     let ang = (v - V_NEU).atan2(u - U_NEU);
-    let idx = (ang * (50.0 / 3.141592659876_f64) + 50.0) as isize;
+    let idx = (ang * (100.0 * 0.499_999_999 / core::f64::consts::PI) + 50.0) as isize;
     OOG_TABLE[idx.clamp(0, 99) as usize]
 }
 
@@ -848,6 +992,7 @@ fn oog_encode(u: f64, v: f64) -> i32 {
 ///
 /// Out-of-gamut and infinite coordinates are projected onto the CIE gamut boundary;
 /// NaN coordinates map to the neutral `(U_NEU, V_NEU)` index.
+#[inline]
 pub fn uv_encode(u: f64, v: f64, em: i32) -> i32 {
     let (u, v) = if u.is_nan() || v.is_nan() {
         (U_NEU, V_NEU)
@@ -875,26 +1020,16 @@ pub fn uv_encode(u: f64, v: f64, em: i32) -> i32 {
 
 /// Decodes a 14-bit SGI LogLuv chromaticity index (`0..=16288`) back into `(u', v')`,
 /// matching `uv_decode`. Returns `None` for out-of-range indices.
-pub fn uv_decode(em: i32) -> Option<(f64, f64)> {
-    if !(0..UV_NDX).contains(&em) {
+#[inline]
+pub fn uv_decode(code: i32) -> Option<(f64, f64)> {
+    if !(0..UV_NDX).contains(&code) {
         return None;
     }
-    let mut ndx = 0usize;
-    let mut limit = UV_NVS;
-    while limit - ndx > 1 {
-        let step = (ndx + limit) >> 1;
-        let v_strt = UV_ROW[step].v_strt as i32;
-        if em == v_strt {
-            ndx = step;
-            break;
-        } else if em < v_strt {
-            limit = step;
-        } else {
-            ndx = step;
-        }
-    }
-    let u = ((em - UV_ROW[ndx].v_strt as i32) as f64 + 0.5) * UV_SQSIZ
-        + (UV_ROW[ndx].u_beg as f64);
+    let ndx = UV_ROW
+        .partition_point(|r| (r.v_strt as i32) <= code)
+        .saturating_sub(1);
+    let row = &UV_ROW[ndx];
+    let u = ((code - row.v_strt as i32) as f64 + 0.5) * UV_SQSIZ + (row.u_beg as f64);
     let v = (ndx as f64 + 0.5) * UV_SQSIZ + UV_VSTART;
     Some((u, v))
 }
@@ -902,8 +1037,9 @@ pub fn uv_decode(em: i32) -> Option<(f64, f64)> {
 #[inline]
 fn uv_to_xyz(y: f64, u: f64, v: f64) -> [f32; 3] {
     let d = 6.0 * u - 16.0 * v + 12.0;
-    let x_chrom = 9.0 * u / d;
-    let y_chrom = 4.0 * v / d;
+    let inv_d = 1.0 / d;
+    let x_chrom = 9.0 * u * inv_d;
+    let y_chrom = 4.0 * v * inv_d;
     let z_chrom = 1.0 - x_chrom - y_chrom;
     [
         (x_chrom / y_chrom * y) as f32,
@@ -921,12 +1057,11 @@ fn xyz_to_uv(xyz: &[f32; 3]) -> (f64, f64) {
     if !d.is_finite() || d <= 0.0 {
         return (U_NEU, V_NEU);
     }
-    // Since x, y, z originate as f32 (|val| <= 3.4e38) and d > 0.0 is finite,
-    // 4*x/d and 9*y/d cannot overflow f64.
     (4.0 * x / d, 9.0 * y / d)
 }
 
 /// Decodes a 24-bit packed SGI LogLuv pixel into CIE XYZ, matching `LogLuv24toXYZ`.
+#[inline]
 pub fn logluv24_to_xyz(encoded: u32) -> [f32; 3] {
     let y = logl10_to_y(((encoded >> 14) & 0x3ff) as i32);
     if y <= 0.0 {
@@ -937,6 +1072,7 @@ pub fn logluv24_to_xyz(encoded: u32) -> [f32; 3] {
 }
 
 /// Encodes CIE XYZ into a 24-bit packed SGI LogLuv pixel, matching `LogLuv24fromXYZ`.
+#[inline]
 pub fn logluv24_from_xyz(xyz: &[f32; 3], em: i32) -> u32 {
     let l = logl10_from_y(xyz[1] as f64, em);
     let (u, v) = if l == 0 {
@@ -949,6 +1085,7 @@ pub fn logluv24_from_xyz(xyz: &[f32; 3], em: i32) -> u32 {
 }
 
 /// Decodes a 32-bit packed SGI LogLuv pixel into CIE XYZ, matching `LogLuv32toXYZ`.
+#[inline]
 pub fn logluv32_to_xyz(encoded: u32) -> [f32; 3] {
     let y = logl16_to_y((encoded >> 16) as i32);
     if y <= 0.0 {
@@ -960,6 +1097,7 @@ pub fn logluv32_to_xyz(encoded: u32) -> [f32; 3] {
 }
 
 /// Encodes CIE XYZ into a 32-bit packed SGI LogLuv pixel, matching `LogLuv32fromXYZ`.
+#[inline]
 pub fn logluv32_from_xyz(xyz: &[f32; 3], em: i32) -> u32 {
     let l = logl16_from_y(xyz[1] as f64, em);
     let (u, v) = if l == 0 {
@@ -980,8 +1118,9 @@ pub fn logluv32_from_xyz(xyz: &[f32; 3], em: i32) -> u32 {
     ((l as u32) << 16) | (u_code << 8) | v_code
 }
 
+/// Maps a linear display channel intensity `[0.0, 1.0]` to an 8-bit gamma-2.0 encoded byte.
 #[inline]
-fn linear_to_rgb24_byte(val: f64) -> u8 {
+pub fn linear_to_rgb24_byte(val: f64) -> u8 {
     if val >= 1.0 {
         255
     } else if val > 0.0 {
@@ -992,6 +1131,7 @@ fn linear_to_rgb24_byte(val: f64) -> u8 {
 }
 
 /// Converts CIE XYZ to 24-bit gamma-2.0 sRGB-like `[R, G, B]`, matching `XYZtoRGB24`.
+#[inline]
 pub fn xyz_to_rgb24(xyz: &[f32; 3]) -> [u8; 3] {
     let x = xyz[0] as f64;
     let y = xyz[1] as f64;

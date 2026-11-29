@@ -69,7 +69,21 @@ fn test_data_type_roundtrip_and_width() {
         assert_eq!(TiffDataType::from_u16(invalid), None);
         assert_eq!(TiffDataType::try_from(invalid), Err(invalid));
         assert_eq!(TiffDataType::data_width_from_u16(invalid), 0);
+        assert_eq!(TiffDataType::data_width_from_u32(u32::from(invalid)), 0);
     }
+    assert_eq!(TiffDataType::data_width_from_u32(65537), 0);
+    assert_eq!(TiffDataType::data_width_from_u32(TIFF_DOUBLE as u32), 8);
+}
+
+#[test]
+fn test_tiffprint_flags() {
+    assert_eq!(TIFFPRINT_NONE, 0x0);
+    assert_eq!(TIFFPRINT_STRIPS, 0x1);
+    assert_eq!(TIFFPRINT_CURVES, 0x2);
+    assert_eq!(TIFFPRINT_COLORMAP, 0x4);
+    assert_eq!(TIFFPRINT_JPEGQTABLES, 0x100);
+    assert_eq!(TIFFPRINT_JPEGACTABLES, 0x200);
+    assert_eq!(TIFFPRINT_JPEGDCTABLES, 0x200);
 }
 
 #[test]

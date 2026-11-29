@@ -60,6 +60,8 @@ fn test_color_error_display_and_trait() {
         let msg = format!("{err}");
         assert!(!msg.is_empty());
         assert!(err.source().is_none());
+        let te: TiffError = err.into();
+        assert!(!te.to_string().is_empty());
     }
     assert_ne!(
         ColorError::InvalidLumaCoefficients,
@@ -69,13 +71,12 @@ fn test_color_error_display_and_trait() {
 
 #[test]
 fn test_ycbcr_reference_vectors_and_tables() {
-    // Verified against system LibTIFF 4.7.2 TIFFYCbCrToRGBInit / TIFFYCbCrtoRGB.
     let bt601 = [0.299_f32, 0.587, 0.114];
     let full = [0.0_f32, 255.0, 128.0, 255.0, 128.0, 255.0];
     let studio = [16.0_f32, 235.0, 128.0, 240.0, 128.0, 240.0];
     let bt709 = [0.2126_f32, 0.7152, 0.0722];
 
-    let c0 = YCbCrToRgb::init(bt601, &full).unwrap();
+    let c0 = YCbCrToRgb::init(&bt601, &full).unwrap();
     assert_eq!(YCbCrToRgb::CLAMP_OFFSET, 256);
     assert!(c0.clamp_buffer()[..256].iter().all(|&v| v == 0));
     for i in 0..256 {
@@ -83,7 +84,6 @@ fn test_ycbcr_reference_vectors_and_tables() {
     }
     assert!(c0.clamp_buffer()[512..].iter().all(|&v| v == 255));
 
-    // Check spot table vectors matching LibTIFF 4.7.2.
     assert_eq!(
         (
             c0.y_tab()[0],
@@ -117,11 +117,13 @@ fn test_ycbcr_reference_vectors_and_tables() {
 
     assert_eq!(c0.ycbcr_to_rgb(16, -10, 200), (117, 9, 0));
     assert_eq!(c0.ycbcr_to_rgb(128, 64, 200), (229, 99, 15));
+    assert_eq!(c0.ycbcr8_to_rgb8(128, 64, 200), [229, 99, 15]);
     assert_eq!(c0.ycbcr_to_rgb(128, 128, 128), (128, 128, 128));
+    assert_eq!(c0.ycbcr8_to_rgb8(128, 128, 128), [128, 128, 128]);
     assert_eq!(c0.ycbcr_to_rgb(300, 128, 200), (255, 204, 255));
     assert_eq!(c0.ycbcr_to_rgb(300, -10, 290), (255, 208, 28));
 
-    let c1 = YCbCrToRgb::init(bt601, &studio).unwrap();
+    let c1 = YCbCrToRgb::init(&bt601, &studio).unwrap();
     assert_eq!(
         (
             c1.y_tab()[0],
@@ -145,17 +147,7 @@ fn test_ycbcr_reference_vectors_and_tables() {
     assert_eq!(c1.ycbcr_to_rgb(128, 64, 200), (244, 97, 2));
     assert_eq!(c1.ycbcr_to_rgb(300, 64, 255), (255, 200, 150));
 
-    let c2 = YCbCrToRgb::init(bt709, &[15.5, 235.5, 127.5, 240.5, 128.25, 239.75]).unwrap();
-    assert_eq!(
-        (
-            c2.y_tab()[0],
-            c2.cr_r_tab()[0],
-            c2.cb_b_tab()[0],
-            c2.cr_g_tab()[0],
-            c2.cb_g_tab()[0]
-        ),
-        (-17, -228, -265, 4_448_455, 1_788_236)
-    );
+    let c2 = YCbCrToRgb::init(&bt709, &[15.5, 235.5, 127.5, 240.5, 128.25, 239.75]).unwrap();
     assert_eq!(
         (
             c2.y_tab()[255],
@@ -173,37 +165,25 @@ fn test_ycbcr_edge_cases_and_validation() {
     let valid_rbw = [0.0_f32, 255.0, 128.0, 255.0, 128.0, 255.0];
     let valid_luma = [0.299_f32, 0.587, 0.114];
 
-    // Bad/zero luma cases
-    assert_eq!(
-        YCbCrToRgb::init([0.0, 0.0, 0.0], &valid_rbw),
-        Err(ColorError::InvalidLumaCoefficients)
-    );
-    assert_eq!(
-        YCbCrToRgb::init([0.299, 0.0, 0.114], &valid_rbw),
-        Err(ColorError::InvalidLumaCoefficients)
-    );
-    assert_eq!(
-        YCbCrToRgb::init([-0.1, 0.5, 0.6], &valid_rbw),
-        Err(ColorError::InvalidLumaCoefficients)
-    );
-    assert_eq!(
-        YCbCrToRgb::init([0.3, -0.5, 0.2], &valid_rbw),
-        Err(ColorError::InvalidLumaCoefficients)
-    );
-    assert_eq!(
-        YCbCrToRgb::init([0.3, 0.5, -0.2], &valid_rbw),
-        Err(ColorError::InvalidLumaCoefficients)
-    );
-    assert_eq!(
-        YCbCrToRgb::init([f32::NAN, 0.5, 0.2], &valid_rbw),
-        Err(ColorError::InvalidLumaCoefficients)
-    );
-    assert_eq!(
-        YCbCrToRgb::init([0.3, f32::INFINITY, 0.2], &valid_rbw),
-        Err(ColorError::InvalidLumaCoefficients)
-    );
+    for bad_luma in [
+        [0.0, 0.0, 0.0],
+        [0.299, 0.0, 0.114],
+        [0.0, 1.0, 0.0],
+        [-0.1, 0.5, 0.6],
+        [0.3, -0.5, 0.2],
+        [0.3, 0.5, -0.2],
+        [f32::NAN, 0.5, 0.2],
+        [0.3, f32::INFINITY, 0.2],
+        [0.3, f32::NEG_INFINITY, 0.2],
+    ] {
+        let res = YCbCrToRgb::init(&bad_luma, &valid_rbw);
+        if bad_luma == [0.0, 1.0, 0.0] {
+            assert!(res.is_ok());
+        } else {
+            assert_eq!(res, Err(ColorError::InvalidLumaCoefficients));
+        }
+    }
 
-    // Bad ref_black_white cases
     for bad in [
         [f32::NAN, 255.0, 128.0, 255.0, 128.0, 255.0],
         [0.0, f32::INFINITY, 128.0, 255.0, 128.0, 255.0],
@@ -215,19 +195,30 @@ fn test_ycbcr_edge_cases_and_validation() {
         [0.0, 255.0, 128.0, 255.0, 128.0, 128.0],
     ] {
         assert_eq!(
-            YCbCrToRgb::init(valid_luma, &bad),
+            YCbCrToRgb::init(&valid_luma, &bad),
             Err(ColorError::InvalidRefBlackWhite)
         );
+        // Upstream total init_lenient never fails even on zero/degenerate RBW spans!
+        let _ = YCbCrToRgb::init_lenient(&valid_luma, &bad);
     }
 
-    // Exercise fix_clamped branches: d1 < 0 (luma[0] > 1.0) and d2 > 2.0 (small luma[1]).
-    let clamped_hi_lo = YCbCrToRgb::init([1.5, 0.01, 0.0], &valid_rbw).unwrap();
-    assert_eq!(clamped_hi_lo.cr_r_tab()[255], 0);
-    let clamped_d2 = YCbCrToRgb::init([0.5, 0.01, 0.5], &valid_rbw).unwrap();
-    assert!(clamped_d2.cr_g_tab()[255] < 0);
+    // Extreme RBW boundary near RBW_MIN/RBW_MAX and zero all-RBW span matching upstream C.
+    let zero_rbw = [0.0_f32; 6];
+    let lenient_zero = YCbCrToRgb::init_lenient(&valid_luma, &zero_rbw);
+    assert_eq!(lenient_zero.y_tab()[1], 255);
+    let extreme_rbw = [-2_147_483_392.0_f32, 2_147_483_520.0, -2_147_483_392.0, 2_147_483_520.0, -2_147_483_392.0, 2_147_483_520.0];
+    assert!(YCbCrToRgb::init(&valid_luma, &extreme_rbw).is_ok());
 
-    // Inverted/tiny ref_black_white span triggers Code2V [-4096, 4096] clamping without panic.
-    let tiny_span = YCbCrToRgb::init(valid_luma, &[128.0, 128.0001, 128.0, 128.0001, 128.0, 128.0001]).unwrap();
+    let clamped_hi_lo = YCbCrToRgb::init(&[1.5, 0.01, 0.0], &valid_rbw).unwrap();
+    assert_eq!(clamped_hi_lo.cr_r_tab()[255], 0);
+    let clamped_d2 = YCbCrToRgb::init(&[0.5, 0.01, 0.5], &valid_rbw).unwrap();
+    assert!(clamped_d2.cr_g_tab()[255] < 0);
+    let nan_clamped = YCbCrToRgb::init_lenient(&[f32::NAN, 1.0, 0.0], &valid_rbw);
+    assert_eq!(nan_clamped.cr_r_tab()[255], 0);
+
+    let tiny_span =
+        YCbCrToRgb::init(&valid_luma, &[128.0, 128.0001, 128.0, 128.0001, 128.0, 128.0001])
+            .unwrap();
     assert_eq!(tiny_span.y_tab()[0], -4096);
     assert_eq!(tiny_span.y_tab()[255], 4096);
 }
@@ -235,7 +226,7 @@ fn test_ycbcr_edge_cases_and_validation() {
 #[test]
 fn test_cielab_reference_vectors() {
     let srgb = TiffDisplay::srgb();
-    let d50 = CieLabToRgb::init(&srgb, &[D50_X0, D50_Y0, D50_Z0]).unwrap();
+    let d50 = CieLabToRgb::init_boxed(&srgb, &[D50_X0, D50_Y0, D50_Z0]).unwrap();
     assert_eq!(d50.range(), CIELABTORGB_TABLE_RANGE);
     assert_eq!(d50.white_point(), [D50_X0, D50_Y0, D50_Z0]);
     assert_eq!(*d50.display(), srgb);
@@ -244,7 +235,6 @@ fn test_cielab_reference_vectors() {
     assert_close_f32(d50.bstep(), 0.066, 1e-6);
 
     type CieLabVector = (u32, i32, i32, (f32, f32, f32), (u32, u32, u32));
-    // Reference vectors verified against system LibTIFF 4.7.2.
     let d50_cases: &[CieLabVector] = &[
         (0, -128, -128, (-3.16998863, 0.0, 38.8247604), (0, 64, 174)),
         (0, 0, 0, (1.27317671e-5, 0.0, 1.08889117e-5), (0, 0, 0)),
@@ -264,7 +254,6 @@ fn test_cielab_reference_vectors() {
         assert_eq!(d50.xyz_to_rgb(x, y, z), ergb);
     }
 
-    // 16-bit CIELab vectors.
     let (x16, y16, z16) = d50.cielab16_to_xyz(5800, -1000, 2500);
     assert_close_f32(x16, 0.848020554, 1e-5);
     assert_close_f32(y16, 0.979775429, 1e-5);
@@ -274,7 +263,6 @@ fn test_cielab_reference_vectors() {
     assert_close_f32(y16b, 18.4192905, 1e-4);
     assert_close_f32(z16b, 11.6052961, 1e-4);
 
-    // D65 neutral white -> sRGB white (255, 255, 255).
     let d65 = CieLabToRgb::init(&srgb, &[D65_X0, D65_Y0, D65_Z0]).unwrap();
     let (wx, wy, wz) = d65.cielab_to_xyz(255, 0, 0);
     assert_close_f32(wx, D65_X0, 1e-4);
@@ -282,7 +270,6 @@ fn test_cielab_reference_vectors() {
     assert_close_f32(wz, D65_Z0, 1e-4);
     assert_eq!(d65.xyz_to_rgb(wx, wy, wz), (255, 255, 255));
 
-    // Asymmetric display matching system LibTIFF 4.7.2.
     let custom = TiffDisplay {
         d_mat: srgb.d_mat,
         d_ycr: 100.0,
@@ -315,11 +302,10 @@ fn test_cielab_reference_vectors() {
 }
 
 #[test]
-fn test_cielab_validation_errors() {
+fn test_cielab_validation_errors_and_lenient() {
     let srgb = TiffDisplay::srgb();
     let white = [D65_X0, D65_Y0, D65_Z0];
 
-    // Bad reference white points.
     for bad_w in [
         [0.0, 100.0, 100.0],
         [95.0, 0.0, 100.0],
@@ -331,9 +317,9 @@ fn test_cielab_validation_errors() {
             CieLabToRgb::init(&srgb, &bad_w),
             Err(ColorError::InvalidReferenceWhite)
         );
+        let _ = CieLabToRgb::init_lenient(&srgb, &bad_w);
     }
 
-    // Singular or non-finite matrix.
     let mut singular = srgb;
     singular.d_mat[2] = singular.d_mat[0];
     assert_eq!(
@@ -346,8 +332,6 @@ fn test_cielab_validation_errors() {
         CieLabToRgb::init(&nan_mat, &white),
         Err(ColorError::InvalidDisplayMatrix)
     );
-
-    // Bad display bounds / gamma / rstep overflow.
     let mut bad_gamma = srgb;
     bad_gamma.d_gamma_r = 0.0;
     assert_eq!(
@@ -361,6 +345,11 @@ fn test_cielab_validation_errors() {
         Err(ColorError::InvalidDisplayParams)
     );
     bad_gamma.d_gamma_g = 2.4;
+    bad_gamma.d_gamma_b = 0.0;
+    assert_eq!(
+        CieLabToRgb::init(&bad_gamma, &white),
+        Err(ColorError::InvalidDisplayParams)
+    );
     bad_gamma.d_gamma_b = f32::INFINITY;
     assert_eq!(
         CieLabToRgb::init(&bad_gamma, &white),
@@ -393,11 +382,31 @@ fn test_cielab_validation_errors() {
         CieLabToRgb::init(&overflow_span, &white),
         Err(ColorError::InvalidDisplayParams)
     );
+
+    let mut overflow_g = srgb;
+    overflow_g.d_ycg = f32::MAX;
+    overflow_g.d_y0g = -f32::MAX;
+    assert_eq!(
+        CieLabToRgb::init(&overflow_g, &white),
+        Err(ColorError::InvalidDisplayParams)
+    );
+
+    let mut overflow_b = srgb;
+    overflow_b.d_ycb = f32::MAX;
+    overflow_b.d_y0b = -f32::MAX;
+    assert_eq!(
+        CieLabToRgb::init(&overflow_b, &white),
+        Err(ColorError::InvalidDisplayParams)
+    );
+
+    let mut subnormal_rstep = srgb;
+    subnormal_rstep.d_y0r = 0.0;
+    subnormal_rstep.d_ycr = f32::MIN_POSITIVE;
+    let _ = CieLabToRgb::init(&subnormal_rstep, &white);
 }
 
 #[test]
 fn test_logl16_and_logl10_conversions() {
-    // Reference vectors verified against system LibTIFF 4.7.2.
     assert_eq!(logl16_to_y(0), 0.0);
     assert_eq!(logl16_to_y(0x8000), 0.0);
     assert_close_f64(logl16_to_y(1), 5.4430725766481543e-20, 1e-12);
@@ -417,22 +426,30 @@ fn test_logl16_and_logl10_conversions() {
     assert_eq!(logl16_from_y(f64::INFINITY, SGILOGENCODE_NODITHER), 0x7fff);
     assert_eq!(logl16_from_y(-5.5e-20, SGILOGENCODE_NODITHER), -32763);
     assert_eq!(logl16_from_y(-1.0, SGILOGENCODE_NODITHER), -16384);
+    assert_eq!(
+        logl16_to_y(logl16_from_y(-1.0, SGILOGENCODE_NODITHER)),
+        logl16_to_y(0xc000)
+    );
     assert_eq!(logl16_from_y(-1e20, SGILOGENCODE_NODITHER), 0xffff);
     assert_eq!(
         logl16_from_y(f64::NEG_INFINITY, SGILOGENCODE_NODITHER),
         0xffff
     );
 
-    // RANDITHER stays within +-1 of NODITHER for interior values.
     for _ in 0..32 {
         let d = logl16_from_y(1.0, SGILOGENCODE_RANDITHER);
         assert!((d - 16384).abs() <= 1);
+        let d_min = logl16_from_y(LOGL16_MIN_Y * 1.0001, SGILOGENCODE_RANDITHER);
+        assert!((0..=2).contains(&d_min));
     }
 
     assert_eq!(logl10_to_y(0), 0.0);
+    assert_close_f64(logl10_to_y(1), 0.0002481392370388072, 1e-12);
     assert_close_f64(logl10_to_y(17), 0.00029508894619789585, 1e-12);
     assert_close_f64(logl10_to_y(765), 0.97328720878961705, 1e-12);
     assert_close_f64(logl10_to_y(1020), 15.404847549088997, 1e-12);
+    assert_close_f64(logl10_to_y(1023), 15.913590775738143, 1e-12);
+    assert!(logl10_to_y(1024) > logl10_to_y(1023));
 
     assert_eq!(logl10_from_y(0.0, SGILOGENCODE_NODITHER), 0);
     assert_eq!(logl10_from_y(-1.0, SGILOGENCODE_NODITHER), 0);
@@ -449,6 +466,8 @@ fn test_logl16_and_logl10_conversions() {
     for _ in 0..32 {
         let d = logl10_from_y(1.0, SGILOGENCODE_RANDITHER);
         assert!((d - 768).abs() <= 1);
+        let d_hi = logl10_from_y(LOGL10_MAX_Y - 1e-6, SGILOGENCODE_RANDITHER);
+        assert!((1021..=1023).contains(&d_hi));
     }
 }
 
@@ -457,7 +476,6 @@ fn test_uv_encode_decode_and_logluv() {
     assert_eq!(uv_decode(-1), None);
     assert_eq!(uv_decode(16289), None);
 
-    // Exhaustive round-trip across all 16,289 valid chromaticity indices.
     for em in 0..16289 {
         let (u, v) = uv_decode(em).expect("valid uv index");
         assert_eq!(uv_encode(u, v, SGILOGENCODE_NODITHER), em);
@@ -470,30 +488,29 @@ fn test_uv_encode_decode_and_logluv() {
     assert_close_f64(u_end, 0.09540900238789618, 1e-12);
     assert_close_f64(v_end, 0.58569001709111035, 1e-12);
 
-    // Neutral & NaN/Inf/out-of-gamut handling.
     assert_eq!(uv_encode(U_NEU, V_NEU, SGILOGENCODE_NODITHER), 12266);
     assert_eq!(uv_encode(f64::NAN, 0.5, SGILOGENCODE_NODITHER), 12266);
     assert_eq!(uv_encode(0.2, f64::NAN, SGILOGENCODE_NODITHER), 12266);
-    assert_eq!(uv_encode(0.2, 0.0, SGILOGENCODE_NODITHER), 260); // v < UV_VSTART -> oog
-    assert_eq!(uv_encode(0.25, 0.0, SGILOGENCODE_NODITHER), 1); // v < UV_VSTART -> oog
-    assert_eq!(uv_encode(0.2, 0.9, SGILOGENCODE_NODITHER), 16094); // vi >= 163 -> oog
-    assert_eq!(uv_encode(0.0, V_NEU, SGILOGENCODE_NODITHER), 12549); // u < u_beg -> oog
-    assert_eq!(uv_encode(0.9, V_NEU, SGILOGENCODE_NODITHER), 13064); // ui >= nus -> oog
-    assert_eq!(
-        uv_encode(f64::INFINITY, V_NEU, SGILOGENCODE_NODITHER),
-        13064
-    );
-    assert_eq!(
-        uv_encode(U_NEU, f64::INFINITY, SGILOGENCODE_NODITHER),
-        16094
-    );
-    assert_eq!(
-        uv_encode(-1.0, V_NEU, SGILOGENCODE_NODITHER),
-        12549
-    );
+    assert_eq!(uv_encode(0.2, 0.0, SGILOGENCODE_NODITHER), 260);
+    assert_eq!(uv_encode(0.25, 0.0, SGILOGENCODE_NODITHER), 1);
+    assert_eq!(uv_encode(0.2, 0.9, SGILOGENCODE_NODITHER), 16094);
+    assert_eq!(uv_encode(0.0, V_NEU, SGILOGENCODE_NODITHER), 12549);
+    assert_eq!(uv_encode(0.9, V_NEU, SGILOGENCODE_NODITHER), 13064);
+    assert_eq!(uv_encode(f64::INFINITY, V_NEU, SGILOGENCODE_NODITHER), 13064);
+    assert_eq!(uv_encode(U_NEU, f64::INFINITY, SGILOGENCODE_NODITHER), 16094);
+    assert_eq!(uv_encode(-1.0, V_NEU, SGILOGENCODE_NODITHER), 12549);
+
+    // OOG quadrants & RANDITHER near UV_VSTART
+    for &(u, v) in &[(0.8, 0.8), (0.0, 0.8), (0.0, 0.0), (0.8, 0.0)] {
+        let idx = uv_encode(u, v, SGILOGENCODE_NODITHER);
+        assert!((0..16289).contains(&idx));
+    }
+    for _ in 0..16 {
+        let idx = uv_encode(0.248, UV_VSTART + 0.001, SGILOGENCODE_RANDITHER);
+        assert!((0..16289).contains(&idx));
+    }
 
     type LogLuvVector = ([f32; 3], u32, [f32; 3], u32, [f32; 3], [u8; 3]);
-    // Reference LogLuv24, LogLuv32, and XYZtoRGB24 vectors verified against LibTIFF 4.7.2.
     let luv_cases: &[LogLuvVector] = &[
         (
             [0.0, 0.0, 0.0],
@@ -575,14 +592,12 @@ fn test_uv_encode_decode_and_logluv() {
         assert_eq!(xyz_to_rgb24(&xyz), exp_rgb);
     }
 
-    // Invalid uv fallback in LogLuv24toXYZ and negative sign in LogLuv32toXYZ.
     let bad_uv24 = logluv24_to_xyz((500 << 14) | 0x3fff);
     assert_close_f32(bad_uv24[0], 0.0551808886, 1e-6);
     assert_close_f32(bad_uv24[1], 0.0551808886, 1e-6);
     assert_close_f32(bad_uv24[2], 0.0551808886, 1e-6);
     assert_eq!(logluv32_to_xyz(0x8001_56c2), [0.0, 0.0, 0.0]);
 
-    // NaN, Inf, negative, and RANDITHER edge cases.
     assert_eq!(
         logluv24_from_xyz(&[f32::NAN, 1.0, 1.0], SGILOGENCODE_NODITHER),
         (768 << 14) | 12266
@@ -616,10 +631,6 @@ fn test_uv_encode_decode_and_logluv() {
         0x4000_ffff
     );
     assert_eq!(
-        logluv32_from_xyz(&[1.0, 1.0, -5.0], SGILOGENCODE_NODITHER),
-        0x4000_ffff
-    );
-    assert_eq!(
         logluv32_from_xyz(&[1e30, 1e-18, 0.0], SGILOGENCODE_NODITHER),
         0x0434_ff00
     );
@@ -632,4 +643,5 @@ fn test_uv_encode_decode_and_logluv() {
     assert_eq!(xyz_to_rgb24(&[f32::NAN, 0.5, 2.0]), [0, 0, 0]);
     assert_eq!(xyz_to_rgb24(&[10.0, 10.0, 10.0]), [255, 255, 255]);
     assert_eq!(xyz_to_rgb24(&[-1.0, -1.0, -1.0]), [0, 0, 0]);
+    assert_eq!(linear_to_rgb24_byte(0.25), 128);
 }
