@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/common.sh"
 
-for cmd in /usr/bin/tiffinfo /usr/bin/tiffcp /usr/bin/python3; do
+for cmd in /usr/bin/tiffinfo /usr/bin/tiffcp /usr/bin/tiffdump /usr/bin/python3; do
     if [ ! -x "$cmd" ]; then
         echo "ERROR: Required tool not found: $cmd" >&2
         exit 1
@@ -14,10 +14,8 @@ done
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/libtiff_rs_s7.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
-echo "=== [tiff_tools] Verifying LD_DEBUG=libs preload on tiffinfo & tiffcp ==="
+echo "=== [tiff_tools] Verifying LD_DEBUG=libs,bindings preload on tiffinfo & tiffcp ==="
 LD_INFO_LOG="$WORK/tiffinfo_ld.log"
-run_ours_ld_debug "$LD_INFO_LOG" /usr/bin/tiffinfo -h >/dev/null || true
-# tiffinfo -h exits 0 in 4.7.2; verify explicitly
 run_ours_ld_debug "$LD_INFO_LOG" /usr/bin/tiffinfo -h >"$WORK/tiffinfo_h.txt"
 assert_loaded_ours "$LD_INFO_LOG"
 head -n 1 "$WORK/tiffinfo_h.txt" | grep -q '^LIBTIFF, Version 4\.7\.2' || {
@@ -73,6 +71,28 @@ normalize_tiffinfo() {
         "$in_file" >"$out_file"
 }
 
+diff_nonempty_grep() {
+    local pat="$1"
+    local file_a="$2"
+    local file_b="$3"
+    local msg="$4"
+    local ga gb
+    ga="$(mktemp "$WORK/grep_a.XXXXXX")"
+    gb="$(mktemp "$WORK/grep_b.XXXXXX")"
+    if ! grep -E "$pat" "$file_a" >"$ga" || [ ! -s "$ga" ]; then
+        echo "ERROR: [${msg}] empty grep match for '${pat}' in ${file_a}" >&2
+        exit 1
+    fi
+    if ! grep -E "$pat" "$file_b" >"$gb" || [ ! -s "$gb" ]; then
+        echo "ERROR: [${msg}] empty grep match for '${pat}' in ${file_b}" >&2
+        exit 1
+    fi
+    if ! diff -u "$ga" "$gb"; then
+        echo "ERROR: [${msg}]" >&2
+        exit 1
+    fi
+}
+
 check_lossless_codec() {
     local label="$1"
     local src="$2"
@@ -100,26 +120,17 @@ check_lossless_codec() {
     run_sys /usr/bin/tiffinfo -d "$s_from_o" >"$WORK/s_from_o_d_${label}.txt"
     run_ours /usr/bin/tiffinfo -d "$o_from_s" >"$WORK/o_from_s_d_${label}.txt"
 
-    # Verify decoded pixel hex lines match reference 1:1
-    diff -u <(grep -E '^ [0-9a-f]' "$WORK/ref_d_${label}.txt") \
-            <(grep -E '^ [0-9a-f]' "$WORK/s_from_o_d_${label}.txt") || {
-        echo "ERROR: [${label}] ours->sys decoded pixel mismatch" >&2
-        exit 1
-    }
-    diff -u <(grep -E '^ [0-9a-f]' "$WORK/ref_d_${label}.txt") \
-            <(grep -E '^ [0-9a-f]' "$WORK/o_from_s_d_${label}.txt") || {
-        echo "ERROR: [${label}] sys->ours decoded pixel mismatch" >&2
-        exit 1
-    }
+    # Verify decoded pixel hex lines match reference 1:1 (asserting non-empty grep)
+    diff_nonempty_grep '^ [0-9a-f]' "$WORK/ref_d_${label}.txt" "$WORK/s_from_o_d_${label}.txt" \
+        "${label}: ours->sys decoded pixel mismatch"
+    diff_nonempty_grep '^ [0-9a-f]' "$WORK/ref_d_${label}.txt" "$WORK/o_from_s_d_${label}.txt" \
+        "${label}: sys->ours decoded pixel mismatch"
 
     # Also verify direct tiffinfo -d parity reading the compressed files themselves
     run_ours /usr/bin/tiffinfo -d "$ours_tif" >"$WORK/ours_direct_d_${label}.txt"
     run_sys /usr/bin/tiffinfo -d "$ours_tif" >"$WORK/sys_direct_d_${label}.txt"
-    diff -u <(grep -E '^(Strip|Tile| [0-9a-f])' "$WORK/sys_direct_d_${label}.txt") \
-            <(grep -E '^(Strip|Tile| [0-9a-f])' "$WORK/ours_direct_d_${label}.txt") || {
-        echo "ERROR: [${label}] direct tiffinfo -d mismatch on ours_${label}.tif" >&2
-        exit 1
-    }
+    diff_nonempty_grep '^(Strip|Tile| [0-9a-f])' "$WORK/sys_direct_d_${label}.txt" "$WORK/ours_direct_d_${label}.txt" \
+        "${label}: direct tiffinfo -d mismatch on ours_${label}.tif"
 
     echo "PASS: [tiff_tools] $label bidirectional cross-copy & tiffinfo -d parity verified"
 }
@@ -128,6 +139,15 @@ echo "=== [tiff_tools] Testing all lossless compressions ==="
 check_lossless_codec "none" "$WORK/in_rgb.tif" -c none
 check_lossless_codec "packbits" "$WORK/in_rgb.tif" -c packbits
 check_lossless_codec "lzw" "$WORK/in_rgb.tif" -c lzw
+
+# Verify per-sample BitsPerSample serialization (SPP=3 -> count 3: 8 8 8) via tiffdump
+run_sys /usr/bin/tiffdump "$WORK/ours_lzw.tif" >"$WORK/ours_lzw_dump.txt"
+grep -Fq 'BitsPerSample (258) SHORT (3) 3<8 8 8>' "$WORK/ours_lzw_dump.txt" || {
+    echo "ERROR: Expected BitsPerSample (258) SHORT (3) 3<8 8 8> in ours_lzw.tif tiffdump:" >&2
+    cat "$WORK/ours_lzw_dump.txt" >&2
+    exit 1
+}
+echo "PASS: [tiff_tools] tiffdump verified SPP=3 BitsPerSample serialized with count 3 (8 8 8)"
 check_lossless_codec "lzw_p2" "$WORK/in_rgb.tif" -c lzw:2
 check_lossless_codec "zip" "$WORK/in_rgb.tif" -c zip
 check_lossless_codec "zip_p2" "$WORK/in_rgb.tif" -c zip:2
@@ -157,19 +177,13 @@ check_lossy_codec() {
         # Direct tiffinfo -d hex parity (for non-subsampled codecs like jpeg:r and webp)
         run_ours /usr/bin/tiffinfo -d "$ours_tif" >"$WORK/o_read_o_${label}.txt"
         run_sys /usr/bin/tiffinfo -d "$ours_tif" >"$WORK/s_read_o_${label}.txt"
-        diff -u <(grep -E '^(Strip|Tile| [0-9a-f])' "$WORK/s_read_o_${label}.txt") \
-                <(grep -E '^(Strip|Tile| [0-9a-f])' "$WORK/o_read_o_${label}.txt") || {
-            echo "ERROR: [${label}] decode mismatch between ours and sys on ours_${label}.tif" >&2
-            exit 1
-        }
+        diff_nonempty_grep '^(Strip|Tile| [0-9a-f])' "$WORK/s_read_o_${label}.txt" "$WORK/o_read_o_${label}.txt" \
+            "${label}: decode mismatch between ours and sys on ours_${label}.tif"
 
         run_ours /usr/bin/tiffinfo -d "$sys_tif" >"$WORK/o_read_s_${label}.txt"
         run_sys /usr/bin/tiffinfo -d "$sys_tif" >"$WORK/s_read_s_${label}.txt"
-        diff -u <(grep -E '^(Strip|Tile| [0-9a-f])' "$WORK/s_read_s_${label}.txt") \
-                <(grep -E '^(Strip|Tile| [0-9a-f])' "$WORK/o_read_s_${label}.txt") || {
-            echo "ERROR: [${label}] decode mismatch between ours and sys on sys_${label}.tif" >&2
-            exit 1
-        }
+        diff_nonempty_grep '^(Strip|Tile| [0-9a-f])' "$WORK/s_read_s_${label}.txt" "$WORK/o_read_s_${label}.txt" \
+            "${label}: decode mismatch between ours and sys on sys_${label}.tif"
     fi
 
     # Cross-copy to uncompressed RGB (-s -r 128) with BOTH libs and verify identical RGB pixels & tight RMSE
@@ -180,19 +194,13 @@ check_lossy_codec() {
 
     run_sys /usr/bin/tiffinfo -d "$WORK/s_from_o_${label}.tif" >"$WORK/s_dec_o_${label}.txt"
     run_sys /usr/bin/tiffinfo -d "$WORK/o_from_o_${label}.tif" >"$WORK/o_dec_o_${label}.txt"
-    diff -u <(grep -E '^(Strip| [0-9a-f])' "$WORK/s_dec_o_${label}.txt") \
-            <(grep -E '^(Strip| [0-9a-f])' "$WORK/o_dec_o_${label}.txt") || {
-        echo "ERROR: [${label}] RGB decode mismatch between ours and sys on ours_${label}.tif" >&2
-        exit 1
-    }
+    diff_nonempty_grep '^(Strip| [0-9a-f])' "$WORK/s_dec_o_${label}.txt" "$WORK/o_dec_o_${label}.txt" \
+        "${label}: RGB decode mismatch between ours and sys on ours_${label}.tif"
 
     run_sys /usr/bin/tiffinfo -d "$WORK/s_from_s_${label}.tif" >"$WORK/s_dec_s_${label}.txt"
     run_sys /usr/bin/tiffinfo -d "$WORK/o_from_s_${label}.tif" >"$WORK/o_dec_s_${label}.txt"
-    diff -u <(grep -E '^(Strip| [0-9a-f])' "$WORK/s_dec_s_${label}.txt") \
-            <(grep -E '^(Strip| [0-9a-f])' "$WORK/o_dec_s_${label}.txt") || {
-        echo "ERROR: [${label}] RGB decode mismatch between ours and sys on sys_${label}.tif" >&2
-        exit 1
-    }
+    diff_nonempty_grep '^(Strip| [0-9a-f])' "$WORK/s_dec_s_${label}.txt" "$WORK/o_dec_s_${label}.txt" \
+        "${label}: RGB decode mismatch between ours and sys on sys_${label}.tif"
 
     run_sys /usr/bin/python3 - "$src" "$WORK/s_from_o_${label}.tif" "$WORK/o_from_s_${label}.tif" "$label" <<'PY'
 import sys, numpy as np
@@ -238,10 +246,13 @@ if [ "$LE_MAGIC" != "49492a00" ]; then
     exit 1
 fi
 run_sys /usr/bin/tiffcp -s -r 10000 -c none "$WORK/ours_be.tif" "$WORK/sys_from_be.tif"
+run_sys /usr/bin/tiffcp -s -r 10000 -c none "$WORK/ours_le.tif" "$WORK/sys_from_le.tif"
 run_sys /usr/bin/tiffinfo -d "$WORK/in_rgb.tif" >"$WORK/ref_be.txt"
 run_sys /usr/bin/tiffinfo -d "$WORK/sys_from_be.tif" >"$WORK/got_be.txt"
-diff -u <(grep -E '^(Strip| [0-9a-f])' "$WORK/ref_be.txt") <(grep -E '^(Strip| [0-9a-f])' "$WORK/got_be.txt")
-echo "PASS: [tiff_tools] -B/-L endianness conversion & cross-read verified"
+run_sys /usr/bin/tiffinfo -d "$WORK/sys_from_le.tif" >"$WORK/got_le.txt"
+diff_nonempty_grep '^(Strip| [0-9a-f])' "$WORK/ref_be.txt" "$WORK/got_be.txt" "ours_be.tif decoded pixel mismatch"
+diff_nonempty_grep '^(Strip| [0-9a-f])' "$WORK/ref_be.txt" "$WORK/got_le.txt" "ours_le.tif decoded pixel mismatch"
+echo "PASS: [tiff_tools] -B/-L endianness conversion & cross-read (be + le pixels) verified"
 
 echo "=== [tiff_tools] Testing multi-page append (-a) and tiffinfo -d -c -s parity ==="
 cp "$WORK/in_rgb.tif" "$WORK/ours_multi.tif"

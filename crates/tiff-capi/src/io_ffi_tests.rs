@@ -1923,3 +1923,162 @@ fn test_wave7b_io_ffi_coverage() {
     }
 }
 
+#[test]
+fn test_stage7_capi_flush_multi_ifd_been_writing_and_subifds() {
+    use crate::dir_ffi::{
+        TIFFCheckpointDirectory, TIFFDeferStrileArrayWriting, TIFFNumberOfDirectories,
+        TIFFSetDirectory, TIFFSetSubDirectory,
+    };
+    use tiff_core::tags::TIFFTAG_SUBIFD;
+
+    #[allow(improper_ctypes)]
+    unsafe extern "C-unwind" {
+        fn TIFFSetField(tif: *mut TiffHandle, tag: u32, ...) -> c_int;
+        fn TIFFGetField(tif: *mut TiffHandle, tag: u32, ...) -> c_int;
+    }
+
+    let _diag_guard = DIAG_HANDLER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+
+    // 1. Multi-IFD TIFFFlush in "w" + `been_writing` clean vs dirty/forced behavior.
+    let state = Mutex::new(MemClientState {
+        data: Vec::new(),
+        pos: 0,
+        close_calls: 0,
+    });
+    let wtif = open_mem_client(&state, c"w");
+    assert!(!wtif.is_null());
+    // SAFETY: Valid writable handle with properly typed variadic args.
+    unsafe {
+        // Page 0: 4x2 minisblack; TIFFWriteScanline sets been_writing; TIFFFlush writes IFD #0,
+        // resets to blank dir (offset == 0), and clears been_writing.
+        assert_eq!(TIFFSetField(wtif, TIFFTAG_IMAGEWIDTH, 4_u32), 1);
+        assert_eq!(TIFFSetField(wtif, TIFFTAG_IMAGELENGTH, 2_u32), 1);
+        assert_eq!(TIFFSetField(wtif, TIFFTAG_BITSPERSAMPLE, 8_i32), 1);
+        assert_eq!(TIFFSetField(wtif, TIFFTAG_SAMPLESPERPIXEL, 1_i32), 1);
+        assert_eq!(TIFFSetField(wtif, TIFFTAG_PHOTOMETRIC, i32::from(PHOTOMETRIC_MINISBLACK)), 1);
+        assert_eq!(TIFFSetField(wtif, TIFFTAG_ROWSPERSTRIP, 2_u32), 1);
+        let mut r0 = [10_u8, 11, 12, 13];
+        let mut r1 = [14_u8, 15, 16, 17];
+        assert_eq!(TIFFWriteScanline(wtif, r0.as_mut_ptr().cast(), 0, 0), 1);
+        assert_eq!(TIFFWriteScanline(wtif, r1.as_mut_ptr().cast(), 1, 0), 1);
+        assert!((*wtif).been_writing.get());
+        assert_eq!(TIFFFlush(wtif), 1);
+        assert!(!(*wtif).been_writing.get());
+        assert_eq!((*wtif).current_dir_offset.get(), 0);
+
+        // Clean blank dir: TIFFFlush returns 1 without clearing been_writing.
+        (*wtif).been_writing.set(true);
+        assert_eq!(TIFFFlush(wtif), 1);
+        assert!((*wtif).been_writing.get());
+        (*wtif).been_writing.set(false);
+
+        // Page 1: deferred striles + TIFFCheckpointDirectory -> write strip -> TIFFFlush forces
+        // striles in place (keeps current_dir_offset != 0) and clears been_writing.
+        assert_eq!(TIFFDeferStrileArrayWriting(wtif), 1);
+        assert_eq!(TIFFSetField(wtif, TIFFTAG_IMAGEWIDTH, 8_u32), 1);
+        assert_eq!(TIFFSetField(wtif, TIFFTAG_IMAGELENGTH, 1_u32), 1);
+        assert_eq!(TIFFSetField(wtif, TIFFTAG_BITSPERSAMPLE, 8_i32), 1);
+        assert_eq!(TIFFSetField(wtif, TIFFTAG_SAMPLESPERPIXEL, 1_i32), 1);
+        assert_eq!(TIFFSetField(wtif, TIFFTAG_PHOTOMETRIC, i32::from(PHOTOMETRIC_MINISBLACK)), 1);
+        assert_eq!(TIFFSetField(wtif, TIFFTAG_ROWSPERSTRIP, 1_u32), 1);
+        assert_eq!(TIFFCheckpointDirectory(wtif), 1);
+        let p1_off = (*wtif).current_dir_offset.get();
+        assert_ne!(p1_off, 0);
+
+        let mut p1_buf = [0x5A_u8; 8];
+        assert_eq!(TIFFWriteEncodedStrip(wtif, 0, p1_buf.as_mut_ptr().cast(), 8), 8);
+        assert!((*wtif).been_writing.get());
+        assert_eq!(TIFFFlush(wtif), 1);
+        assert!(!(*wtif).been_writing.get());
+        assert_eq!((*wtif).current_dir_offset.get(), p1_off);
+
+        // Clean checkpointed dir: TIFFFlush leaves been_writing untouched.
+        (*wtif).been_writing.set(true);
+        assert_eq!(TIFFFlush(wtif), 1);
+        assert!((*wtif).been_writing.get());
+
+        TIFFClose(wtif);
+    }
+
+    state.lock().expect("mem lock").pos = 0;
+    let rtif = open_mem_client(&state, c"r");
+    assert!(!rtif.is_null());
+    // SAFETY: Valid read-only handle.
+    unsafe {
+        assert_eq!(TIFFNumberOfDirectories(rtif), 2);
+        let mut w = 0_u32;
+        assert_eq!(TIFFGetField(rtif, TIFFTAG_IMAGEWIDTH, &mut w), 1);
+        assert_eq!(w, 4);
+        let mut strip0 = [0_u8; 8];
+        assert_eq!(TIFFReadEncodedStrip(rtif, 0, strip0.as_mut_ptr().cast(), -1), 8);
+        assert_eq!(strip0, [10, 11, 12, 13, 14, 15, 16, 17]);
+
+        assert_eq!(TIFFSetDirectory(rtif, 1), 1);
+        assert_eq!(TIFFGetField(rtif, TIFFTAG_IMAGEWIDTH, &mut w), 1);
+        assert_eq!(w, 8);
+        let mut strip1 = [0_u8; 8];
+        assert_eq!(TIFFReadEncodedStrip(rtif, 0, strip1.as_mut_ptr().cast(), -1), 8);
+        assert_eq!(strip1, [0x5A; 8]);
+        TIFFClose(rtif);
+    }
+
+    // 2. SubIFD child finalized via TIFFFlush and via TIFFClose patches parent SubIFD[0] cleanly.
+    for (finalize_with_flush, fill) in [(true, 0x42_u8), (false, 0x7E_u8)] {
+        let sub_state = Mutex::new(MemClientState {
+            data: Vec::new(),
+            pos: 0,
+            close_calls: 0,
+        });
+        let st = open_mem_client(&sub_state, c"w");
+        assert!(!st.is_null());
+        // SAFETY: Valid writable handle for SubIFD test.
+        unsafe {
+            assert_eq!(TIFFSetField(st, TIFFTAG_IMAGEWIDTH, 4_u32), 1);
+            assert_eq!(TIFFSetField(st, TIFFTAG_IMAGELENGTH, 2_u32), 1);
+            assert_eq!(TIFFSetField(st, TIFFTAG_BITSPERSAMPLE, 8_i32), 1);
+            assert_eq!(TIFFSetField(st, TIFFTAG_SAMPLESPERPIXEL, 1_i32), 1);
+            assert_eq!(TIFFSetField(st, TIFFTAG_PHOTOMETRIC, i32::from(PHOTOMETRIC_MINISBLACK)), 1);
+            let sub_arr = [0_u64; 1];
+            assert_eq!(TIFFSetField(st, TIFFTAG_SUBIFD, 1_i32, sub_arr.as_ptr()), 1);
+            let mut parent_pix = [0x11_u8; 8];
+            assert_eq!(TIFFWriteEncodedStrip(st, 0, parent_pix.as_mut_ptr().cast(), 8), 8);
+            assert_eq!(TIFFWriteDirectory(st), 1);
+
+            assert_eq!(TIFFSetField(st, TIFFTAG_IMAGEWIDTH, 2_u32), 1);
+            assert_eq!(TIFFSetField(st, TIFFTAG_IMAGELENGTH, 2_u32), 1);
+            assert_eq!(TIFFSetField(st, TIFFTAG_BITSPERSAMPLE, 8_i32), 1);
+            assert_eq!(TIFFSetField(st, TIFFTAG_SAMPLESPERPIXEL, 1_i32), 1);
+            assert_eq!(TIFFSetField(st, TIFFTAG_PHOTOMETRIC, i32::from(PHOTOMETRIC_MINISBLACK)), 1);
+            let mut child_pix = [fill; 4];
+            assert_eq!(TIFFWriteEncodedStrip(st, 0, child_pix.as_mut_ptr().cast(), 4), 4);
+            if finalize_with_flush {
+                assert_eq!(TIFFFlush(st), 1);
+            }
+            TIFFClose(st);
+        }
+
+        sub_state.lock().expect("mem lock").pos = 0;
+        let sr = open_mem_client(&sub_state, c"r");
+        assert!(!sr.is_null());
+        // SAFETY: Valid read-only handle inspecting SubIFD hierarchy.
+        unsafe {
+            assert_eq!(TIFFNumberOfDirectories(sr), 1);
+            let mut sub_cnt = 0_u16;
+            let mut sub_ptr: *const u64 = std::ptr::null();
+            assert_eq!(TIFFGetField(sr, TIFFTAG_SUBIFD, &mut sub_cnt, &mut sub_ptr), 1);
+            assert_eq!(sub_cnt, 1);
+            assert!(*sub_ptr > 0);
+            assert_eq!(TIFFSetSubDirectory(sr, *sub_ptr), 1);
+            let mut cw = 0_u32;
+            assert_eq!(TIFFGetField(sr, TIFFTAG_IMAGEWIDTH, &mut cw), 1);
+            assert_eq!(cw, 2);
+            let mut out_child = [0_u8; 4];
+            assert_eq!(TIFFReadEncodedStrip(sr, 0, out_child.as_mut_ptr().cast(), -1), 4);
+            assert_eq!(out_child, [fill; 4]);
+            TIFFClose(sr);
+        }
+    }
+}
+

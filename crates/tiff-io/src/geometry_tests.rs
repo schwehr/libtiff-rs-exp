@@ -502,7 +502,7 @@ fn test_strip_chopping_classic_and_bigtiff() {
     assert!(rps_small_tag
         .chopped_strip_layout(&[8], &[20_000], false, true, Some(30_000), &mut tracker)
         .unwrap()
-        .is_some());
+        .is_none());
 
     // Truncated / padding trailing zero-byte chopped strips receive offset 0.
     let trunc_g = ImageGeometry {
@@ -520,13 +520,14 @@ fn test_strip_chopping_classic_and_bigtiff() {
     assert_eq!(trunc_l.offsets, vec![8, 8200, 0, 0]);
     assert_eq!(trunc_l.byte_counts, vec![8192, 8192, 0, 0]);
 
-    // Scanline > 8192 (10000x10) -> rows_per_strip = 1, 10 strips of 10000.
+    // Scanline > 8192 (10000x10) with default omitted RPS (u32::MAX) -> rows_per_strip = 1,
+    // 10 strips of 10000; explicit rows_per_strip == 0 does not increase to 1.
     let wide = ImageGeometry {
         width: 10_000,
         length: 10,
         bits_per_sample: 8,
         samples_per_pixel: 1,
-        rows_per_strip: 0,
+        rows_per_strip: u32::MAX,
         ..Default::default()
     };
     let wide_l = wide
@@ -536,6 +537,15 @@ fn test_strip_chopping_classic_and_bigtiff() {
     assert_eq!(wide_l.rows_per_strip, 1);
     assert_eq!(wide_l.offsets.len(), 10);
     assert_eq!(wide_l.byte_counts, vec![10_000; 10]);
+
+    let wide_zero_rps = ImageGeometry {
+        rows_per_strip: 0,
+        ..wide.clone()
+    };
+    assert!(wide_zero_rps
+        .chopped_strip_layout(&[100], &[100_000], false, true, Some(100_100), &mut tracker)
+        .unwrap()
+        .is_none());
 
     // YCbCr single-strip chopping aligns to vertical subsampling factor!
     let ycbcr_big = ycbcr_geom(1024, 32, 8, PLANARCONFIG_CONTIG, 32, [2, 2]);
@@ -918,4 +928,32 @@ fn test_mini_wave_6d1_stripped_tile_queries_and_ycbcr_subsampling() {
     assert_eq!(omitted_l.rows_per_strip, 8192);
     assert_eq!(omitted_l.offsets, vec![100]);
     assert_eq!(omitted_l.byte_counts, vec![4]);
+
+    // 100x100 gray (1 strip, new_rps = 81): strip chop NEVER increases RowsPerStrip.
+    for (rps, expect_chop) in [
+        (1_u32, false),
+        (50_u32, false),
+        (100_u32, true),
+        (u32::MAX, true),
+    ] {
+        let g_rps = ImageGeometry {
+            width: 100,
+            length: 100,
+            bits_per_sample: 8,
+            samples_per_pixel: 1,
+            rows_per_strip: rps,
+            ..Default::default()
+        };
+        let plan = g_rps
+            .chopped_strip_layout(&[100], &[10_000], false, true, Some(20_000), &mut tracker)
+            .unwrap();
+        if expect_chop {
+            let layout = plan.expect("expected chop when new_rps < rows_per_strip");
+            assert_eq!(layout.rows_per_strip, 81);
+            assert_eq!(layout.offsets, vec![100, 8200]);
+            assert_eq!(layout.byte_counts, vec![8100, 1900]);
+        } else {
+            assert!(plan.is_none(), "RPS={rps} must not be chopped upward to 81");
+        }
+    }
 }

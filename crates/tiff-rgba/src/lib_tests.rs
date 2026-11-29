@@ -3080,3 +3080,43 @@ fn test_wave5c_error_and_branch_coverage() {
     assert!(read_rgba_tile_oriented(&mut p_ht, 0x8000_0000, 0, &mut r_1, Orientation::BotLeft, true).is_err());
     assert!(read_rgba_tile_oriented(&mut p_ht, 0, 0x8000_0000, &mut r_1, Orientation::BotLeft, true).is_err());
 }
+
+#[test]
+fn test_validate_non_uniform_sample_format_slice() {
+    let bytes = build_doc(|p| {
+        p.set_field(tags::TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![2]))
+            .unwrap();
+        p.set_field(tags::TIFFTAG_IMAGELENGTH, TagValue::Long(vec![2]))
+            .unwrap();
+        p.set_field(tags::TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![3]))
+            .unwrap();
+        p.set_field(tags::TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![8, 8, 8]))
+            .unwrap();
+        p.set_field(
+            tags::TIFFTAG_SAMPLEFORMAT,
+            TagValue::Short(vec![tags::SAMPLEFORMAT_UINT, tags::SAMPLEFORMAT_INT, tags::SAMPLEFORMAT_UINT]),
+        )
+        .unwrap();
+        p.set_field(
+            tags::TIFFTAG_PHOTOMETRIC,
+            TagValue::Short(vec![tags::PHOTOMETRIC_RGB]),
+        )
+        .unwrap();
+        p.set_field(
+            tags::TIFFTAG_PLANARCONFIG,
+            TagValue::Short(vec![tags::PLANARCONFIG_CONTIG]),
+        )
+        .unwrap();
+        p.set_field(
+            tags::TIFFTAG_COMPRESSION,
+            TagValue::Short(vec![tags::COMPRESSION_NONE]),
+        )
+        .unwrap();
+        p.write_raw_strip(0, &[10_u8; 12]).unwrap();
+    });
+    let mut pipe = open_bytes(bytes);
+    let mut raster = [0_u32; 4];
+    assert!(read_rgba_image(&mut pipe, 2, 2, &mut raster, true).unwrap());
+    assert_eq!(raster[0], 0xFF0A_0A0A);
+}
+

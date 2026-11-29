@@ -2613,6 +2613,153 @@ static void test_codec_and_rgba_roundtrips(void) {
     }
 }
 
+typedef struct {
+    const char *name;
+    uint16_t comp;
+    uint16_t bps;
+    uint16_t spp;
+    uint16_t photo;
+    uint16_t pred;
+    uint32_t extra_tag;
+    int extra_val;
+    int is_lossy;
+} PartialTileCodecCase;
+
+static void test_partial_edge_tile_decode(void) {
+    static const PartialTileCodecCase cases[] = {
+        {"none", COMPRESSION_NONE, 8, 3, PHOTOMETRIC_RGB, 0, 0, 0, 0},
+        {"packbits", COMPRESSION_PACKBITS, 8, 3, PHOTOMETRIC_RGB, 0, 0, 0, 0},
+        {"lzw", COMPRESSION_LZW, 8, 3, PHOTOMETRIC_RGB, 0, 0, 0, 0},
+        {"lzw_p2", COMPRESSION_LZW, 8, 3, PHOTOMETRIC_RGB, PREDICTOR_HORIZONTAL, 0, 0, 0},
+        {"adobe_deflate", COMPRESSION_ADOBE_DEFLATE, 8, 3, PHOTOMETRIC_RGB, 0, 0, 0, 0},
+        {"deflate", COMPRESSION_DEFLATE, 8, 3, PHOTOMETRIC_RGB, 0, 0, 0, 0},
+        {"zstd", COMPRESSION_ZSTD, 8, 3, PHOTOMETRIC_RGB, 0, 0, 0, 0},
+        {"lzma", COMPRESSION_LZMA, 8, 3, PHOTOMETRIC_RGB, 0, TIFFTAG_LZMAPRESET, 1, 0},
+        {"jpeg", COMPRESSION_JPEG, 8, 3, PHOTOMETRIC_RGB, 0, TIFFTAG_JPEGQUALITY, 95, 1},
+        {"lerc", COMPRESSION_LERC, 8, 3, PHOTOMETRIC_RGB, 0, 0, 0, 0},
+        {"webp", COMPRESSION_WEBP, 8, 3, PHOTOMETRIC_RGB, 0, TIFFTAG_WEBP_LOSSLESS, 1, 0},
+        {"ccitt_g4", COMPRESSION_CCITTFAX4, 1, 1, PHOTOMETRIC_MINISWHITE, 0, 0, 0, 0},
+    };
+    const uint32_t w = 100U;
+    const uint32_t h = 80U;
+    const uint32_t tw = 64U;
+    const uint32_t tl = 64U;
+    const size_t n_cases = sizeof(cases) / sizeof(cases[0]);
+
+    for (size_t ci = 0; ci < n_cases; ci++) {
+        const PartialTileCodecCase *tc = &cases[ci];
+        MemBuf mb;
+        mem_buf_init(&mb);
+
+        TIFF *tw_t = open_mem_client(tc->name, "w", &mb, NULL);
+        CHECK(tw_t != NULL);
+        CHECK(TIFFSetField(tw_t, TIFFTAG_IMAGEWIDTH, w) == 1);
+        CHECK(TIFFSetField(tw_t, TIFFTAG_IMAGELENGTH, h) == 1);
+        CHECK(TIFFSetField(tw_t, TIFFTAG_TILEWIDTH, tw) == 1);
+        CHECK(TIFFSetField(tw_t, TIFFTAG_TILELENGTH, tl) == 1);
+        CHECK(TIFFSetField(tw_t, TIFFTAG_BITSPERSAMPLE, tc->bps) == 1);
+        CHECK(TIFFSetField(tw_t, TIFFTAG_SAMPLESPERPIXEL, tc->spp) == 1);
+        CHECK(TIFFSetField(tw_t, TIFFTAG_PHOTOMETRIC, tc->photo) == 1);
+        CHECK(TIFFSetField(tw_t, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG) == 1);
+        CHECK(TIFFSetField(tw_t, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT) == 1);
+        CHECK(TIFFSetField(tw_t, TIFFTAG_COMPRESSION, tc->comp) == 1);
+        if (tc->pred != 0) {
+            CHECK(TIFFSetField(tw_t, TIFFTAG_PREDICTOR, tc->pred) == 1);
+        }
+        if (tc->extra_tag != 0U) {
+            CHECK(TIFFSetField(tw_t, (ttag_t)tc->extra_tag, tc->extra_val) == 1);
+        }
+
+        uint32_t ntiles = TIFFNumberOfTiles(tw_t);
+        CHECK(ntiles == 4U);
+        tmsize_t tsz_s = TIFFTileSize(tw_t);
+        tmsize_t row_s = TIFFTileRowSize(tw_t);
+        CHECK(tsz_s > 0 && row_s > 0);
+        size_t tsz = (size_t)tsz_s;
+        size_t row = (size_t)row_s;
+        CHECK(tsz == row * 64U);
+
+        uint8_t *tile_in[4];
+        for (uint32_t ti = 0; ti < 4U; ti++) {
+            tile_in[ti] = (uint8_t *)malloc(tsz);
+            CHECK(tile_in[ti] != NULL);
+            if (tc->bps == 1) {
+                for (size_t i = 0; i < tsz; i++) {
+                    size_t r_idx = i / row;
+                    size_t b_idx = i % row;
+                    tile_in[ti][i] = (uint8_t)(((r_idx / 4U + b_idx + ti) & 1U) ? 0xAAU : 0x55U);
+                }
+            } else {
+                for (uint32_t y = 0; y < tl; y++) {
+                    for (uint32_t x = 0; x < tw; x++) {
+                        size_t off = ((size_t)y * (size_t)tw + (size_t)x) * 3U;
+                        tile_in[ti][off + 0] = (uint8_t)((x * 3U + y * 2U + ti * 13U) & 0xFFU);
+                        tile_in[ti][off + 1] = (uint8_t)((x * 2U + y * 3U + ti * 29U) & 0xFFU);
+                        tile_in[ti][off + 2] = (uint8_t)(((x + y) * 2U + ti * 41U) & 0xFFU);
+                    }
+                }
+            }
+            CHECK(TIFFWriteEncodedTile(tw_t, ti, tile_in[ti], tsz_s) == tsz_s);
+        }
+        CHECK(TIFFWriteDirectory(tw_t) == 1);
+        TIFFClose(tw_t);
+
+        TIFF *tr = open_mem_client(tc->name, "r", &mb, NULL);
+        CHECK(tr != NULL);
+        CHECK((size_t)TIFFTileSize(tr) == tsz);
+        CHECK((size_t)TIFFTileRowSize(tr) == row);
+
+        uint8_t *full_out = (uint8_t *)malloc(tsz);
+        uint8_t *sentinel_buf = (uint8_t *)malloc(tsz + 64U);
+        CHECK(full_out != NULL && sentinel_buf != NULL);
+
+        /* Test both bottom-edge tiles (ti = 2 at y=64,x=0 and ti = 3 at y=64,x=64) */
+        for (uint32_t ti = 2U; ti <= 3U; ti++) {
+            memset(full_out, 0, tsz);
+            CHECK(TIFFReadEncodedTile(tr, ti, full_out, tsz_s) == tsz_s);
+            if (!tc->is_lossy) {
+                CHECK(memcmp(full_out, tile_in[ti], tsz) == 0);
+            } else {
+                for (size_t i = 0; i < row * 16U; i++) {
+                    int diff = (int)full_out[i] - (int)tile_in[ti][i];
+                    if (diff < 0) diff = -diff;
+                    CHECK(diff <= 20);
+                }
+            }
+
+            const size_t partial_lens[2] = {row * 16U, row * 16U + 5U};
+            for (size_t li = 0; li < 2U; li++) {
+                size_t out_len = partial_lens[li];
+                CHECK(out_len > 0U && out_len < tsz);
+                memset(sentinel_buf, 0xAA, tsz + 64U);
+                tmsize_t got = TIFFReadEncodedTile(tr, ti, sentinel_buf, (tmsize_t)out_len);
+                CHECK(got == (tmsize_t)out_len);
+                CHECK(memcmp(sentinel_buf, full_out, out_len) == 0);
+                for (size_t k = out_len; k < tsz + 64U; k++) {
+                    CHECK(sentinel_buf[k] == 0xAAU);
+                }
+            }
+
+            /* Passing 0 bytes must fail cleanly without touching sentinel buffer */
+            TIFFErrorHandler prev_e = TIFFSetErrorHandler(global_err_noop);
+            memset(sentinel_buf, 0xAA, tsz + 64U);
+            CHECK(TIFFReadEncodedTile(tr, ti, sentinel_buf, 0) == -1);
+            for (size_t k = 0; k < 64U; k++) {
+                CHECK(sentinel_buf[k] == 0xAAU);
+            }
+            (void)TIFFSetErrorHandler(prev_e);
+        }
+
+        free(full_out);
+        free(sentinel_buf);
+        for (uint32_t ti = 0; ti < 4U; ti++) {
+            free(tile_in[ti]);
+        }
+        TIFFClose(tr);
+        mem_buf_free(&mb);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && argv[1][0] != '\0') {
         g_work_dir = argv[1];
@@ -2639,6 +2786,7 @@ int main(int argc, char **argv) {
     test_rgba_apis_and_hook_chaining();
     test_security_and_tag_semantics_regressions();
     test_codec_and_rgba_roundtrips();
+    test_partial_edge_tile_decode();
 
     printf("PASS: test_c_api (all dynamic C ABI integration suites passed)\n");
     return 0;

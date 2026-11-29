@@ -121,21 +121,19 @@ pub struct TiffWriter {
     auto_extra_samples: bool,
 }
 
+/// Returns the expected color channel count for automatic `ExtraSamples` inference when writing.
+///
+/// `LogL` and `Mask` explicitly return `Some(1)` for `TiffWriter`'s single-channel luminance/mask
+/// authoring convenience, whereas all standard photometric interpretations delegate to
+/// [`tags::max_color_channels`].
 const fn default_color_channels(photometric: Photometric) -> Option<u16> {
     match photometric {
-        Photometric::MinIsWhite
-        | Photometric::MinIsBlack
-        | Photometric::Palette
-        | Photometric::Mask
-        | Photometric::LogL => Some(1),
-        Photometric::Rgb
-        | Photometric::YCbCr
-        | Photometric::CieLab
-        | Photometric::IccLab
-        | Photometric::ItuLab
-        | Photometric::LogLuv => Some(3),
-        Photometric::Separated => Some(4),
+        Photometric::LogL | Photometric::Mask => Some(1),
         Photometric::Custom(_) => None,
+        _ => match tags::max_color_channels(photometric.as_u16()) {
+            0 => None,
+            n => Some(n),
+        },
     }
 }
 

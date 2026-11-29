@@ -195,7 +195,6 @@ struct ScopedTiffHandlers {
 struct ExtRCapture {
     int err_calls = 0;
     int warn_calls = 0;
-    bool userdata_matched = true;
     TIFF *expected_tif = nullptr;
     bool tif_matched = false;
     std::string last_err;
@@ -781,7 +780,7 @@ void test_special_photometrics(ScopedWorkDir &wd) {
         emit_hash("palette_8bit_lzw", hs);
     }
 
-    // 3b. PHOTOMETRIC_YCBCR (2x2 subsampled contig striped + 1x1 tiled + 1x1 separate)
+    // 3b. PHOTOMETRIC_YCBCR (2x2 subsampled contig striped + 1x1 contig tiled)
     {
         std::vector<uint8_t> mem;
         const uint32_t w = 16U, h = 12U, rps = 6U;
@@ -1160,7 +1159,7 @@ int main(int argc, char **argv) {
 
     run_typed_case<uint8_t>(wd, "u8_4ch_lzw_p2_unass", false, 14U, 11U, 4U, PHOTOMETRIC_RGB,
                             PLANARCONFIG_CONTIG, false, COMPRESSION_LZW, PREDICTOR_HORIZONTAL,
-                            SAMPLEFORMAT_UINT, 120.0f, 120.0f, RESUNIT_INCH, 101U, true);
+                            SAMPLEFORMAT_UINT, 120.0f, 120.0f, RESUNIT_INCH, 100U, true);
 
     test_special_photometrics(wd);
     test_multipage_vector_roundtrip();

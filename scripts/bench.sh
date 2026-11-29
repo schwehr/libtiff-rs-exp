@@ -4,7 +4,18 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-SYS_LIBTIFF="/usr/lib/x86_64-linux-gnu/libtiff.so.6"
+ARCH_DIR="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || echo "$(uname -m)-linux-gnu")"
+SYS_LIB_DIR="/usr/lib/$ARCH_DIR"
+if [ ! -f "$SYS_LIB_DIR/libtiff.so.6" ] && command -v pkg-config >/dev/null 2>&1; then
+    PC_LIBDIR="$(env -u PKG_CONFIG_PATH pkg-config --variable=libdir libtiff-4 2>/dev/null || true)"
+    if [ -n "$PC_LIBDIR" ] && [ -f "$PC_LIBDIR/libtiff.so.6" ]; then
+        SYS_LIB_DIR="$PC_LIBDIR"
+    fi
+fi
+if [ ! -f "$SYS_LIB_DIR/libtiff.so.6" ]; then
+    SYS_LIB_DIR="/usr/lib/x86_64-linux-gnu"
+fi
+SYS_LIBTIFF="$SYS_LIB_DIR/libtiff.so.6"
 if [ ! -e "$SYS_LIBTIFF" ]; then
     echo "ERROR: System LibTIFF not found at $SYS_LIBTIFF" >&2
     exit 1
@@ -17,7 +28,6 @@ cleanup() {
 trap cleanup EXIT
 
 C_SRC="$TMP_DIR/c_bench.c"
-C_BIN="$TMP_DIR/c_bench"
 
 cat > "$C_SRC" <<'EOF'
 #define _POSIX_C_SOURCE 200809L
@@ -87,9 +97,26 @@ static double now_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+static void *xmalloc(size_t n) {
+    void *p = malloc(n);
+    if (!p) {
+        fprintf(stderr, "malloc(%zu) failed\n", n);
+        exit(2);
+    }
+    return p;
+}
+
+#define BENCH_SET_FIELD(t, tag, ...) \
+    do { \
+        if (TIFFSetField((t), (tag), __VA_ARGS__) != 1) { \
+            fprintf(stderr, "TIFFSetField(%u) failed\n", (unsigned)(tag)); \
+            exit(2); \
+        } \
+    } while (0)
+
 static uint8_t *gen_rgb8(size_t w, size_t h, size_t *out_len) {
     size_t n = w * h * 3;
-    uint8_t *out = (uint8_t *)malloc(n);
+    uint8_t *out = (uint8_t *)xmalloc(n);
     size_t idx = 0;
     for (size_t y = 0; y < h; y++) {
         for (size_t x = 0; x < w; x++) {
@@ -107,7 +134,7 @@ static uint8_t *gen_rgb8(size_t w, size_t h, size_t *out_len) {
 static uint8_t *gen_bilevel(size_t w, size_t h, size_t *out_len) {
     size_t rb = (w + 7) / 8;
     size_t n = rb * h;
-    uint8_t *out = (uint8_t *)malloc(n);
+    uint8_t *out = (uint8_t *)xmalloc(n);
     size_t idx = 0;
     for (size_t y = 0; y < h; y++) {
         for (size_t xb = 0; xb < rb; xb++) {
@@ -127,7 +154,7 @@ static uint8_t *gen_bilevel(size_t w, size_t h, size_t *out_len) {
 
 static uint8_t *gen_rgb_f32(size_t w, size_t h, size_t *out_len) {
     size_t n = w * h * 3 * sizeof(float);
-    uint8_t *out = (uint8_t *)malloc(n);
+    uint8_t *out = (uint8_t *)xmalloc(n);
     float *f = (float *)out;
     size_t idx = 0;
     for (size_t y = 0; y < h; y++) {
@@ -153,17 +180,21 @@ static void encode_c(
     mb->pos = 0;
     TIFF *t = TIFFClientOpen("bench", "wl", (thandle_t)mb,
         mem_read, mem_write, mem_seek, mem_close, mem_size, NULL, NULL);
-    TIFFSetField(t, TIFFTAG_IMAGEWIDTH, w);
-    TIFFSetField(t, TIFFTAG_IMAGELENGTH, h);
-    TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, bps);
-    TIFFSetField(t, TIFFTAG_SAMPLESPERPIXEL, spp);
-    TIFFSetField(t, TIFFTAG_PHOTOMETRIC, photo);
-    TIFFSetField(t, TIFFTAG_SAMPLEFORMAT, sf);
-    TIFFSetField(t, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
-    TIFFSetField(t, TIFFTAG_COMPRESSION, comp);
-    if (pred != PREDICTOR_NONE) TIFFSetField(t, TIFFTAG_PREDICTOR, pred);
-    if (extra_tag != 0) TIFFSetField(t, (ttag_t)extra_tag, extra_val);
-    TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, rps);
+    if (!t) {
+        fprintf(stderr, "TIFFClientOpen(wl) failed\n");
+        exit(2);
+    }
+    BENCH_SET_FIELD(t, TIFFTAG_IMAGEWIDTH, w);
+    BENCH_SET_FIELD(t, TIFFTAG_IMAGELENGTH, h);
+    BENCH_SET_FIELD(t, TIFFTAG_BITSPERSAMPLE, bps);
+    BENCH_SET_FIELD(t, TIFFTAG_SAMPLESPERPIXEL, spp);
+    BENCH_SET_FIELD(t, TIFFTAG_PHOTOMETRIC, photo);
+    BENCH_SET_FIELD(t, TIFFTAG_SAMPLEFORMAT, sf);
+    BENCH_SET_FIELD(t, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+    BENCH_SET_FIELD(t, TIFFTAG_COMPRESSION, comp);
+    if (pred != PREDICTOR_NONE) BENCH_SET_FIELD(t, TIFFTAG_PREDICTOR, pred);
+    if (extra_tag != 0) BENCH_SET_FIELD(t, (ttag_t)extra_tag, extra_val);
+    BENCH_SET_FIELD(t, TIFFTAG_ROWSPERSTRIP, rps);
 
     uint32_t nstrips = TIFFNumberOfStrips(t);
     tsize_t stripsz = TIFFStripSize(t);
@@ -183,6 +214,10 @@ static void decode_c(MemBuf *mb, uint8_t *out, size_t out_len) {
     mb->pos = 0;
     TIFF *t = TIFFClientOpen("bench", "r", (thandle_t)mb,
         mem_read, mem_write, mem_seek, mem_close, mem_size, NULL, NULL);
+    if (!t) {
+        fprintf(stderr, "TIFFClientOpen(r) failed\n");
+        exit(2);
+    }
     uint32_t nstrips = TIFFNumberOfStrips(t);
     tsize_t stripsz = TIFFStripSize(t);
     for (uint32_t s = 0; s < nstrips; s++) {
@@ -204,7 +239,7 @@ static void bench_case(
     const uint8_t *pixels, size_t len
 ) {
     MemBuf mb = { NULL, 0, 0, 0 };
-    uint8_t *dec = (uint8_t *)malloc(len);
+    uint8_t *dec = (uint8_t *)xmalloc(len);
     encode_c(&mb, w, h, bps, spp, photo, sf, comp, pred, rps, extra_tag, extra_val, pixels, len);
     decode_c(&mb, dec, len);
     if (lossy) {
@@ -235,6 +270,11 @@ static void bench_case(
         decode_c(&mb, dec, len);
     }
     double dec_s = now_sec() - t1;
+    if (enc_s <= 0.0 || dec_s <= 0.0) {
+        fprintf(stderr, "Invalid non-positive timing on %s (enc_s=%.9f dec_s=%.9f)\n",
+                label, enc_s, dec_s);
+        exit(2);
+    }
 
     printf("%s|%.2f|%.2f|%llu\n", label, total_mb / enc_s, total_mb / dec_s,
            (unsigned long long)mb.size);
@@ -284,14 +324,18 @@ C_BIN_SYS="$TMP_DIR/c_bench_sys"
 C_BIN_OURS="$TMP_DIR/c_bench_ours"
 
 echo "=== Building C comparison benchmark against System $SYS_LIBTIFF ==="
-"$CC_BIN" -O3 "$C_SRC" "$SYS_LIBTIFF" -Wl,-rpath,/usr/lib/x86_64-linux-gnu -o "$C_BIN_SYS"
+"$CC_BIN" -O3 "$C_SRC" "$SYS_LIBTIFF" -Wl,-rpath,"$SYS_LIB_DIR" -o "$C_BIN_SYS"
 
 echo "=== Building C comparison benchmark against libtiff-rs C ABI ($OUR_LIBTIFF) ==="
 "$CC_BIN" -O3 -I"$DIST_INC" "$C_SRC" "$OUR_LIBTIFF" -Wl,-rpath,"$DIST_LIB" -o "$C_BIN_OURS"
 
-if ! ldd "$C_BIN_OURS" | grep -Fq "$(readlink -f "$DIST_LIB")"; then
-    echo "ERROR: c_bench_ours did not resolve libtiff.so.6 from $DIST_LIB" >&2
-    ldd "$C_BIN_OURS" >&2
+RESOLVED_OURS_LIB="$(LD_LIBRARY_PATH="$DIST_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$C_BIN_OURS" | awk '/libtiff\.so\.6[[:space:]]*=>/ { print $3; exit }')"
+EXPECTED_DIST_DIR="$(readlink -f "$DIST_LIB")"
+RESOLVED_OURS_REAL="$(readlink -f "$RESOLVED_OURS_LIB" 2>/dev/null || true)"
+SYS_LIBTIFF_REAL="$(readlink -f "$SYS_LIBTIFF")"
+if [ -z "$RESOLVED_OURS_REAL" ] || [ "$(dirname "$RESOLVED_OURS_REAL")" != "$EXPECTED_DIST_DIR" ] || [ "$RESOLVED_OURS_REAL" = "$SYS_LIBTIFF_REAL" ]; then
+    echo "ERROR: c_bench_ours did not resolve libtiff.so.6 from $EXPECTED_DIST_DIR (got '$RESOLVED_OURS_LIB' -> '$RESOLVED_OURS_REAL')" >&2
+    LD_LIBRARY_PATH="$DIST_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$C_BIN_OURS" >&2
     exit 1
 fi
 
@@ -305,7 +349,7 @@ C_SYS_OUT="$TMP_DIR/c_sys.txt"
 
 "$RS_BIN" > "$RS_OUT"
 LD_LIBRARY_PATH="$DIST_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$C_BIN_OURS" > "$C_OURS_OUT"
-"$C_BIN_SYS" > "$C_SYS_OUT"
+env -u LD_LIBRARY_PATH "$C_BIN_SYS" > "$C_SYS_OUT"
 
 python3 - "$RS_OUT" "$C_OURS_OUT" "$C_SYS_OUT" <<'PY'
 import sys
@@ -326,6 +370,24 @@ def parse(path):
 order, rs = parse(sys.argv[1])
 _, ours = parse(sys.argv[2])
 _, c_sys = parse(sys.argv[3])
+
+missing = [
+    f"{side}:{label}"
+    for side, tbl in (("c_ours", ours), ("c_sys", c_sys))
+    for label in order
+    if label not in tbl
+]
+extra = [
+    f"{side}:{label}"
+    for side, tbl in (("c_ours", ours), ("c_sys", c_sys))
+    for label in sorted(set(tbl) - set(order))
+]
+if missing or extra:
+    if missing:
+        print(f"ERROR: Missing benchmark codec row(s): {missing}", file=sys.stderr)
+    if extra:
+        print(f"ERROR: Unexpected benchmark codec row(s): {extra}", file=sys.stderr)
+    sys.exit(1)
 
 print("")
 print("=== Codec Throughput Comparison (MB/s): Rust tiff-codecs vs libtiff-rs C ABI (dist/lib/libtiff.so.6) vs System libtiff.so.6 ===")

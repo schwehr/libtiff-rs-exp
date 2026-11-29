@@ -1426,3 +1426,20 @@ pub const TIFFPRINT_COLORMAP: i64 = 0x4;
 pub const TIFFPRINT_JPEGQTABLES: i64 = 0x100;
 pub const TIFFPRINT_JPEGACTABLES: i64 = 0x200;
 pub const TIFFPRINT_JPEGDCTABLES: i64 = 0x200;
+
+/// Returns the canonical number of color channels defined by a `PhotometricInterpretation` code,
+/// matching upstream LibTIFF's `TIFFReadDirectory()` ExtraSamples normalization (`0` for unknown
+/// or non-standard photometric codes such as `LogL`/`CFA`).
+pub const fn max_color_channels(photometric: u16) -> u16 {
+    match photometric {
+        PHOTOMETRIC_PALETTE | PHOTOMETRIC_MINISWHITE | PHOTOMETRIC_MINISBLACK => 1,
+        PHOTOMETRIC_RGB
+        | PHOTOMETRIC_YCBCR
+        | PHOTOMETRIC_CIELAB
+        | PHOTOMETRIC_LOGLUV
+        | PHOTOMETRIC_ITULAB
+        | PHOTOMETRIC_ICCLAB => 3,
+        PHOTOMETRIC_SEPARATED | PHOTOMETRIC_MASK => 4,
+        _ => 0,
+    }
+}

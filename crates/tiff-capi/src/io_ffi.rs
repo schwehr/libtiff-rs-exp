@@ -734,11 +734,20 @@ pub unsafe extern "C-unwind" fn TIFFFlush(tif: *mut TiffHandle) -> c_int {
             let Some(pipe) = pipe_ref.as_mut() else {
                 return Ok(0);
             };
-            pipe.flush()?;
+            let wrote_or_forced = pipe.flush_with_status()?;
+            let dir_was_reset = wrote_or_forced && pipe.doc().current_dir_offset() == 0;
             handle.sync_doc_flags_from_doc(pipe.doc(), false);
             drop(pipe_ref);
-            handle.been_writing.set(false);
-            handle.invalidate_strile_caches();
+            if wrote_or_forced {
+                handle.been_writing.set(false);
+                if dir_was_reset {
+                    handle.reset_dir_caches();
+                } else {
+                    handle.invalidate_strile_caches();
+                }
+            } else {
+                handle.invalidate_strile_caches();
+            }
             Ok(1)
         })
     }

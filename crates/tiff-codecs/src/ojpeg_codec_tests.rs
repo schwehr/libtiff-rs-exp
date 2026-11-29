@@ -1868,4 +1868,56 @@ fn test_ojpeg_wave4d_edge_cases_and_r_plus() {
         16 * 16 * 3
     );
     assert!(short_out[16 * 8 * 3..].iter().all(|&b| b == 0));
+
+    // 8. Deferred/unset zero-count striles (`strile_count() == 0`) must never probe strile 0.
+    struct ZeroStrileIo {
+        data: Vec<u8>,
+        tracker: AllocTracker,
+    }
+    impl CodecIoContext for ZeroStrileIo {
+        fn read_raw_at(&mut self, offset: u64, buf: &mut [u8]) -> TiffResult<usize> {
+            let off = usize::try_from(offset).unwrap_or(usize::MAX);
+            if off >= self.data.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.data.len() - off);
+            buf[..n].copy_from_slice(&self.data[off..off + n]);
+            Ok(n)
+        }
+        fn strile_count(&self) -> u64 {
+            0
+        }
+        fn strile_offset(&mut self, index: u64) -> TiffResult<u64> {
+            panic!("strile_offset({index}) called when strile_count() == 0");
+        }
+        fn strile_byte_count(&mut self, index: u64) -> TiffResult<u64> {
+            panic!("strile_byte_count({index}) called when strile_count() == 0");
+        }
+        fn emit_diagnostic(&self, _diag: &Diagnostic) {}
+        fn tracker(&mut self) -> &mut AllocTracker {
+            &mut self.tracker
+        }
+    }
+
+    let mut z_if_buf = vec![0_u8; 8];
+    z_if_buf.extend_from_slice(full.as_slice());
+    let mut z_io = ZeroStrileIo {
+        data: z_if_buf,
+        tracker: AllocTracker::default(),
+    };
+    let mut z_dec = OjpegCodec::new();
+    z_dec
+        .vset_field(TIFFTAG_JPEGIFOFFSET, CodecFieldVal::U64(8))
+        .unwrap();
+    let mut z_dir = default_ojpeg_dir(16, 16, 3, PHOTOMETRIC_RGB);
+    z_dec.fixup_tags(&mut z_dir, &mut z_io).unwrap();
+    z_dec.setup_decode(&z_dir, &mut z_io).unwrap();
+
+    // Also verify `fixup_tags` without `if_offset` when `strile_count() == 0`.
+    let mut z_no_if_io = ZeroStrileIo {
+        data: Vec::new(),
+        tracker: AllocTracker::default(),
+    };
+    let mut z_no_if_dec = OjpegCodec::new();
+    z_no_if_dec.fixup_tags(&mut z_dir, &mut z_no_if_io).unwrap();
 }

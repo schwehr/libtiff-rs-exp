@@ -363,10 +363,8 @@ fn handle_display_name(handle: &TiffHandle) -> String {
     unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
 }
 
-fn is_unconfigured_anon_codec_or_core(tag: u32, desc: &FieldDescriptor) -> bool {
-    desc.is_anonymous
-        && (tiff_io::field::is_known_codec_or_pseudo_tag(tag)
-            || tiff_io::field::is_known_core_tag(tag))
+fn is_unconfigured_anon_codec(tag: u32, desc: &FieldDescriptor) -> bool {
+    desc.is_anonymous && tiff_io::field::is_known_codec_or_pseudo_tag(tag)
 }
 
 fn lookup_dispatch_descriptor(
@@ -374,11 +372,7 @@ fn lookup_dispatch_descriptor(
     tif: *mut TiffHandle,
     tag: u32,
 ) -> Option<FieldDescriptor> {
-    let desc = lookup_descriptor(handle, tif, tag, TiffDataType::Notype)?;
-    if is_unconfigured_anon_codec_or_core(tag, &desc) {
-        return None;
-    }
-    Some(desc)
+    lookup_descriptor(handle, tif, tag, TiffDataType::Notype)
 }
 
 fn lookup_descriptor(
@@ -387,16 +381,22 @@ fn lookup_descriptor(
     tag: u32,
     dt: TiffDataType,
 ) -> Option<FieldDescriptor> {
-    if let Some(reg_ptr) = handle::active_extender_registry(tif) {
+    let desc = if let Some(reg_ptr) = handle::active_extender_registry(tif) {
         // SAFETY: `active_extender_registry` is non-null only while `handle::call_c_extender`
         // holds exclusive access to the active directory's `FieldRegistry` on the current thread.
-        let reg = unsafe { &*reg_ptr };
-        return reg.find_field(tag, dt).cloned();
+        unsafe { &*reg_ptr }.find_field(tag, dt).cloned()
+    } else {
+        handle
+            .pipe
+            .try_borrow()
+            .ok()?
+            .as_ref()
+            .and_then(|pipe| pipe.doc().find_field(tag, dt).cloned())
+    }?;
+    if is_unconfigured_anon_codec(tag, &desc) {
+        return None;
     }
-    let pipe_ref = handle.pipe.try_borrow().ok()?;
-    pipe_ref
-        .as_ref()
-        .and_then(|pipe| pipe.doc().find_field(tag, dt).cloned())
+    Some(desc)
 }
 
 fn lookup_descriptor_by_name(
@@ -404,15 +404,21 @@ fn lookup_descriptor_by_name(
     tif: *mut TiffHandle,
     name: &str,
 ) -> Option<FieldDescriptor> {
-    if let Some(reg_ptr) = handle::active_extender_registry(tif) {
+    let desc = if let Some(reg_ptr) = handle::active_extender_registry(tif) {
         // SAFETY: `active_extender_registry` is valid for the duration of the active extender hook.
-        let reg = unsafe { &*reg_ptr };
-        return reg.field_with_name(name).cloned();
+        unsafe { &*reg_ptr }.field_with_name(name).cloned()
+    } else {
+        handle
+            .pipe
+            .try_borrow()
+            .ok()?
+            .as_ref()
+            .and_then(|pipe| pipe.doc().field_with_name(name).cloned())
+    }?;
+    if is_unconfigured_anon_codec(desc.tag, &desc) {
+        return None;
     }
-    let pipe_ref = handle.pipe.try_borrow().ok()?;
-    pipe_ref
-        .as_ref()
-        .and_then(|pipe| pipe.doc().field_with_name(name).cloned())
+    Some(desc)
 }
 
 fn cache_descriptor(handle: &TiffHandle, desc: &FieldDescriptor) -> *const CTiffField {
@@ -1110,11 +1116,6 @@ fn classify_descriptor(
     desc: &FieldDescriptor,
 ) -> Result<LibtiffRsFieldPlan, TiffError> {
     use SetGetFieldType as S;
-    if is_unconfigured_anon_codec_or_core(tag, desc) {
-        return Err(TiffError::Unsupported(format!(
-            "tag {tag} cannot dispatch through an anonymous descriptor"
-        )));
-    }
     let (bps, spp, extra, _photo) = dir_bps_spp_extra(handle);
     match tag {
         TIFFTAG_COLORMAP => {

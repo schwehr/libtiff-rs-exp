@@ -32,30 +32,34 @@ use tiff_core::alloc::{AllocTracker, OpenOptions};
 use tiff_core::error::{TiffError, TiffResult};
 use tiff_core::math::TIFF_TMSIZE_T_MAX;
 use tiff_core::tags::{
-    COMPRESSION_CCITTFAX3, COMPRESSION_CCITTFAX4, COMPRESSION_CCITTRLE, COMPRESSION_CCITTRLEW,
-    COMPRESSION_DEFLATE, COMPRESSION_LZW, COMPRESSION_NEXT, COMPRESSION_NONE, COMPRESSION_PACKBITS,
+    COMPRESSION_ADOBE_DEFLATE, COMPRESSION_CCITTFAX3, COMPRESSION_CCITTFAX4, COMPRESSION_CCITTRLE,
+    COMPRESSION_CCITTRLEW, COMPRESSION_DEFLATE, COMPRESSION_JPEG, COMPRESSION_LERC,
+    COMPRESSION_LZMA, COMPRESSION_LZW, COMPRESSION_NEXT, COMPRESSION_NONE, COMPRESSION_PACKBITS,
     COMPRESSION_PIXARLOG, COMPRESSION_SGILOG, COMPRESSION_SGILOG24, COMPRESSION_THUNDERSCAN,
-    FAXMODE_CLASSF, FILLORDER_LSB2MSB, GROUP3OPT_2DENCODING, PHOTOMETRIC_LOGL,
-    PHOTOMETRIC_LOGLUV, PHOTOMETRIC_MINISBLACK, PHOTOMETRIC_MINISWHITE, PHOTOMETRIC_RGB,
-    PHOTOMETRIC_YCBCR, PLANARCONFIG_CONTIG, PLANARCONFIG_SEPARATE, PREDICTOR_FLOATINGPOINT,
-    PREDICTOR_HORIZONTAL, SAMPLEFORMAT_IEEEFP, SAMPLEFORMAT_INT, SAMPLEFORMAT_UINT,
-    SGILOGDATAFMT_8BIT, SGILOGDATAFMT_16BIT, SGILOGDATAFMT_FLOAT, SGILOGDATAFMT_RAW,
-    TIFFTAG_BITSPERSAMPLE, TIFFTAG_COMPRESSION, TIFFTAG_FAXMODE, TIFFTAG_FILLORDER,
-    TIFFTAG_GROUP3OPTIONS, TIFFTAG_IMAGEDEPTH, TIFFTAG_IMAGELENGTH, TIFFTAG_IMAGEWIDTH,
-    TIFFTAG_PHOTOMETRIC, TIFFTAG_PIXARLOGDATAFMT, TIFFTAG_PLANARCONFIG, TIFFTAG_PREDICTOR,
-    TIFFTAG_ROWSPERSTRIP, TIFFTAG_SAMPLEFORMAT, TIFFTAG_SAMPLESPERPIXEL, TIFFTAG_SGILOGDATAFMT,
-    TIFFTAG_STRIPBYTECOUNTS, TIFFTAG_STRIPOFFSETS, TIFFTAG_TILEDEPTH, TIFFTAG_TILELENGTH,
-    TIFFTAG_TILEWIDTH, TIFFTAG_YCBCRSUBSAMPLING,
+    COMPRESSION_WEBP, COMPRESSION_ZSTD, FAXMODE_CLASSF, FILLORDER_LSB2MSB, GROUP3OPT_2DENCODING,
+    JPEGCOLORMODE_RAW, PHOTOMETRIC_LOGL, PHOTOMETRIC_LOGLUV, PHOTOMETRIC_MINISBLACK,
+    PHOTOMETRIC_MINISWHITE, PHOTOMETRIC_RGB, PHOTOMETRIC_YCBCR, PLANARCONFIG_CONTIG,
+    PLANARCONFIG_SEPARATE, PREDICTOR_FLOATINGPOINT, PREDICTOR_HORIZONTAL, PREDICTOR_NONE,
+    SAMPLEFORMAT_IEEEFP, SAMPLEFORMAT_INT, SAMPLEFORMAT_UINT, SGILOGDATAFMT_16BIT,
+    SGILOGDATAFMT_8BIT, SGILOGDATAFMT_FLOAT, SGILOGDATAFMT_RAW, TIFFTAG_BITSPERSAMPLE,
+    TIFFTAG_COMPRESSION, TIFFTAG_FAXMODE, TIFFTAG_FILLORDER, TIFFTAG_GROUP3OPTIONS,
+    TIFFTAG_IMAGEDEPTH, TIFFTAG_IMAGELENGTH, TIFFTAG_IMAGEWIDTH, TIFFTAG_JPEGCOLORMODE,
+    TIFFTAG_JPEGQUALITY, TIFFTAG_LZMAPRESET, TIFFTAG_PHOTOMETRIC, TIFFTAG_PIXARLOGDATAFMT,
+    TIFFTAG_PLANARCONFIG, TIFFTAG_PREDICTOR, TIFFTAG_ROWSPERSTRIP, TIFFTAG_SAMPLEFORMAT,
+    TIFFTAG_SAMPLESPERPIXEL, TIFFTAG_SGILOGDATAFMT, TIFFTAG_STRIPBYTECOUNTS, TIFFTAG_STRIPOFFSETS,
+    TIFFTAG_TILEDEPTH, TIFFTAG_TILELENGTH, TIFFTAG_TILEWIDTH, TIFFTAG_WEBP_LOSSLESS,
+    TIFFTAG_YCBCRSUBSAMPLING,
 };
 use tiff_io::codec_hooks::CodecFactory;
 use tiff_io::directory::TiffDocument;
 use tiff_io::stream::{FileIo, MemoryIo, NoopDiagnosticHandler, TiffIo, VecDiagnosticHandler};
 use tiff_io::tag_value::TagValue;
 
-use crate::codec::{ChunkInfo, CompressionBombGuard, CompressionCodec};
+use crate::codec::{ChunkInfo, CompressionBombGuard, CompressionCodec, UserChunkLayout};
 use crate::pipeline::{
     cap_buffer_for_reuse, checked_add_u64, checked_mul_u32, checked_usize_from_u64,
-    initial_max_decoded_bytes, ScanlineBuffer, TiffPipeline, PIPELINE_MODULE,
+    initial_max_decoded_bytes, CodecCaps, DecodePlan, ScanlineBuffer, TiffPipeline,
+    PIPELINE_MODULE,
 };
 use crate::pixarlog::PixarLogDataFmt;
 use crate::registry::CodecRegistry;
@@ -392,7 +396,11 @@ fn test_pipeline_tiled_raw_and_spatial_3d_separate() {
     assert!(rpipe.read_encoded_strip(0, &mut raw_buf).is_err());
     assert!(rpipe.read_scanline(0, 0, &mut raw_buf).is_err());
     assert!(rpipe.read_tile(99, 0, 0, 0, &mut raw_buf).is_err());
-    assert!(rpipe.read_encoded_tile(0, &mut raw_buf[..4]).is_err());
+    assert!(rpipe.read_encoded_tile(0, &mut []).is_err());
+    let mut partial_tile = [0xAA_u8; 8];
+    assert_eq!(rpipe.read_encoded_tile(0, &mut partial_tile[..4]).unwrap(), 4);
+    assert_eq!(&partial_tile[..4], &[0_u8, 1, 2, 3]);
+    assert_eq!(&partial_tile[4..], &[0xAA_u8; 4]);
 
     let mut out_tile = vec![0_u8; 64];
     for sample in 0..2_u16 {
@@ -405,6 +413,9 @@ fn test_pipeline_tiled_raw_and_spatial_3d_separate() {
                         .map(|i| ((i as u32 + tx + ty * 3 + z * 7 + u32::from(sample) * 19) & 0xFF) as u8)
                         .collect();
                     assert_eq!(out_tile, expected);
+                    if tx == 0 && ty == 0 && z == 0 && sample == 0 {
+                        assert_eq!(&partial_tile[..4], &out_tile[..4]);
+                    }
                 }
             }
         }
@@ -3085,17 +3096,23 @@ fn test_wave3d_scanline_stale_cache_partial_truncated_swab128_and_r_plus_inplace
         assert_eq!(out128.as_slice(), cplx.as_slice());
     }
 
-    // Ensure `PREDICTOR_HORIZONTAL` + non-byte-aligned partial decode still errors on LZW.
+    // `PREDICTOR_HORIZONTAL` + non-row-aligned partial decode falls back to tracked full-buffer
+    // scratch, while empty output (`out_len == 0`) still errors cleanly.
     let mut pr_unalign = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
     configure_basic_stripped(&mut pr_unalign, 8, 2, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_LZW, 2);
     pr_unalign
         .set_field(TIFFTAG_PREDICTOR, TagValue::Short(vec![PREDICTOR_HORIZONTAL]))
         .unwrap();
-    pr_unalign.write_encoded_strip(0, &[1; 16]).unwrap();
+    let pr_data: Vec<u8> = (1_u8..=16).collect();
+    pr_unalign.write_encoded_strip(0, &pr_data).unwrap();
     pr_unalign.write_directory().unwrap();
     let pr_unalign_bytes = pr_unalign.into_io_bytes();
     let mut pr_ur = TiffPipeline::open(mem_io_rw(pr_unalign_bytes), "r").unwrap();
-    assert!(pr_ur.read_encoded_strip(0, &mut [0_u8; 4]).is_err());
+    assert!(pr_ur.read_encoded_strip(0, &mut []).is_err());
+    let mut pr_partial = [0xAA_u8; 8];
+    assert_eq!(pr_ur.read_encoded_strip(0, &mut pr_partial[..4]).unwrap(), 4);
+    assert_eq!(&pr_partial[..4], &pr_data[..4]);
+    assert_eq!(&pr_partial[4..], &[0xAA_u8; 4]);
 }
 
 #[test]
@@ -4034,7 +4051,8 @@ fn test_wave3d_pipeline_remaining_branches() {
     assert!(uncfg.write_encoded_strip(0, &[0_u8; 8]).is_err());
     assert!(uncfg.read_encoded_strip(0, &mut [0_u8; 8]).is_err());
 
-    // 5. `resolve_decode_target_len` predictor-unaligned partial buffer vs aligned partial buffer.
+    // 5. `resolve_decode_plan` predictor-unaligned partial buffer (scratch fallback) vs
+    //    aligned partial buffer (direct fast path) vs empty output rejection.
     let mut pred_p = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
     configure_basic_stripped(&mut pred_p, 4, 3, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_LZW, 3);
     pred_p
@@ -4046,8 +4064,11 @@ fn test_wave3d_pipeline_remaining_branches() {
     pred_p.write_directory().unwrap();
     let pred_bytes = pred_p.into_io_bytes();
     let mut pred_r = TiffPipeline::open(mem_io_rw(pred_bytes), "r").unwrap();
-    let mut unaligned = [0_u8; 5];
-    assert!(pred_r.read_encoded_strip(0, &mut unaligned).is_err());
+    assert!(pred_r.read_encoded_strip(0, &mut []).is_err());
+    let mut unaligned = [0xAA_u8; 8];
+    assert_eq!(pred_r.read_encoded_strip(0, &mut unaligned[..5]).unwrap(), 5);
+    assert_eq!(&unaligned[..5], &[1, 2, 3, 4, 5]);
+    assert_eq!(&unaligned[5..], &[0xAA_u8; 3]);
     let mut aligned = [0_u8; 8];
     assert_eq!(pred_r.read_encoded_strip(0, &mut aligned).unwrap(), 8);
     assert_eq!(aligned, [1, 2, 3, 4, 5, 6, 7, 8]);
@@ -4279,10 +4300,25 @@ fn test_read_from_user_buffer_strips_tiles_lsb2msb_and_failures() {
     assert_eq!(tr.read_from_user_buffer(0, &mut tile_raw, &mut tile_out).unwrap(), 256);
     assert_eq!(tile_out, tile_expected);
 
-    // 4. Error conditions: out-of-range strile, too-small outbuf, bomb guard, short DumpMode input.
-    let mut small_out = vec![0xCC_u8; 16];
-    assert!(tr.read_from_user_buffer(0, &mut tile_raw, &mut small_out).is_err());
-    assert_eq!(small_out, vec![0_u8; 16]);
+    // 4. Partial user-buffer decode via scratch fallback + error conditions: empty outbuf,
+    //    out-of-range strile, bomb guard on both full & partial buffers, short DumpMode input.
+    assert!(tr.read_from_user_buffer(0, &mut tile_raw, &mut []).is_err());
+    let mut small_out = [0xCC_u8; 24];
+    assert_eq!(
+        tr.read_from_user_buffer(0, &mut tile_raw, &mut small_out[..16])
+            .unwrap(),
+        16
+    );
+    assert_eq!(&small_out[..16], &tile_expected[..16]);
+    assert_eq!(&small_out[16..], &[0xCC_u8; 8]);
+    let mut odd_out = [0xCC_u8; 25];
+    assert_eq!(
+        tr.read_from_user_buffer(0, &mut tile_raw, &mut odd_out[..19])
+            .unwrap(),
+        19
+    );
+    assert_eq!(&odd_out[..19], &tile_expected[..19]);
+    assert_eq!(&odd_out[19..], &[0xCC_u8; 6]);
     tile_out.fill(0xCC);
     assert!(tr.read_from_user_buffer(99, &mut tile_raw, &mut tile_out).is_err());
     assert_eq!(tile_out, vec![0_u8; 256]);
@@ -4290,6 +4326,11 @@ fn test_read_from_user_buffer_strips_tiles_lsb2msb_and_failures() {
     tile_out.fill(0xCC);
     assert!(tr.read_from_user_buffer(0, &mut tile_raw, &mut tile_out).is_err());
     assert_eq!(tile_out, vec![0_u8; 256]);
+    small_out.fill(0xCC);
+    assert!(tr
+        .read_from_user_buffer(0, &mut tile_raw, &mut small_out[..16])
+        .is_err());
+    assert_eq!(&small_out[..16], &[0_u8; 16]);
 
     // 5. Big-endian byte-swapped 16-bit uncompressed strip + short-decode error check.
     let mut bw = TiffPipeline::create(mem_io_rw(Vec::new()), "wb").unwrap();
@@ -4527,6 +4568,466 @@ fn test_mini_wave_6d1_pipeline_parity_fixes() {
     configure_basic_stripped(&mut raw_sep, 4, 2, 8, 2, PHOTOMETRIC_RGB, COMPRESSION_NONE, 1);
     raw_sep.set_field(TIFFTAG_PLANARCONFIG, TagValue::Short(vec![PLANARCONFIG_SEPARATE])).unwrap();
     assert!(raw_sep.write_raw_strip(4, &[1, 2, 3, 4]).is_err());
+}
+
+fn configure_partial_codec_tags(
+    pipe: &mut TiffPipeline,
+    comp: u16,
+    bps: u16,
+    spp: u16,
+    photo: u16,
+    predictor: u16,
+) {
+    pipe.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![bps]))
+        .unwrap();
+    pipe.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![spp]))
+        .unwrap();
+    pipe.set_field(TIFFTAG_PHOTOMETRIC, TagValue::Short(vec![photo]))
+        .unwrap();
+    pipe.set_field(TIFFTAG_PLANARCONFIG, TagValue::Short(vec![PLANARCONFIG_CONTIG]))
+        .unwrap();
+    pipe.set_field(TIFFTAG_COMPRESSION, TagValue::Short(vec![comp]))
+        .unwrap();
+    if predictor != PREDICTOR_NONE {
+        pipe.set_field(TIFFTAG_PREDICTOR, TagValue::Short(vec![predictor]))
+            .unwrap();
+    }
+    match comp {
+        COMPRESSION_LZMA => {
+            pipe.set_field(TIFFTAG_LZMAPRESET, TagValue::SLong(vec![1]))
+                .unwrap();
+        }
+        COMPRESSION_JPEG => {
+            pipe.set_field(TIFFTAG_JPEGQUALITY, TagValue::SLong(vec![95]))
+                .unwrap();
+            pipe.set_field(TIFFTAG_JPEGCOLORMODE, TagValue::SLong(vec![JPEGCOLORMODE_RAW]))
+                .unwrap();
+        }
+        COMPRESSION_WEBP => {
+            pipe.set_field(TIFFTAG_WEBP_LOSSLESS, TagValue::SLong(vec![1]))
+                .unwrap();
+        }
+        _ => {}
+    }
+}
+
+fn make_partial_tile_payload(tw: usize, tl: usize, bps: u16, spp: usize, valid_rows: usize) -> Vec<u8> {
+    if bps == 1 {
+        let rb = tw.div_ceil(8);
+        let mut buf = vec![0_u8; rb * tl];
+        let src = sample_bilevel_bytes(tw, valid_rows);
+        buf[..src.len()].copy_from_slice(&src);
+        buf
+    } else {
+        let rb = tw * spp;
+        let mut buf = vec![0_u8; rb * tl];
+        for y in 0..valid_rows {
+            for x in 0..tw {
+                for s in 0..spp {
+                    // Smooth gradient works well across both lossless codecs and JPEG.
+                    buf[y * rb + x * spp + s] =
+                        ((x * 3 + y * 5 + s * 41) % 200 + 20) as u8;
+                }
+            }
+        }
+        buf
+    }
+}
+
+#[test]
+fn test_partial_bottom_edge_tile_and_strip_decode_all_codecs() {
+    let codec_cases: &[(u16, u16, u16, u16, u16, &str)] = &[
+        (COMPRESSION_NONE, 8, 1, PHOTOMETRIC_MINISBLACK, PREDICTOR_NONE, "None"),
+        (COMPRESSION_PACKBITS, 8, 1, PHOTOMETRIC_MINISBLACK, PREDICTOR_NONE, "PackBits"),
+        (
+            COMPRESSION_LZW,
+            8,
+            1,
+            PHOTOMETRIC_MINISBLACK,
+            PREDICTOR_HORIZONTAL,
+            "LZW+Pred2",
+        ),
+        (COMPRESSION_DEFLATE, 8, 1, PHOTOMETRIC_MINISBLACK, PREDICTOR_NONE, "Deflate"),
+        (
+            COMPRESSION_ADOBE_DEFLATE,
+            8,
+            1,
+            PHOTOMETRIC_MINISBLACK,
+            PREDICTOR_NONE,
+            "AdobeDeflate",
+        ),
+        (COMPRESSION_ZSTD, 8, 1, PHOTOMETRIC_MINISBLACK, PREDICTOR_NONE, "ZSTD"),
+        (COMPRESSION_LZMA, 8, 1, PHOTOMETRIC_MINISBLACK, PREDICTOR_NONE, "LZMA"),
+        (COMPRESSION_JPEG, 8, 1, PHOTOMETRIC_MINISBLACK, PREDICTOR_NONE, "JPEG"),
+        (COMPRESSION_LERC, 8, 1, PHOTOMETRIC_MINISBLACK, PREDICTOR_NONE, "LERC"),
+        (COMPRESSION_CCITTFAX4, 1, 1, PHOTOMETRIC_MINISWHITE, PREDICTOR_NONE, "CCITT_G4"),
+        (COMPRESSION_WEBP, 8, 3, PHOTOMETRIC_RGB, PREDICTOR_NONE, "WebP"),
+    ];
+
+    // 1. Tiled 100x80 with 64x64 tiles -> bottom-edge tile 2 has 16 valid rows out of 64.
+    for &(comp, bps, spp, photo, predictor, name) in codec_cases {
+        let mut w = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+        w.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![100])).unwrap();
+        w.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![80])).unwrap();
+        w.set_field(TIFFTAG_TILEWIDTH, TagValue::Long(vec![64])).unwrap();
+        w.set_field(TIFFTAG_TILELENGTH, TagValue::Long(vec![64])).unwrap();
+        configure_partial_codec_tags(&mut w, comp, bps, spp, photo, predictor);
+
+        let full_tile_bytes = w.tile_size64().unwrap() as usize;
+        let row_bytes = (w.doc().geometry().unwrap().tile_row_size64().unwrap()) as usize;
+        assert_eq!(full_tile_bytes, row_bytes * 64, "{name}");
+
+        let top_payload = make_partial_tile_payload(64, 64, bps, spp as usize, 64);
+        let bottom_payload = make_partial_tile_payload(64, 64, bps, spp as usize, 16);
+        for t in 0..4_u32 {
+            let p = if t < 2 { &top_payload } else { &bottom_payload };
+            w.write_encoded_tile(t, p).unwrap();
+        }
+        w.write_directory().unwrap();
+        let file_bytes = w.into_io_bytes();
+
+        let mut r = TiffPipeline::open(mem_io_rw(file_bytes), "r").unwrap();
+        let mut ref_tile = vec![0_u8; full_tile_bytes];
+        assert_eq!(r.read_encoded_tile(2, &mut ref_tile).unwrap(), full_tile_bytes);
+        if comp != COMPRESSION_JPEG {
+            assert_eq!(ref_tile, bottom_payload, "{name} full tile mismatch");
+        }
+
+        // Empty output rejected when expected > 0.
+        assert!(r.read_encoded_tile(2, &mut []).is_err(), "{name} empty out");
+
+        // Row-aligned (16 rows) and non-row-aligned odd (+5 bytes) partial reads.
+        let aligned_len = 16 * row_bytes;
+        let odd_len = aligned_len + 5;
+        assert!(odd_len < full_tile_bytes, "{name} odd_len must be < full");
+        for &partial_len in &[aligned_len, odd_len] {
+            let mut buf = vec![0xAA_u8; partial_len + 13];
+            let got = r.read_encoded_tile(2, &mut buf[..partial_len]).unwrap();
+            assert_eq!(got, partial_len, "{name} tile partial_len={partial_len}");
+            assert_eq!(
+                &buf[..partial_len],
+                &ref_tile[..partial_len],
+                "{name} tile prefix mismatch at {partial_len}"
+            );
+            assert!(
+                buf[partial_len..].iter().all(|&b| b == 0xAA),
+                "{name} tile tail sentinel corrupted at {partial_len}"
+            );
+
+            // Also verify `read_from_user_buffer` partial decode parity.
+            let mut raw = vec![0_u8; full_tile_bytes * 2 + 1024];
+            let raw_len = r.read_raw_tile(2, &mut raw).unwrap();
+            raw.truncate(raw_len);
+            let mut ubuf = vec![0xAA_u8; partial_len + 11];
+            let ugot = r
+                .read_from_user_buffer(2, &mut raw, &mut ubuf[..partial_len])
+                .unwrap();
+            assert_eq!(ugot, partial_len, "{name} user_buffer partial_len={partial_len}");
+            assert_eq!(
+                &ubuf[..partial_len],
+                &ref_tile[..partial_len],
+                "{name} user_buffer prefix mismatch at {partial_len}"
+            );
+            assert!(
+                ubuf[partial_len..].iter().all(|&b| b == 0xAA),
+                "{name} user_buffer tail sentinel corrupted"
+            );
+        }
+    }
+
+    // 2. Stripped 32x24 with RowsPerStrip = 16 -> strip 0 (16 rows) & bottom-edge strip 1 (8 rows).
+    for &(comp, bps, spp, photo, predictor, name) in codec_cases {
+        let mut w = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+        w.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![32])).unwrap();
+        w.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![24])).unwrap();
+        w.set_field(TIFFTAG_ROWSPERSTRIP, TagValue::Long(vec![16])).unwrap();
+        configure_partial_codec_tags(&mut w, comp, bps, spp, photo, predictor);
+
+        let row_bytes = w.scanline_size64().unwrap() as usize;
+        let strip0_src = make_partial_tile_payload(32, 16, bps, spp as usize, 16);
+        let strip1_src = make_partial_tile_payload(32, 8, bps, spp as usize, 8);
+        w.write_encoded_strip(0, &strip0_src).unwrap();
+        w.write_encoded_strip(1, &strip1_src).unwrap();
+        w.write_directory().unwrap();
+        let file_bytes = w.into_io_bytes();
+
+        let mut r = TiffPipeline::open(mem_io_rw(file_bytes), "r").unwrap();
+        assert!(r.read_encoded_strip(0, &mut []).is_err(), "{name} strip empty out");
+        for (strip_idx, full_len) in [(0_u32, 16 * row_bytes), (1_u32, 8 * row_bytes)] {
+            let mut ref_strip = vec![0_u8; full_len];
+            assert_eq!(r.read_encoded_strip(strip_idx, &mut ref_strip).unwrap(), full_len);
+            let aligned_len = 4 * row_bytes;
+            let odd_len = aligned_len + 5;
+            assert!(odd_len < full_len);
+            for &partial_len in &[aligned_len, odd_len] {
+                let mut buf = vec![0xAA_u8; partial_len + 9];
+                let got = r
+                    .read_encoded_strip(strip_idx, &mut buf[..partial_len])
+                    .unwrap();
+                assert_eq!(got, partial_len, "{name} strip {strip_idx} len={partial_len}");
+                assert_eq!(
+                    &buf[..partial_len],
+                    &ref_strip[..partial_len],
+                    "{name} strip {strip_idx} prefix mismatch"
+                );
+                assert!(
+                    buf[partial_len..].iter().all(|&b| b == 0xAA),
+                    "{name} strip {strip_idx} tail sentinel corrupted"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_partial_decode_scratch_oom_bomb_guard_and_zero_expected() {
+    // 1. Create a 64x64 Deflate tile (expected = 4096) and a 64x64 LZW+Pred2 tile (expected = 4096).
+    let make_tiled_with = |comp: u16, pred: u16, payload: &[u8]| -> Vec<u8> {
+        let mut w = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+        w.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![64])).unwrap();
+        w.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![64])).unwrap();
+        w.set_field(TIFFTAG_TILEWIDTH, TagValue::Long(vec![64])).unwrap();
+        w.set_field(TIFFTAG_TILELENGTH, TagValue::Long(vec![64])).unwrap();
+        configure_partial_codec_tags(&mut w, comp, 8, 1, PHOTOMETRIC_MINISBLACK, pred);
+        w.write_encoded_tile(0, payload).unwrap();
+        w.write_directory().unwrap();
+        w.into_io_bytes()
+    };
+
+    let smooth_payload: Vec<u8> = (0..4096).map(|i| (((i & 63) + (i >> 6)) & 0xFF) as u8).collect();
+    let noisy_payload: Vec<u8> = (0..4096).map(|i| (((i * 73) ^ (i >> 3)) & 0xFF) as u8).collect();
+    let deflate_bytes = make_tiled_with(COMPRESSION_DEFLATE, PREDICTOR_NONE, &noisy_payload);
+    let lzw_p2_bytes = make_tiled_with(COMPRESSION_LZW, PREDICTOR_HORIZONTAL, &smooth_payload);
+
+    // 2. Tracked scratch single-alloc OOM: `out.len() = 64 < 512`, full scratch `4096 > 512`.
+    //    First verify default bomb guard initialized from OpenOptions rejects `4096 > 512`,
+    //    then disable bomb guard to verify `alloc_bytes(4096)` triggers `AllocationLimitExceeded`.
+    let mut r_single_oom = TiffPipeline::open_with_options(
+        mem_io_rw(deflate_bytes.clone()),
+        "r",
+        OpenOptions::default().with_max_single_mem_alloc(512),
+        Arc::new(NoopDiagnosticHandler),
+        CodecRegistry::default_registry().clone(),
+    )
+    .unwrap();
+    let single_baseline = r_single_oom.tracker().current_cumulated();
+    let mut out_oom = [0xBB_u8; 80];
+    let err_default_bomb = r_single_oom
+        .read_encoded_tile(0, &mut out_oom[..64])
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_default_bomb,
+            TiffError::CompressionBomb {
+                decoded: 4096,
+                limit: 512
+            }
+        ),
+        "expected CompressionBomb from OpenOptions limit, got {err_default_bomb}"
+    );
+    r_single_oom.set_bomb_guard(CompressionBombGuard::unlimited());
+    let err_oom = r_single_oom
+        .read_encoded_tile(0, &mut out_oom[..64])
+        .unwrap_err();
+    assert!(
+        matches!(err_oom, TiffError::AllocationLimitExceeded { .. }),
+        "expected AllocationLimitExceeded, got {err_oom}"
+    );
+    assert_eq!(r_single_oom.tracker().current_cumulated(), single_baseline);
+    assert!(out_oom[64..].iter().all(|&b| b == 0xBB));
+
+    // 3. Mid-decode OOM after scratch allocated (baseline + 4096 fits in 4160, noisy compressed_buf
+    //    pushes over 4160): must free scratch back to baseline, zero-fill `out`, and leave tail untouched.
+    let mut r_cum_oom = TiffPipeline::open_with_options(
+        mem_io_rw(deflate_bytes.clone()),
+        "r",
+        OpenOptions::default().with_max_cumulated_mem_alloc(4160),
+        Arc::new(NoopDiagnosticHandler),
+        CodecRegistry::default_registry().clone(),
+    )
+    .unwrap();
+    let cum_baseline = r_cum_oom.tracker().current_cumulated();
+    assert!(cum_baseline + 4096 <= 4160);
+    r_cum_oom.set_bomb_guard(CompressionBombGuard::unlimited());
+    let mut out_cum = [0xBB_u8; 80];
+    let err_cum = r_cum_oom.read_encoded_tile(0, &mut out_cum[..64]).unwrap_err();
+    assert!(
+        matches!(err_cum, TiffError::AllocationLimitExceeded { .. }),
+        "expected mid-decode AllocationLimitExceeded, got {err_cum}"
+    );
+    assert!(r_cum_oom.tracker().peak_cumulated() >= cum_baseline + 4096);
+    assert_eq!(r_cum_oom.tracker().current_cumulated(), cum_baseline);
+    assert!(out_cum[..64].iter().all(|&b| b == 0));
+    assert!(out_cum[64..].iter().all(|&b| b == 0xBB));
+
+    // 4. Corrupt Deflate payload on scratch fallback frees scratch, zero-fills `out`, leaves tail intact.
+    let mut corrupt_w = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    corrupt_w.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![64])).unwrap();
+    corrupt_w.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![64])).unwrap();
+    corrupt_w.set_field(TIFFTAG_TILEWIDTH, TagValue::Long(vec![64])).unwrap();
+    corrupt_w.set_field(TIFFTAG_TILELENGTH, TagValue::Long(vec![64])).unwrap();
+    configure_partial_codec_tags(
+        &mut corrupt_w,
+        COMPRESSION_DEFLATE,
+        8,
+        1,
+        PHOTOMETRIC_MINISBLACK,
+        PREDICTOR_NONE,
+    );
+    corrupt_w.write_raw_tile(0, &[0xFF, 0x00, 0xAB, 0xCD]).unwrap();
+    corrupt_w.write_directory().unwrap();
+    let mut corrupt_r = TiffPipeline::open(mem_io_rw(corrupt_w.into_io_bytes()), "r").unwrap();
+    let corrupt_baseline = corrupt_r.tracker().current_cumulated();
+    let mut out_corrupt = [0xBB_u8; 80];
+    assert!(corrupt_r.read_encoded_tile(0, &mut out_corrupt[..64]).is_err());
+    assert_eq!(corrupt_r.tracker().current_cumulated(), corrupt_baseline);
+    assert!(out_corrupt[..64].iter().all(|&b| b == 0));
+    assert!(out_corrupt[64..].iter().all(|&b| b == 0xBB));
+
+    // 5. Bomb guard checks FULL `expected` (4096) even for small `out.len()` (64) on BOTH
+    //    scratch fallback (Deflate) AND direct partial fast path (LZW+Pred2 row-aligned).
+    for (bytes, label) in [(deflate_bytes, "Deflate"), (lzw_p2_bytes.clone(), "LZW+Pred2")] {
+        let mut r_bomb = TiffPipeline::open(mem_io_rw(bytes), "r").unwrap();
+        let bomb_baseline = r_bomb.tracker().peak_cumulated();
+        r_bomb.set_bomb_guard(CompressionBombGuard::new(0, 512));
+        let mut out_bomb = [0xBB_u8; 80];
+        let b_err = r_bomb.read_encoded_tile(0, &mut out_bomb[..64]).unwrap_err();
+        assert!(
+            matches!(
+                b_err,
+                TiffError::CompressionBomb {
+                    decoded: 4096,
+                    limit: 512
+                }
+            ),
+            "{label}: expected CompressionBomb(4096 > 512), got {b_err}"
+        );
+        assert_eq!(
+            r_bomb.tracker().peak_cumulated(),
+            bomb_baseline,
+            "{label} leaked peak alloc"
+        );
+    }
+
+    // 6. Verify LZW+Pred2 row-aligned partial decode uses zero-extra-alloc fast path (< 4096 peak),
+    //    while odd non-row-aligned partial decode uses tracked full-buffer scratch (>= 4096 peak).
+    let mut r_fast = TiffPipeline::open(mem_io_rw(lzw_p2_bytes.clone()), "r").unwrap();
+    let mut row_aligned_buf = [0_u8; 64 * 8];
+    assert_eq!(r_fast.read_encoded_tile(0, &mut row_aligned_buf).unwrap(), 64 * 8);
+    assert!(
+        r_fast.tracker().peak_cumulated() < 4096,
+        "expected fast path peak < 4096, got {}",
+        r_fast.tracker().peak_cumulated()
+    );
+
+    let mut r_slow = TiffPipeline::open(mem_io_rw(lzw_p2_bytes), "r").unwrap();
+    let mut odd_buf = [0_u8; 64 * 8 + 5];
+    assert_eq!(r_slow.read_encoded_tile(0, &mut odd_buf).unwrap(), 64 * 8 + 5);
+    assert!(
+        r_slow.tracker().peak_cumulated() >= 4096,
+        "expected scratch fallback peak >= 4096, got {}",
+        r_slow.tracker().peak_cumulated()
+    );
+
+    // 7. Byte-swapped 16-bit big-endian odd partial decode matches full decode prefix byte-for-byte.
+    let mut be_w = TiffPipeline::create(mem_io_rw(Vec::new()), "wb").unwrap();
+    configure_basic_stripped(&mut be_w, 4, 2, 16, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_LZW, 2);
+    let be_src: Vec<u8> = (0_u16..8).flat_map(|v| (0x1200 + v * 37).to_ne_bytes()).collect();
+    be_w.write_encoded_strip(0, &be_src).unwrap();
+    be_w.write_directory().unwrap();
+    let mut be_r = TiffPipeline::open(mem_io_rw(be_w.into_io_bytes()), "r").unwrap();
+    let mut be_odd = [0xAA_u8; 9];
+    assert_eq!(be_r.read_encoded_strip(0, &mut be_odd[..5]).unwrap(), 5);
+    assert_eq!(&be_odd[..5], &be_src[..5]);
+    assert_eq!(&be_odd[5..], &[0xAA_u8; 4]);
+
+    // 8. `expected == 0 && out.is_empty()` works cleanly on `resolve_decode_plan` and
+    //    `read_from_user_buffer`, and `flush_with_status` reports `true`/`false`.
+    #[derive(Clone, Debug)]
+    struct ZeroLayoutCodec;
+    impl CompressionCodec for ZeroLayoutCodec {
+        fn scheme(&self) -> u16 {
+            65099
+        }
+        fn name(&self) -> &str {
+            "ZeroLayout"
+        }
+        fn user_layout(
+            &self,
+            _dir: &tiff_io::codec_hooks::CodecDirSnapshot,
+            _width: u32,
+            _rows: u32,
+            _is_encode: bool,
+        ) -> TiffResult<Option<UserChunkLayout>> {
+            Ok(Some(UserChunkLayout {
+                row_bytes: 0,
+                expected_decoded_bytes: 0,
+                bits_per_sample: 8,
+                sample_format: SAMPLEFORMAT_UINT,
+            }))
+        }
+        fn decode_chunk(
+            &mut self,
+            _input: &[u8],
+            out: &mut [u8],
+            chunk: &ChunkInfo,
+            _tracker: &mut AllocTracker,
+        ) -> TiffResult<usize> {
+            assert_eq!(chunk.expected_decoded_bytes, 0);
+            assert!(out.is_empty());
+            Ok(0)
+        }
+        fn encode_chunk(
+            &mut self,
+            _input: &[u8],
+            _out: &mut Vec<u8>,
+            _chunk: &ChunkInfo,
+            _tracker: &mut AllocTracker,
+        ) -> TiffResult<()> {
+            Ok(())
+        }
+        fn clone_codec(&self) -> Box<dyn CompressionCodec> {
+            Box::new(self.clone())
+        }
+    }
+    let z_reg = CodecRegistry::new();
+    z_reg.register_codec(Box::new(ZeroLayoutCodec));
+    let mut z_len = TiffPipeline::create_with_registry(mem_io_rw(Vec::new()), "wl", z_reg).unwrap();
+    configure_basic_stripped(&mut z_len, 4, 1, 8, 1, PHOTOMETRIC_MINISBLACK, 65099, 1);
+    assert_eq!(z_len.read_from_user_buffer(0, &mut [], &mut []).unwrap(), 0);
+    let zero_layout = UserChunkLayout {
+        row_bytes: 0,
+        expected_decoded_bytes: 0,
+        bits_per_sample: 8,
+        sample_format: SAMPLEFORMAT_UINT,
+    };
+    let no_caps = CodecCaps {
+        handles_fill_order: false,
+        native_endian_user_buf: false,
+        applies_generic_predictor: false,
+        supports_partial_decode: false,
+        supports_direct_raw_io: false,
+    };
+    assert_eq!(
+        z_len
+            .resolve_decode_plan(
+                &z_len.doc().codec_snapshot(),
+                &zero_layout,
+                no_caps,
+                "Strip decode",
+                0
+            )
+            .unwrap(),
+        DecodePlan::Direct(0)
+    );
+
+    let mut fl_w = TiffPipeline::create(mem_io_rw(Vec::new()), "wl").unwrap();
+    configure_basic_stripped(&mut fl_w, 4, 1, 8, 1, PHOTOMETRIC_MINISBLACK, COMPRESSION_NONE, 1);
+    fl_w.write_encoded_strip(0, &[1, 2, 3, 4]).unwrap();
+    assert!(fl_w.flush_with_status().unwrap());
+    let fl_bytes = fl_w.into_io_bytes();
+    let mut ro_pipe = TiffPipeline::open(mem_io_rw(fl_bytes), "r").unwrap();
+    assert!(!ro_pipe.flush_with_status().unwrap());
 }
 
 

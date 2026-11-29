@@ -546,4 +546,16 @@ fn test_writer_scanline_strip_tile_raw_cog_and_errors() {
     // Blank writer rejects write_image_bytes before configure_image
     let mut w_unconfigured = TiffWriter::to_memory().unwrap();
     assert!(w_unconfigured.write_image_bytes(&[]).is_err());
+
+    // default_color_channels preserves LogL/Mask=1 while aligning standard photometrics with max_color_channels
+    assert_eq!(default_color_channels(Photometric::MinIsWhite), Some(1));
+    assert_eq!(default_color_channels(Photometric::MinIsBlack), Some(1));
+    assert_eq!(default_color_channels(Photometric::Palette), Some(1));
+    assert_eq!(default_color_channels(Photometric::Mask), Some(1));
+    assert_eq!(default_color_channels(Photometric::LogL), Some(1));
+    assert_eq!(default_color_channels(Photometric::Rgb), Some(3));
+    assert_eq!(default_color_channels(Photometric::YCbCr), Some(3));
+    assert_eq!(default_color_channels(Photometric::LogLuv), Some(3));
+    assert_eq!(default_color_channels(Photometric::Separated), Some(4));
+    assert_eq!(default_color_channels(Photometric::Custom(65000)), None);
 }

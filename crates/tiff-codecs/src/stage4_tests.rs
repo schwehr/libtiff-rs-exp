@@ -2116,6 +2116,21 @@ fn test_stage4_bug_057_058_rplus_and_into_document_regressions() {
         assert_eq!(tsz, 16 * 16 * 3);
         let mut tile_got = vec![0_u8; tsz];
         assert_eq!(rp.read_encoded_tile(0, &mut tile_got).unwrap(), tsz);
-        assert!(tile_got.iter().any(|&b| b != 0));
+        assert!(
+            tile_got.iter().all(|&b| b.abs_diff(120) <= 4),
+            "IFD #0 decoded tile deviated > 4 from 120"
+        );
+
+        assert!(rp.set_directory(1).unwrap());
+        rp.set_field(TIFFTAG_JPEGCOLORMODE, TagValue::SLong(vec![JPEGCOLORMODE_RGB]))
+            .unwrap();
+        let ovr_tsz = rp.tile_size64().unwrap() as usize;
+        assert_eq!(ovr_tsz, 16 * 16 * 3);
+        let mut ovr_got = vec![0_u8; ovr_tsz];
+        assert_eq!(rp.read_encoded_tile(0, &mut ovr_got).unwrap(), ovr_tsz);
+        assert!(
+            ovr_got.iter().all(|&b| b.abs_diff(120) <= 4),
+            "IFD #1 decoded tile deviated > 4 from 120"
+        );
     }
 }

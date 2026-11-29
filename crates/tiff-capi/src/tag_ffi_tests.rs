@@ -2807,21 +2807,141 @@ fn test_anonymous_builtin_codec_tags_never_dispatch_as_c32_arrays() {
         let mut jt_cnt = 123_u32;
         let mut jt_ptr = null::<u8>();
         assert_eq!(TIFFGetField(tif, TIFFTAG_JPEGTABLES, &mut jt_cnt, &mut jt_ptr), 0);
+        assert_eq!(jt_cnt, 123);
+        assert!(jt_ptr.is_null());
 
         assert_eq!(TIFFSetField(tif, TIFFTAG_PREDICTOR, 2_i32), 0);
         let mut plan = LibtiffRsFieldPlan::default();
         assert_eq!(libtiff_rs_plan_set_field(tif, TIFFTAG_PREDICTOR, &mut plan), 0);
 
-        // Metadata inspection via `TIFFFindField` still succeeds while `classify_descriptor` refuses C32 dispatch.
-        let anon_pred = lookup_descriptor(&*tif, tif, TIFFTAG_PREDICTOR, TiffDataType::Notype)
-            .expect("anonymous Predictor descriptor present for tag-list queries");
-        assert!(anon_pred.is_anonymous);
-        assert!(classify_descriptor(&*tif, TIFFTAG_PREDICTOR, &anon_pred).is_err());
+        // Non-active codec tags are dropped at IFD read (never registered anonymously); only ExifIFD
+        // (FIELD_CUSTOM) stays in the tag list when present.
+        assert_eq!(TIFFGetTagListCount(tif), 1);
+        assert_eq!(TIFFGetTagListEntry(tif, 0), tiff_core::tags::TIFFTAG_EXIFIFD);
+        assert!(TIFFFindField(tif, TIFFTAG_PREDICTOR, 0).is_null());
+        assert!(TIFFFieldWithTag(tif, TIFFTAG_PREDICTOR).is_null());
+        assert!(lookup_descriptor(&*tif, tif, TIFFTAG_PREDICTOR, TiffDataType::Notype).is_none());
 
-        // EXIF directory with core tag 256 cannot dispatch anonymously either.
+        // Synthetic unconfigured anonymous codec descriptor is also rejected by `is_unconfigured_anon_codec`.
+        let mut tmp_reg = tiff_io::FieldRegistry::empty();
+        let mut synth_anon = tmp_reg
+            .register_anonymous(TIFFTAG_PREDICTOR, TiffDataType::Short)
+            .clone();
+        assert!(synth_anon.is_anonymous);
+        assert!(is_unconfigured_anon_codec(TIFFTAG_PREDICTOR, &synth_anon));
+        synth_anon.is_anonymous = false;
+        assert!(!is_unconfigured_anon_codec(TIFFTAG_PREDICTOR, &synth_anon));
+
+        // EXIF directory with core tag 256 uses upstream C32 anonymous dispatch.
         assert_eq!(crate::dir_ffi::TIFFReadEXIFDirectory(tif, u64::from(exif_off)), 1);
-        let mut exif_w = 99_u32;
-        assert_eq!(TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &mut exif_w), 0);
-        assert_eq!(exif_w, 99);
+        assert_eq!(TIFFGetTagListCount(tif), 1);
+        assert_eq!(TIFFGetTagListEntry(tif, 0), TIFFTAG_IMAGEWIDTH);
+        let mut exif_cnt = 0_u32;
+        let mut exif_ptr = null::<u32>();
+        assert_eq!(TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &mut exif_cnt, &mut exif_ptr), 1);
+        assert_eq!(exif_cnt, 1);
+        assert_eq!(*exif_ptr, 8);
+    }
+
+    // Main IFD with ONLY non-active codec tags (no ExifIFD) yields TIFFGetTagListCount == 0.
+    let mut raw_no_exif = Vec::new();
+    raw_no_exif.extend_from_slice(b"II*\0");
+    raw_no_exif.extend_from_slice(&8_u32.to_le_bytes());
+    raw_no_exif.extend_from_slice(&8_u16.to_le_bytes());
+    let base2 = 8_u32 + 2 + 8 * 12 + 4;
+    push_entry(&mut raw_no_exif, 256, 4, 1, 8);
+    push_entry(&mut raw_no_exif, 257, 4, 1, 8);
+    push_entry(&mut raw_no_exif, 259, 3, 1, 1);
+    push_entry(&mut raw_no_exif, 273, 4, 1, base2);
+    push_entry(&mut raw_no_exif, 279, 4, 1, 8);
+    push_entry(&mut raw_no_exif, 292, 4, 1, 1);
+    push_entry(&mut raw_no_exif, 317, 3, 1, 2);
+    push_entry(&mut raw_no_exif, 347, 7, 4, base2 + 8);
+    raw_no_exif.extend_from_slice(&0_u32.to_le_bytes());
+    raw_no_exif.extend_from_slice(&[0_u8; 8]);
+    raw_no_exif.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xD9]);
+    let h2 = HandleBox::open_mem(raw_no_exif, "r");
+    // SAFETY: `h2` is a live open handle.
+    unsafe {
+        assert_eq!(TIFFGetTagListCount(h2.as_ptr()), 0);
+    }
+}
+
+#[test]
+fn test_wave7c_tag_ffi_coverage() {
+    let _diag_guard = crate::DIAG_HANDLER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let h = HandleBox::open_mem(Vec::new(), "w");
+    let tif = h.as_ptr();
+    // SAFETY: `tif` is a valid live write handle.
+    unsafe {
+        assert_eq!(TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, 8_u32), 1);
+        assert_eq!(TIFFSetField(tif, TIFFTAG_IMAGELENGTH, 4_u32), 1);
+        assert_eq!(TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 3_u32), 1);
+        assert_eq!(TIFFSetField(tif, TIFFTAG_COMPRESSION, u32::from(COMPRESSION_NONE)), 1);
+
+        // MATTEING=1 fails cleanly when SamplesPerPixel is scalar? Wait: set_field accepts ExtraSamples,
+        // and Matteing=1 sets ExtraSamples=[1]. Then Matteing=0 unsets ExtraSamples even cleanly when pipe=None.
+        assert_eq!(TIFFSetField(tif, TIFFTAG_MATTEING, 1_u32), 1);
+        assert!(lookup_descriptor_by_name(&*tif, tif, "Compression").is_some());
+        assert!(lookup_descriptor_by_name(&*tif, tif, "NoSuchFieldName").is_none());
+
+        // Exercise pipe == None paths cleanly + MATTEING=0 unset + MATTEING=1 domain failure with spp=1.
+        let saved = (*tif).pipe.borrow_mut().take();
+        assert_eq!(TIFFUnsetField(tif, TIFFTAG_MATTEING), 0);
+        assert_eq!(TIFFSetField(tif, TIFFTAG_MATTEING, 1_u32), 0);
+        assert!(load_strile_vec(&*tif, TIFFTAG_STRIPOFFSETS).is_err());
+        *(*tif).pipe.borrow_mut() = saved;
+
+        assert_eq!(TIFFSetField(tif, TIFFTAG_MATTEING, 0_u32), 1);
+        let mut get_res = LibtiffRsArgValue::default();
+        assert_eq!(
+            libtiff_rs_exec_get_field(tif, TIFFTAG_MATTEING, 0, &mut get_res),
+            0
+        );
+        assert_eq!(
+            libtiff_rs_exec_get_field(tif, TIFFTAG_TILEOFFSETS, 0, &mut get_res),
+            0
+        );
+        {
+            let _held = (*tif).pipe.borrow_mut();
+            assert!(load_strile_vec(&*tif, TIFFTAG_STRIPOFFSETS).is_err());
+        }
+        assert_eq!(TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 1_u32), 1);
+        assert_eq!(TIFFSetField(tif, TIFFTAG_MATTEING, 1_u32), 1);
+
+        // EXIF custom directory rejects Compression via TIFFSetField (`lookup_dispatch_descriptor` None).
+        let exif_h = HandleBox::open_write("w");
+        assert_eq!(crate::dir_ffi::TIFFCreateEXIFDirectory(exif_h.as_ptr()), 0);
+        let comp_arg = LibtiffRsArgValue {
+            kind: LRS_ARG_U16,
+            u64_val: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            libtiff_rs_exec_set_field(exif_h.as_ptr(), TIFFTAG_COMPRESSION, &comp_arg),
+            0
+        );
+
+        // While writing scanlines, MATTEING=1 hits set_field Error branch cleanly.
+        let w_tmp = HandleBox::open_write("w");
+        let wt = w_tmp.as_ptr();
+        assert_eq!(TIFFSetField(wt, TIFFTAG_IMAGEWIDTH, 4_u32), 1);
+        assert_eq!(TIFFSetField(wt, TIFFTAG_IMAGELENGTH, 4_u32), 1);
+        assert_eq!(TIFFSetField(wt, TIFFTAG_BITSPERSAMPLE, 8_u32), 1);
+        assert_eq!(TIFFSetField(wt, TIFFTAG_SAMPLESPERPIXEL, 2_u32), 1);
+        let mut scan_row = [0_u8; 8];
+        assert_eq!(
+            crate::io_ffi::TIFFWriteScanline(wt, scan_row.as_mut_ptr().cast(), 0, 0),
+            1
+        );
+        assert_eq!(TIFFSetField(wt, TIFFTAG_MATTEING, 1_u32), 0);
+
+        // With active compression == NONE, predictor & JPEG descriptors are absent / unknown.
+        assert_eq!(TIFFUnsetField(tif, TIFFTAG_PREDICTOR), 0);
+        assert_eq!(TIFFGetField(tif, TIFFTAG_PREDICTOR, &mut 0_u16), 0);
+        assert_eq!(TIFFGetFieldDefaulted(tif, TIFFTAG_PREDICTOR, &mut 0_u16), 0);
     }
 }

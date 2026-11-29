@@ -1128,6 +1128,7 @@ fn parse_ifd_pass1(
     let endian = ctx.header.endian;
     let entry_size_usize = ctx.entry_size as usize;
 
+    let is_custom = ctx.registry.field_with_tag(TIFFTAG_COMPRESSION).is_none();
     let (comp_opt, spp) = peek_compression_and_spp(raw_table, is_big, endian);
     if let Some(scheme) = comp_opt {
         ctx.registry
@@ -1239,6 +1240,8 @@ fn parse_ifd_pass1(
 
         let desc = if let Some(existing) = ctx.registry.field_with_tag(u32::from(tag)) {
             existing
+        } else if !is_custom && crate::field::is_known_disk_codec_tag(u32::from(tag)) {
+            continue;
         } else {
             if ctx.options.warn_about_unknown_tags {
                 ctx.diag.emit(&Diagnostic::warning(
