@@ -19,12 +19,12 @@
 - [x] Pass Stage 1 4-model code review and close all findings in `BUGS.md`
 
 ## Stage 2: `tiff-io` (`#![forbid(unsafe_code)]`, tests in `*_tests.rs`)
-- [ ] Implement `stream.rs` & `header.rs`: `TiffIo` backends (`FileIo` via `pread`, `FdIo`, `MemoryIo`, `ClientCallbackIo`), mode parser (`r/w/a/+/4/8/m/D/O/...`), Classic/BigTIFF/MDI headers
-- [ ] Implement `geometry.rs`: strip & tile size/offset/index calculations and strip chopping (including big-strip chopping)
-- [ ] Implement `codec_hooks.rs`, `field.rs`, `tag_value.rs`: `CodecHooks`/`CodecFactory` trait (eliminating `io`<->`codecs` cycle), built-in TIFF/EXIF/GPS/DNG/GDAL/GeoTIFF field descriptors, `TIFFMergeFieldInfo`, `TIFFSetTagExtender`, anonymous tags, defaults, `TIFFPrintDirectory`
-- [ ] Implement `ifd.rs` & `directory.rs`: Classic & BigTIFF IFD reader/writer with cycle, depth (`TIFF_MAX_DIR_COUNT`), & bounds checks; SubIFD write (`TIFF_INSUBIFD`/`nsubifd` patching), EXIF/GPS/Custom directories; checkpoint/rewrite/unlink/append; deferred (`TIFFDeferStrileArrayWriting`) & forced (`TIFFForceStrileArrayWriting`) strile arrays; `'D'`/`'O'` lazy strile lookups (`TIFFGetStrileOffsetWithErr`/`ByteCountWithErr`)
-- [ ] Pass `cargo test --workspace`, `./scripts/check_hygiene.sh`, and >= 98% coverage across Stage 1–2 crates
-- [ ] Pass Stage 2 4-model code review and close all findings in `BUGS.md`
+- [x] Implement `stream.rs` & `header.rs`: `TiffIo` backends (`FileIo` via `pread`, `FdIo`, `MemoryIo`, `ClientCallbackIo`), mode parser (`r/w/a/+/4/8/m/D/O/...`), Classic/BigTIFF/MDI headers
+- [x] Implement `geometry.rs`: strip & tile size/offset/index calculations and strip chopping (including big-strip chopping)
+- [x] Implement `codec_hooks.rs`, `field.rs`, `tag_value.rs`: `CodecHooks`/`CodecFactory` trait (eliminating `io`<->`codecs` cycle), built-in TIFF/EXIF/GPS/DNG/GDAL/GeoTIFF field descriptors, `TIFFMergeFieldInfo`, `TIFFSetTagExtender`, anonymous tags, defaults, `TIFFPrintDirectory`
+- [x] Implement `ifd.rs` & `directory.rs`: Classic & BigTIFF IFD reader/writer with cycle, depth (`TIFF_MAX_DIR_COUNT`), & bounds checks; SubIFD write (`TIFF_INSUBIFD`/`nsubifd` patching), EXIF/GPS/Custom directories; checkpoint/rewrite/unlink/append; deferred (`TIFFDeferStrileArrayWriting`) & forced (`TIFFForceStrileArrayWriting`) strile arrays; `'D'`/`'O'` lazy strile lookups (`TIFFGetStrileOffsetWithErr`/`ByteCountWithErr`)
+- [x] Pass `cargo test --workspace`, `./scripts/check_hygiene.sh`, and >= 98% coverage across Stage 1–2 crates
+- [x] Pass Stage 2 4-model code review and close all findings in `BUGS.md`
 
 ## Stage 3: `tiff-codecs` (Part 1 — Pure Rust & Pipeline, tests in `*_tests.rs`)
 - [ ] Implement `registry.rs` & `predictor.rs`: codec registry, streaming compression bomb checks (`MaxCompressionRatio`), predictors 1/2/3 (including TechNote 3 Float16/24/32/64 byte-shuffling)
