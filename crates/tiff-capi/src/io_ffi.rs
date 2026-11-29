@@ -735,7 +735,9 @@ pub unsafe extern "C-unwind" fn TIFFFlush(tif: *mut TiffHandle) -> c_int {
                 return Ok(0);
             };
             pipe.flush()?;
+            handle.sync_doc_flags_from_doc(pipe.doc(), false);
             drop(pipe_ref);
+            handle.been_writing.set(false);
             handle.invalidate_strile_caches();
             Ok(1)
         })

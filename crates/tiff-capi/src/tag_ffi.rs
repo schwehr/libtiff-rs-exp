@@ -363,6 +363,24 @@ fn handle_display_name(handle: &TiffHandle) -> String {
     unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
 }
 
+fn is_unconfigured_anon_codec_or_core(tag: u32, desc: &FieldDescriptor) -> bool {
+    desc.is_anonymous
+        && (tiff_io::field::is_known_codec_or_pseudo_tag(tag)
+            || tiff_io::field::is_known_core_tag(tag))
+}
+
+fn lookup_dispatch_descriptor(
+    handle: &TiffHandle,
+    tif: *mut TiffHandle,
+    tag: u32,
+) -> Option<FieldDescriptor> {
+    let desc = lookup_descriptor(handle, tif, tag, TiffDataType::Notype)?;
+    if is_unconfigured_anon_codec_or_core(tag, &desc) {
+        return None;
+    }
+    Some(desc)
+}
+
 fn lookup_descriptor(
     handle: &TiffHandle,
     tif: *mut TiffHandle,
@@ -1092,6 +1110,11 @@ fn classify_descriptor(
     desc: &FieldDescriptor,
 ) -> Result<LibtiffRsFieldPlan, TiffError> {
     use SetGetFieldType as S;
+    if is_unconfigured_anon_codec_or_core(tag, desc) {
+        return Err(TiffError::Unsupported(format!(
+            "tag {tag} cannot dispatch through an anonymous descriptor"
+        )));
+    }
     let (bps, spp, extra, _photo) = dir_bps_spp_extra(handle);
     match tag {
         TIFFTAG_COLORMAP => {
@@ -1304,7 +1327,7 @@ pub unsafe extern "C-unwind" fn libtiff_rs_vget_field_precheck(
         let Some(handle) = (unsafe { tif.as_ref() }) else {
             return 0;
         };
-        let Some(_desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype) else {
+        let Some(_desc) = lookup_dispatch_descriptor(handle, tif, tag) else {
             return 0;
         };
         if tag >= 65_536 {
@@ -1407,7 +1430,7 @@ pub unsafe extern "C-unwind" fn libtiff_rs_plan_set_field(
             };
             if let Some(plan) = special {
                 if tag != TIFFTAG_PERSAMPLE && handle.been_writing.get() {
-                    if let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype) {
+                    if let Some(desc) = lookup_dispatch_descriptor(handle, tif, tag) {
                         if let Some(diag) = reject_if_not_changeable(handle, tag, &desc) {
                             return TagOutcome::with_diag(0, diag);
                         }
@@ -1416,7 +1439,7 @@ pub unsafe extern "C-unwind" fn libtiff_rs_plan_set_field(
                 *out_plan = plan;
                 return TagOutcome::ok(1);
             }
-            let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype) else {
+            let Some(desc) = lookup_dispatch_descriptor(handle, tif, tag) else {
                 return TagOutcome::with_diag(0, unknown_tag_diag(tag));
             };
             if handle.been_writing.get() {
@@ -1623,7 +1646,7 @@ fn validate_and_prepare_set_value(
         }
     }
 
-    let custom_non_std = lookup_descriptor(handle, tif, tag, TiffDataType::Notype)
+    let custom_non_std = lookup_dispatch_descriptor(handle, tif, tag)
         .is_some_and(|d| d.field_bit == tiff_io::field::FIELD_CUSTOM);
     if custom_non_std {
         return Ok(val);
@@ -1850,7 +1873,7 @@ fn apply_set_value_outcome(
         }
         Err(err) => {
             if is_deferred_range_pseudo(tag)
-                && lookup_descriptor(handle, tif, tag, TiffDataType::Notype).is_some()
+                && lookup_dispatch_descriptor(handle, tif, tag).is_some()
             {
                 handle.free_tag_cache(tag);
                 if let Ok(mut arena) = handle.dir_arena.try_borrow_mut() {
@@ -2313,7 +2336,7 @@ pub unsafe extern "C-unwind" fn libtiff_rs_exec_set_field(
             let arg = *arg;
 
             if tag == TIFFTAG_COMPRESSION {
-                let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype) else {
+                let Some(desc) = lookup_dispatch_descriptor(handle, tif, tag) else {
                     return TagOutcome::with_diag(0, unknown_tag_diag(tag));
                 };
                 let (prev_val, prev_scheme) = handle
@@ -2437,15 +2460,14 @@ pub unsafe extern "C-unwind" fn libtiff_rs_exec_set_field(
                     )
                 }
                 LRS_ARG_FAXFILLFUNC => {
-                    if lookup_descriptor(handle, tif, tag, TiffDataType::Notype).is_none() {
+                    if lookup_dispatch_descriptor(handle, tif, tag).is_none() {
                         return TagOutcome::with_diag(0, unknown_tag_diag(tag));
                     }
                     handle.fax_fill_func.set(arg.p0);
                     TagOutcome::ok(1)
                 }
                 LRS_ARG_U8 | LRS_ARG_U16 | LRS_ARG_U32 | LRS_ARG_U64 => {
-                    let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype)
-                    else {
+                    let Some(desc) = lookup_dispatch_descriptor(handle, tif, tag) else {
                         return TagOutcome::with_diag(0, unknown_tag_diag(tag));
                     };
                     match build_u64_tag_value(&desc, arg.u64_val) {
@@ -2454,8 +2476,7 @@ pub unsafe extern "C-unwind" fn libtiff_rs_exec_set_field(
                     }
                 }
                 LRS_ARG_I8 | LRS_ARG_I16 | LRS_ARG_I32 | LRS_ARG_I64 => {
-                    let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype)
-                    else {
+                    let Some(desc) = lookup_dispatch_descriptor(handle, tif, tag) else {
                         return TagOutcome::with_diag(0, unknown_tag_diag(tag));
                     };
                     match build_i64_tag_value(&desc, arg.i64_val) {
@@ -2464,8 +2485,7 @@ pub unsafe extern "C-unwind" fn libtiff_rs_exec_set_field(
                     }
                 }
                 LRS_ARG_FLOAT | LRS_ARG_DOUBLE => {
-                    let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype)
-                    else {
+                    let Some(desc) = lookup_dispatch_descriptor(handle, tif, tag) else {
                         return TagOutcome::with_diag(0, unknown_tag_diag(tag));
                     };
                     let tv = f64s_to_tag_value(desc.field_type, &[arg.f64_val], false);
@@ -2519,8 +2539,7 @@ pub unsafe extern "C-unwind" fn libtiff_rs_exec_set_field(
                     apply_set_value_outcome(handle, tif, tag, TagValue::Double(slice.to_vec()))
                 }
                 LRS_ARG_C0_ARRAY | LRS_ARG_C16_ARRAY | LRS_ARG_C32_ARRAY => {
-                    let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype)
-                    else {
+                    let Some(desc) = lookup_dispatch_descriptor(handle, tif, tag) else {
                         return TagOutcome::with_diag(0, unknown_tag_diag(tag));
                     };
                     match c_array_to_tag_value(&desc, arg.elem_kind, arg.count as usize, arg.p0) {
@@ -2703,7 +2722,7 @@ pub unsafe extern "C-unwind" fn libtiff_rs_exec_get_field(
                 TIFFTAG_PERSAMPLE => return TagOutcome::ok(0),
                 TIFFTAG_SGILOGENCODE => return TagOutcome::ok(0),
                 TIFFTAG_SGILOGDATAFMT => {
-                    if lookup_descriptor(handle, tif, tag, TiffDataType::Notype).is_none() {
+                    if lookup_dispatch_descriptor(handle, tif, tag).is_none() {
                         return TagOutcome::ok(0);
                     }
                     if !handle.sgilog_datafmt_explicit.get() {
@@ -2714,7 +2733,7 @@ pub unsafe extern "C-unwind" fn libtiff_rs_exec_get_field(
                     }
                 }
                 TIFFTAG_PIXARLOGDATAFMT => {
-                    if lookup_descriptor(handle, tif, tag, TiffDataType::Notype).is_none() {
+                    if lookup_dispatch_descriptor(handle, tif, tag).is_none() {
                         return TagOutcome::ok(0);
                     }
                     if !handle.pixarlog_datafmt_explicit.get() {
@@ -2725,7 +2744,7 @@ pub unsafe extern "C-unwind" fn libtiff_rs_exec_get_field(
                     }
                 }
                 TIFFTAG_FAXFILLFUNC => {
-                    if lookup_descriptor(handle, tif, tag, TiffDataType::Notype).is_none() {
+                    if lookup_dispatch_descriptor(handle, tif, tag).is_none() {
                         return TagOutcome::ok(0);
                     }
                     res.kind = LRS_ARG_FAXFILLFUNC;
@@ -2733,26 +2752,23 @@ pub unsafe extern "C-unwind" fn libtiff_rs_exec_get_field(
                     *out_res = res;
                     return TagOutcome::ok(1);
                 }
-                TIFFTAG_PREDICTOR if allow_defaulted => {
-                    let has_deferred = handle
-                        .dir_arena
-                        .try_borrow()
-                        .is_ok_and(|a| a.deferred_pseudo_tags.contains_key(&tag));
-                    if !has_deferred
-                        && lookup_descriptor(handle, tif, tag, TiffDataType::Notype).is_none()
-                    {
+                TIFFTAG_PREDICTOR => {
+                    if lookup_dispatch_descriptor(handle, tif, tag).is_none() {
                         res.kind = LRS_ARG_U16;
                         res.u64_val = 0;
                         *out_res = res;
-                        let fname = handle_display_name(handle);
-                        return TagOutcome::with_diag(
-                            0,
-                            TagDiag::Diag(Diagnostic::error(
-                                fname,
-                                "Cannot get \"Predictor\" tag as plugin is not configured",
-                                vec![],
-                            )),
-                        );
+                        if allow_defaulted {
+                            let fname = handle_display_name(handle);
+                            return TagOutcome::with_diag(
+                                0,
+                                TagDiag::Diag(Diagnostic::error(
+                                    fname,
+                                    "Cannot get \"Predictor\" tag as plugin is not configured",
+                                    vec![],
+                                )),
+                            );
+                        }
+                        return TagOutcome::ok(0);
                     }
                 }
                 TIFFTAG_MATTEING => {
@@ -2877,7 +2893,7 @@ pub unsafe extern "C-unwind" fn libtiff_rs_exec_get_field(
                     elem_kind: LRS_ELEM_U16,
                 }
             } else {
-                let Some(desc) = lookup_descriptor(handle, tif, tag, TiffDataType::Notype) else {
+                let Some(desc) = lookup_dispatch_descriptor(handle, tif, tag) else {
                     return TagOutcome::ok(0);
                 };
                 let Ok(plan) = classify_descriptor(handle, tag, &desc) else {

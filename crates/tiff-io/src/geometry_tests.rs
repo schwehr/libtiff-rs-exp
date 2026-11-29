@@ -899,4 +899,23 @@ fn test_mini_wave_6d1_stripped_tile_queries_and_ycbcr_subsampling() {
         assert_eq!(g.strip_size64().unwrap(), expected, "strip sub {:?}", sub);
         assert_eq!(g.tile_size64().unwrap(), expected, "stripped tile {:?}", sub);
     }
+
+    // Omitted ROWSPERSTRIP (u32::MAX) on a small single-strip uncompressed image chops
+    // ROWSPERSTRIP to 8192 while keeping 1 strip (matching ChopUpSingleUncompressedStrip).
+    let mut tracker = AllocTracker::default();
+    let omitted_rps = ImageGeometry {
+        width: 8,
+        length: 4,
+        bits_per_sample: 1,
+        samples_per_pixel: 1,
+        rows_per_strip: u32::MAX,
+        ..Default::default()
+    };
+    let omitted_l = omitted_rps
+        .chopped_strip_layout(&[100], &[4], false, true, Some(200), &mut tracker)
+        .unwrap()
+        .unwrap();
+    assert_eq!(omitted_l.rows_per_strip, 8192);
+    assert_eq!(omitted_l.offsets, vec![100]);
+    assert_eq!(omitted_l.byte_counts, vec![4]);
 }

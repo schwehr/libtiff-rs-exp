@@ -5449,4 +5449,433 @@ fn test_mini_wave_6d1_seek_end_long8_and_ensure_striles() {
     assert_eq!(grow_doc.current_dir().strip_offsets(), Some(&[64, 0, 0, 0][..]));
 }
 
+#[test]
+fn test_flush_preserves_current_dir_rplus_striles_and_sibling_overviews() {
+    use std::sync::Arc;
+
+    // 1. flush() on unwritten IFD #0 commits IFD #0 WITHOUT advancing/clearing current_dir!
+    let (state, io_w) = shared_fault_io_ok();
+    let mut doc_w = TiffDocument::open(io_w, "w").unwrap();
+    doc_w.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![16])).unwrap();
+    doc_w.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![16])).unwrap();
+    doc_w.set_field(TIFFTAG_ROWSPERSTRIP, TagValue::Long(vec![8])).unwrap();
+    doc_w.set_strile(0, 500, 128, 2).unwrap();
+    doc_w.set_strile(1, 700, 128, 2).unwrap();
+    doc_w.flush().unwrap();
+
+    assert_ne!(doc_w.current_dir_offset(), 0);
+    assert_eq!(doc_w.current_directory(), 0);
+    assert_eq!(
+        doc_w.current_dir().strip_byte_counts(),
+        Some(&[128_u64, 128][..])
+    );
+    assert_eq!(
+        doc_w.get_field(TIFFTAG_IMAGEWIDTH).unwrap().as_u32(),
+        Some(16)
+    );
+
+    // 2. Sibling r+ handle appends overviews IFD #1 & #2; rewriting/flushing IFD #0 preserves chain!
+    let mut doc_sib = TiffDocument::open(Box::new(SharedFaultIo(Arc::clone(&state))), "r+").unwrap();
+    doc_sib.create_directory().unwrap();
+    doc_sib.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8])).unwrap();
+    doc_sib.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![8])).unwrap();
+    doc_sib.set_strile(0, 900, 64, 1).unwrap();
+    doc_sib.write_directory().unwrap();
+    doc_sib.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![4])).unwrap();
+    doc_sib.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![4])).unwrap();
+    doc_sib.set_strile(0, 980, 16, 1).unwrap();
+    doc_sib.write_directory().unwrap();
+    drop(doc_sib);
+
+    // Handle 1 has stale cached current_next_dir_offset == 0; grow IFD #0 and flush() -> relocates IFD #0
+    // while peeking live on-disk next_ifd_offset so IFD #1 and IFD #2 remain intact!
+    doc_w
+        .set_field(TIFFTAG_IMAGEDESCRIPTION, TagValue::from_str("relocate_preserve_overviews"))
+        .unwrap();
+    doc_w.flush().unwrap();
+    assert_ne!(doc_w.current_next_dir_offset, 0);
+
+    // 3. Reopen r+D, modify ONLY strile offsets/bytecounts (strile_dirty && !non_strile_dirty),
+    //    then flush() -> fast-path rewrite_dirty_strile_fields preserves IFD chain without relocation!
+    let mut doc_rw = TiffDocument::open(Box::new(SharedFaultIo(Arc::clone(&state))), "r+D").unwrap();
+    let orig_dir0_off = doc_rw.current_dir_offset();
+    doc_rw.set_strile(0, 1500, 128, 2).unwrap();
+    doc_rw.flush().unwrap();
+    assert_eq!(doc_rw.current_dir_offset(), orig_dir0_off);
+    assert!(!doc_rw.current_dir().is_dirty());
+    assert!(!doc_rw.current_dir().is_strile_dirty());
+
+    let mut ver = TiffDocument::open(Box::new(SharedFaultIo(Arc::clone(&state))), "r").unwrap();
+    assert_eq!(ver.number_of_directories().unwrap(), 3);
+    assert_eq!(
+        ver.get_field(TIFFTAG_IMAGEDESCRIPTION).unwrap().as_str(),
+        Some("relocate_preserve_overviews")
+    );
+    assert_eq!(ver.get_strile_offset_with_err(0).unwrap(), 1500);
+    assert_eq!(ver.get_strile_offset_with_err(1).unwrap(), 700);
+    assert!(ver.read_directory().unwrap());
+    assert_eq!(ver.get_field(TIFFTAG_IMAGEWIDTH).unwrap().as_u32(), Some(8));
+    assert!(ver.read_directory().unwrap());
+    assert_eq!(ver.get_field(TIFFTAG_IMAGEWIDTH).unwrap().as_u32(), Some(4));
+
+    // 4. Error paths in rewrite_dirty_strile_fields: missing strile entry / missing second array falls back or errors.
+    let mut miss_doc = TiffDocument::open(mem_io_with_bytes(Vec::new()), "w").unwrap();
+    miss_doc.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8])).unwrap();
+    miss_doc.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![4])).unwrap();
+    miss_doc.set_field(TIFFTAG_STRIPOFFSETS, TagValue::Long(vec![100])).unwrap();
+    miss_doc.checkpoint_directory().unwrap();
+    miss_doc.set_strile(0, 200, 32, 1).unwrap();
+    // Strile byte counts were never written on disk, so rewrite_dirty_strile_fields errors cleanly.
+    assert!(miss_doc.force_strile_array_writing().is_err());
+    assert!(miss_doc.current_dir().is_strile_dirty());
+
+    // 5. Omitted PLANARCONFIG & ROWSPERSTRIP on read populate PLANARCONFIG=1 & chopped ROWSPERSTRIP=8192 without dirtiness.
+    let mut min_doc = TiffDocument::open(Box::new(MemoryIo::new("omitted_defaults")), "wl").unwrap();
+    min_doc.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8])).unwrap();
+    min_doc.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![4])).unwrap();
+    min_doc.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![1])).unwrap();
+    min_doc.set_field(TIFFTAG_SAMPLESPERPIXEL, TagValue::Short(vec![1])).unwrap();
+    min_doc.set_field(TIFFTAG_PHOTOMETRIC, TagValue::Short(vec![PHOTOMETRIC_MINISBLACK])).unwrap();
+    let payload_off = min_doc.append_data(&[0xAA, 0x55, 0xF0, 0x0F]).unwrap();
+    min_doc.set_strile(0, payload_off, 4, 1).unwrap();
+    min_doc.write_directory().unwrap();
+    let msz = min_doc.io_size().unwrap() as usize;
+    let mut mbytes = vec![0_u8; msz];
+    min_doc.read_raw_at(0, &mut mbytes).unwrap();
+
+    let min_r = TiffDocument::open(mem_io_with_bytes(mbytes.clone()), "r").unwrap();
+    assert!(!min_r.current_dir().is_dirty());
+    assert_eq!(min_r.get_field(TIFFTAG_PLANARCONFIG).unwrap().as_u16(), Some(PLANARCONFIG_CONTIG));
+    assert_eq!(min_r.get_field(TIFFTAG_ROWSPERSTRIP).unwrap().as_u32(), Some(8192));
+
+    // Read-write r+ with zero bytecount must NOT chop 0-byte strip even when ROWSPERSTRIP is omitted.
+    let mut zero_bc_doc = TiffDocument::open(Box::new(MemoryIo::new("zero_bc")), "wl").unwrap();
+    zero_bc_doc.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8])).unwrap();
+    zero_bc_doc.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![4])).unwrap();
+    zero_bc_doc.set_field(TIFFTAG_BITSPERSAMPLE, TagValue::Short(vec![1])).unwrap();
+    zero_bc_doc.set_strile(0, 0, 0, 1).unwrap();
+    zero_bc_doc.write_directory().unwrap();
+    let zsz = zero_bc_doc.io_size().unwrap() as usize;
+    let mut zbytes = vec![0_u8; zsz];
+    zero_bc_doc.read_raw_at(0, &mut zbytes).unwrap();
+    let zero_rw = TiffDocument::open(mem_io_with_bytes(zbytes.clone()), "r+").unwrap();
+    assert!(!zero_rw.current_dir().is_strip_chopped());
+    let zero_rw_d = TiffDocument::open(mem_io_with_bytes(zbytes), "r+D").unwrap();
+    assert!(!zero_rw_d.current_dir().is_strip_chopped());
+}
+
+#[test]
+fn test_wave7b_directory_coverage() {
+    use tiff_core::tags::{EXTRASAMPLE_ASSOCALPHA, EXTRASAMPLE_UNSPECIFIED};
+
+    // 1. DirCodecIoContext::strile_count across all 5 states.
+    let mut mem_ctx = MemoryIo::new("ctx_strile_count");
+    let diag = VecDiagnosticHandler::new();
+    let mut tracker = AllocTracker::default();
+    let mut dir = TiffDirectory::new();
+    let mk_loc = |tag: u32, count: u64| StrileArrayLocation {
+        tag: tag as u16,
+        data_type: TiffDataType::Long,
+        count,
+        inline_or_offset: 0,
+        is_inline: true,
+        inline_bytes: [0; 8],
+        data_offset: 0,
+        is_big_tiff: false,
+    };
+
+    dir.strip_offsets = Some(vec![10, 20]);
+    assert_eq!(
+        DirCodecIoContext {
+            io: &mut mem_ctx,
+            dir: &mut dir,
+            endian: Endian::Little,
+            on_demand: false,
+            diag: &diag,
+            tracker: &mut tracker,
+        }
+        .strile_count(),
+        2
+    );
+
+    dir.strip_offsets = None;
+    dir.strile_offsets_loc = Some(mk_loc(TIFFTAG_STRIPOFFSETS, 3));
+    assert_eq!(
+        DirCodecIoContext {
+            io: &mut mem_ctx,
+            dir: &mut dir,
+            endian: Endian::Little,
+            on_demand: false,
+            diag: &diag,
+            tracker: &mut tracker,
+        }
+        .strile_count(),
+        3
+    );
+
+    dir.strile_offsets_loc = None;
+    dir.strip_byte_counts = Some(vec![4, 5, 6, 7]);
+    assert_eq!(
+        DirCodecIoContext {
+            io: &mut mem_ctx,
+            dir: &mut dir,
+            endian: Endian::Little,
+            on_demand: false,
+            diag: &diag,
+            tracker: &mut tracker,
+        }
+        .strile_count(),
+        4
+    );
+
+    dir.strip_byte_counts = None;
+    dir.strile_bytecounts_loc = Some(mk_loc(TIFFTAG_STRIPBYTECOUNTS, 5));
+    assert_eq!(
+        DirCodecIoContext {
+            io: &mut mem_ctx,
+            dir: &mut dir,
+            endian: Endian::Little,
+            on_demand: false,
+            diag: &diag,
+            tracker: &mut tracker,
+        }
+        .strile_count(),
+        5
+    );
+
+    dir.strile_bytecounts_loc = None;
+    assert_eq!(
+        DirCodecIoContext {
+            io: &mut mem_ctx,
+            dir: &mut dir,
+            endian: Endian::Little,
+            on_demand: false,
+            diag: &diag,
+            tracker: &mut tracker,
+        }
+        .strile_count(),
+        0
+    );
+
+    // 2. normalize_post_read_extra_samples: partial ExtraSamples extension + unknown Photometric=9999.
+    let build_raw_ifd = |photometric: u16, include_extra: bool| -> Vec<u8> {
+        let mut io = MemoryIo::new("extra_norm");
+        let hdr = TiffHeader::classic(Endian::Little, 8);
+        hdr.write_to(&mut io).unwrap();
+        let mut tags = BTreeMap::new();
+        tags.insert(TIFFTAG_IMAGEWIDTH as u16, TagValue::Long(vec![4]));
+        tags.insert(TIFFTAG_IMAGELENGTH as u16, TagValue::Long(vec![2]));
+        tags.insert(TIFFTAG_BITSPERSAMPLE as u16, TagValue::Short(vec![8; 5]));
+        tags.insert(TIFFTAG_SAMPLESPERPIXEL as u16, TagValue::Short(vec![5]));
+        tags.insert(TIFFTAG_PHOTOMETRIC as u16, TagValue::Short(vec![photometric]));
+        if include_extra {
+            tags.insert(
+                TIFFTAG_EXTRASAMPLES as u16,
+                TagValue::Short(vec![EXTRASAMPLE_ASSOCALPHA]),
+            );
+        }
+        tags.insert(TIFFTAG_STRIPOFFSETS as u16, TagValue::Long(vec![256]));
+        tags.insert(TIFFTAG_STRIPBYTECOUNTS as u16, TagValue::Long(vec![40]));
+        let mut t = AllocTracker::default();
+        ifd::write_ifd(&mut io, &hdr, 8, &tags, 0, false, &mut t).unwrap();
+        let sz = io.size().unwrap() as usize;
+        let mut out = vec![0_u8; sz.max(300)];
+        let _ = io.read_at(0, &mut out).unwrap();
+        out
+    };
+
+    let partial_extra = TiffDocument::open(mem_io_with_bytes(build_raw_ifd(PHOTOMETRIC_RGB, true)), "r").unwrap();
+    assert_eq!(
+        partial_extra.get_field(TIFFTAG_EXTRASAMPLES).unwrap().as_u16_slice(),
+        Some(&[EXTRASAMPLE_ASSOCALPHA, EXTRASAMPLE_UNSPECIFIED][..])
+    );
+
+    let unknown_photo = TiffDocument::open(mem_io_with_bytes(build_raw_ifd(9999, false)), "r").unwrap();
+    assert!(unknown_photo.get_field(TIFFTAG_EXTRASAMPLES).is_none());
+
+    // 3. flush() on custom EXIF directory + tiled r+D strile flush + error paths.
+    let mut exif_doc = TiffDocument::open(Box::new(MemoryIo::new("exif_flush")), "w").unwrap();
+    exif_doc.create_exif_directory().unwrap();
+    exif_doc
+        .set_field(EXIFTAG_EXPOSURETIME, TagValue::Rational(vec![(1, 100)]))
+        .unwrap();
+    exif_doc.flush().unwrap();
+    let _ = exif_doc.write_custom_directory().unwrap();
+
+    let (tile_state, tile_io) = shared_fault_io_ok();
+    let mut tile_w = TiffDocument::open(tile_io, "wl").unwrap();
+    tile_w.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![16])).unwrap();
+    tile_w.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![16])).unwrap();
+    tile_w.set_field(TIFFTAG_TILEWIDTH, TagValue::Long(vec![16])).unwrap();
+    tile_w.set_field(TIFFTAG_TILELENGTH, TagValue::Long(vec![16])).unwrap();
+    tile_w.set_strile(0, 500, 256, 1).unwrap();
+    tile_w.write_directory().unwrap();
+    drop(tile_w);
+
+    let mut tile_rw = TiffDocument::open(Box::new(SharedFaultIo(Arc::clone(&tile_state))), "r+D").unwrap();
+    tile_rw.set_strile(0, 900, 256, 1).unwrap();
+    tile_rw.flush().unwrap();
+    drop(tile_rw);
+
+    let mut tile_ver = TiffDocument::open(Box::new(SharedFaultIo(Arc::clone(&tile_state))), "r").unwrap();
+    assert_eq!(tile_ver.get_strile_offset_with_err(0).unwrap(), 900);
+
+    // 4. force_strile_array_writing() non_strile_dirty rejections (normal + deferred).
+    let mut non_strile_doc = TiffDocument::open(Box::new(MemoryIo::new("non_strile")), "w").unwrap();
+    non_strile_doc.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8])).unwrap();
+    non_strile_doc.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![8])).unwrap();
+    non_strile_doc.set_strile(0, 100, 8, 1).unwrap();
+    non_strile_doc.checkpoint_directory().unwrap();
+    non_strile_doc.set_strile(0, 200, 8, 1).unwrap();
+    non_strile_doc
+        .set_field(TIFFTAG_IMAGEDESCRIPTION, TagValue::from_str("dirty"))
+        .unwrap();
+    assert!(non_strile_doc.force_strile_array_writing().is_err());
+
+    let mut defer_non_strile = TiffDocument::open(Box::new(MemoryIo::new("defer_non_strile")), "w").unwrap();
+    defer_non_strile.defer_strile_array_writing().unwrap();
+    defer_non_strile.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8])).unwrap();
+    defer_non_strile.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![8])).unwrap();
+    defer_non_strile.set_field(TIFFTAG_STRIPOFFSETS, TagValue::Long(vec![0])).unwrap();
+    defer_non_strile
+        .set_field(TIFFTAG_STRIPBYTECOUNTS, TagValue::Long(vec![0]))
+        .unwrap();
+    defer_non_strile.checkpoint_directory().unwrap();
+    defer_non_strile
+        .set_field(TIFFTAG_IMAGEDESCRIPTION, TagValue::from_str("dirty_def"))
+        .unwrap();
+    assert!(defer_non_strile.force_strile_array_writing().is_err());
+
+    // 5. rewrite_dirty_strile_fields() error paths.
+    let mut no_off = TiffDocument::open(Box::new(MemoryIo::new("no_off")), "w").unwrap();
+    no_off
+        .set_field(TIFFTAG_STRIPBYTECOUNTS, TagValue::Long(vec![8]))
+        .unwrap();
+    no_off.current_dir.strile_dirty = true;
+    assert!(no_off.rewrite_dirty_strile_fields().is_err());
+
+    let mut no_cnt = TiffDocument::open(Box::new(MemoryIo::new("no_cnt")), "w").unwrap();
+    no_cnt.set_strile(0, 100, 8, 1).unwrap();
+    no_cnt.current_dir.tags.remove(&TIFFTAG_STRIPBYTECOUNTS);
+    assert!(no_cnt.rewrite_dirty_strile_fields().is_err());
+
+    let mut fail_off_rw = TiffDocument::open(Box::new(MemoryIo::new("fail_off_rw")), "w").unwrap();
+    fail_off_rw.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8])).unwrap();
+    fail_off_rw.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![4])).unwrap();
+    fail_off_rw
+        .set_field(TIFFTAG_STRIPBYTECOUNTS, TagValue::Long(vec![8]))
+        .unwrap();
+    fail_off_rw.checkpoint_directory().unwrap();
+    fail_off_rw.set_strile(0, 200, 8, 1).unwrap();
+    assert!(fail_off_rw.force_strile_array_writing().is_err());
+
+    // 6. flush() I/O failure propagation on r+ fast path and normal write path.
+    let base_bytes = {
+        let mut d = TiffDocument::open(Box::new(MemoryIo::new("flush_base")), "w").unwrap();
+        d.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8])).unwrap();
+        d.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![4])).unwrap();
+        d.set_strile(0, 500, 32, 1).unwrap();
+        d.write_directory().unwrap();
+        let sz = d.io_size().unwrap() as usize;
+        let mut buf = vec![0_u8; sz];
+        d.read_raw_at(0, &mut buf).unwrap();
+        buf
+    };
+    let probe_state = SharedFaultState {
+        bytes: base_bytes.clone(),
+        reads: 0,
+        writes: 0,
+        sizes: 0,
+        fail_read_on: None,
+        fail_write_on: None,
+        fail_size_on: None,
+    };
+    let probe_arc = Arc::new(Mutex::new(probe_state));
+    let (w_delta, s_delta) = {
+        let mut d = TiffDocument::open(Box::new(SharedFaultIo(Arc::clone(&probe_arc))), "r+").unwrap();
+        d.set_strile(0, 600, 32, 1).unwrap();
+        let w0 = probe_arc.lock().unwrap().writes;
+        let s0 = probe_arc.lock().unwrap().sizes;
+        d.flush().unwrap();
+        let guard = probe_arc.lock().unwrap();
+        (guard.writes - w0, guard.sizes - s0)
+    };
+    assert!(w_delta >= 1 && s_delta >= 1);
+    for wi in 0..w_delta {
+        let arc = Arc::new(Mutex::new(SharedFaultState {
+            bytes: base_bytes.clone(),
+            reads: 0,
+            writes: 0,
+            sizes: 0,
+            fail_read_on: None,
+            fail_write_on: None,
+            fail_size_on: None,
+        }));
+        let mut d = TiffDocument::open(Box::new(SharedFaultIo(Arc::clone(&arc))), "r+").unwrap();
+        d.set_strile(0, 600, 32, 1).unwrap();
+        {
+            let mut g = arc.lock().unwrap();
+            let base_w = g.writes;
+            g.fail_write_on = Some(base_w + wi);
+        }
+        if wi == w_delta - 1 {
+            assert!(d.flush().is_err());
+        } else {
+            let _ = d.flush();
+        }
+    }
+    for si in 0..s_delta {
+        let arc = Arc::new(Mutex::new(SharedFaultState {
+            bytes: base_bytes.clone(),
+            reads: 0,
+            writes: 0,
+            sizes: 0,
+            fail_read_on: None,
+            fail_write_on: None,
+            fail_size_on: None,
+        }));
+        let mut d = TiffDocument::open(Box::new(SharedFaultIo(Arc::clone(&arc))), "r+").unwrap();
+        d.set_strile(0, 600, 32, 1).unwrap();
+        {
+            let mut g = arc.lock().unwrap();
+            let base_s = g.sizes;
+            g.fail_size_on = Some(base_s + si);
+        }
+        if si == s_delta - 1 {
+            assert!(d.flush().is_err());
+        } else {
+            let _ = d.flush();
+        }
+    }
+    // Fail normal-path final flush when clean/checkpointed.
+    let arc_norm = Arc::new(Mutex::new(SharedFaultState {
+        bytes: Vec::new(),
+        reads: 0,
+        writes: 0,
+        sizes: 0,
+        fail_read_on: None,
+        fail_write_on: None,
+        fail_size_on: None,
+    }));
+    {
+        let mut d = TiffDocument::open(Box::new(SharedFaultIo(Arc::clone(&arc_norm))), "w").unwrap();
+        let w = arc_norm.lock().unwrap().writes;
+        arc_norm.lock().unwrap().fail_write_on = Some(w);
+        assert!(d.flush().is_err());
+    }
+
+    // 7. BigTIFF ("w8") deferred strile write & repeated forced update (`forced_strile_slots`, `is_big == true`).
+    let mut big_defer = TiffDocument::open(Box::new(MemoryIo::new("big_defer")), "w8").unwrap();
+    big_defer.defer_strile_array_writing().unwrap();
+    big_defer.set_field(TIFFTAG_IMAGEWIDTH, TagValue::Long(vec![8])).unwrap();
+    big_defer.set_field(TIFFTAG_IMAGELENGTH, TagValue::Long(vec![8])).unwrap();
+    big_defer.set_strile(0, 0, 0, 1).unwrap();
+    big_defer.checkpoint_directory().unwrap();
+    big_defer.force_strile_array_writing().unwrap();
+    big_defer.set_strile(0, 500, 64, 1).unwrap();
+    big_defer.force_strile_array_writing().unwrap();
+    assert_eq!(big_defer.get_strile_offset_with_err(0).unwrap(), 500);
+}
+
+
 

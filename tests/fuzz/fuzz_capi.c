@@ -174,10 +174,13 @@ static void quiet_err_ext(thandle_t fd, const char *module, const char *fmt, va_
 
 static int quiet_err_extr(TIFF *tif, void *ud, const char *module, const char *fmt, va_list ap) {
     (void)tif;
-    (void)ud;
     (void)module;
     (void)fmt;
     (void)ap;
+    if (ud) {
+        int *cnt = (int *)ud;
+        (*cnt)++;
+    }
     return 1;
 }
 
@@ -309,7 +312,9 @@ static TIFF *open_mem_write(const char *name, const char *mode, MemBuf *m) {
                           mem_size, NULL, NULL);
 }
 
-static TIFF *open_mem_fuzz_read(const char *mode, MemBuf *m, int warn_unknown) {
+static TIFF *open_mem_fuzz_read_with_err(
+    const char *mode, MemBuf *m, int warn_unknown, int *diag_counter
+) {
     TIFFOpenOptions *opts = TIFFOpenOptionsAlloc();
     if (!opts) {
         return NULL;
@@ -317,8 +322,8 @@ static TIFF *open_mem_fuzz_read(const char *mode, MemBuf *m, int warn_unknown) {
     TIFFOpenOptionsSetMaxSingleMemAlloc(opts, (tmsize_t)FUZZ_MAX_SINGLE_MEM);
     TIFFOpenOptionsSetMaxCumulatedMemAlloc(opts, (tmsize_t)FUZZ_MAX_CUM_MEM);
     TIFFOpenOptionsSetWarnAboutUnknownTags(opts, warn_unknown);
-    TIFFOpenOptionsSetErrorHandlerExtR(opts, quiet_err_extr, NULL);
-    TIFFOpenOptionsSetWarningHandlerExtR(opts, quiet_err_extr, NULL);
+    TIFFOpenOptionsSetErrorHandlerExtR(opts, quiet_err_extr, diag_counter);
+    TIFFOpenOptionsSetWarningHandlerExtR(opts, quiet_err_extr, diag_counter);
 
     m->pos = 0;
     m->read_only = 1;
@@ -326,6 +331,10 @@ static TIFF *open_mem_fuzz_read(const char *mode, MemBuf *m, int warn_unknown) {
                                   mem_close, mem_size, NULL, NULL, opts);
     TIFFOpenOptionsFree(opts);
     return tif;
+}
+
+static TIFF *open_mem_fuzz_read(const char *mode, MemBuf *m, int warn_unknown) {
+    return open_mem_fuzz_read_with_err(mode, m, warn_unknown, NULL);
 }
 
 /* =========================================================================
@@ -1717,7 +1726,8 @@ static void dump_hash_one_buffer(
     mb.len = len;
     mb.cap = len;
 
-    TIFF *tif = open_mem_fuzz_read("r", &mb, 0);
+    int diag_count = 0;
+    TIFF *tif = open_mem_fuzz_read_with_err("r", &mb, 0, &diag_count);
     if (!tif) {
         printf("ITER %" PRIu64 " SEED %zu %s ERR open_fail\n", iter, seed_idx, seed_name);
         fflush(stdout);
@@ -1742,11 +1752,13 @@ static void dump_hash_one_buffer(
         return;
     }
 
+    diag_count = 0;
     int ok = TIFFReadRGBAImageOriented(tif, w, h, raster, ORIENTATION_BOTLEFT, 1);
     if (ok == 1) {
         uint64_t hash = fnv1a_raster(raster, (size_t)w * (size_t)h);
-        printf("ITER %" PRIu64 " SEED %zu %s OK %ux%u %016" PRIx64 "\n", iter, seed_idx, seed_name,
-               w, h, hash);
+        const char *tag = (diag_count == 0) ? "OK_CLEAN" : "OK_CORRUPT";
+        printf("ITER %" PRIu64 " SEED %zu %s %s %ux%u %016" PRIx64 "\n", iter, seed_idx, seed_name,
+               tag, w, h, hash);
     } else {
         printf("ITER %" PRIu64 " SEED %zu %s ERR decode_fail\n", iter, seed_idx, seed_name);
     }

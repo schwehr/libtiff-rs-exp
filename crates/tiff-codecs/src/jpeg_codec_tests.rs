@@ -164,6 +164,10 @@ impl CodecIoContext for MockCodecIo {
         Ok(n)
     }
 
+    fn strile_count(&self) -> u64 {
+        1
+    }
+
     fn strile_offset(&mut self, index: u64) -> TiffResult<u64> {
         assert_eq!(index, 0);
         self.offset_res.clone()
@@ -844,6 +848,10 @@ fn test_jpeg_fixup_tags_and_subsampling_probe() {
     let mut zero_io = MockCodecIo::new(Vec::new());
     zero_io.count_res = Ok(0);
     codec.fixup_tags(&mut dir, &mut zero_io).unwrap();
+
+    // Deferred striles / zero strile count skips strip-0 SOF probing cleanly without OutOfRange error.
+    let mut deferred_noop = NoopCodecIoContext::new();
+    codec.fixup_tags(&mut dir, &mut deferred_noop).unwrap();
 
     // Read-mode metadata inspection succeeds on 12-bit SOF0; setup_decode rejects != 8-bit
     let mut hdr12 = strip0.as_slice().to_vec();
@@ -1889,6 +1897,9 @@ fn test_jpeg_region_completion() {
     impl CodecIoContext for ReadErrIo {
         fn read_raw_at(&mut self, _offset: u64, _buf: &mut [u8]) -> TiffResult<usize> {
             Err(TiffError::from(std::io::Error::other("read boom")))
+        }
+        fn strile_count(&self) -> u64 {
+            1
         }
         fn strile_offset(&mut self, _index: u64) -> TiffResult<u64> {
             Ok(64)

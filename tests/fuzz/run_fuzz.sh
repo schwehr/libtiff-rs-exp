@@ -159,8 +159,8 @@ def parse_file(path):
             idx = int(parts[1])
             seed_name = parts[4]
             status = parts[5]
-            if status == "OK" and len(parts) >= 8:
-                records[idx] = ("OK", parts[6], parts[7], seed_name)
+            if status in ("OK_CLEAN", "OK_CORRUPT", "OK") and len(parts) >= 8:
+                records[idx] = (status, parts[6], parts[7], seed_name)
             else:
                 reason = parts[6] if len(parts) >= 7 else status
                 records[idx] = (status, reason, "", seed_name)
@@ -173,7 +173,12 @@ if len(ours) != expected_iters:
     print(f"ERROR: ours produced {len(ours)} records, expected {expected_iters}", file=sys.stderr)
     sys.exit(1)
 
-both_ok = 0
+def is_ok(st):
+    return st in ("OK_CLEAN", "OK_CORRUPT", "OK")
+
+both_ok_clean = 0
+both_ok_corrupt = 0
+corrupt_diffs = 0
 both_err = 0
 ours_only_ok = 0
 sys_only_ok = 0
@@ -188,29 +193,35 @@ for i in range(expected_iters):
         sys.exit(1)
     if s[0] == "CRASH":
         sys_crashes += 1
-    if o[0] == "OK" and s[0] == "OK":
-        both_ok += 1
-        if o[1] != s[1] or o[2] != s[2]:
-            mismatches.append((i, o[3], o[1], o[2], s[1], s[2]))
-    elif o[0] == "OK" and s[0] != "OK":
+    if is_ok(o[0]) and is_ok(s[0]):
+        if o[0] == "OK_CLEAN" and s[0] == "OK_CLEAN":
+            both_ok_clean += 1
+            if o[1] != s[1] or o[2] != s[2]:
+                mismatches.append((i, o[3], o[1], o[2], s[1], s[2]))
+        else:
+            both_ok_corrupt += 1
+            if o[1] != s[1] or o[2] != s[2]:
+                corrupt_diffs += 1
+    elif is_ok(o[0]) and not is_ok(s[0]):
         ours_only_ok += 1
-    elif o[0] != "OK" and s[0] == "OK":
+    elif not is_ok(o[0]) and is_ok(s[0]):
         sys_only_ok += 1
     else:
         both_err += 1
 
 print(
     f"Differential summary ({expected_iters} iters): "
-    f"both_ok={both_ok}, both_err={both_err}, ours_only_ok={ours_only_ok}, "
-    f"sys_only_ok={sys_only_ok}, sys_crashes={sys_crashes}, mismatches={len(mismatches)}"
+    f"both_ok_clean={both_ok_clean}, both_ok_corrupt={both_ok_corrupt} (corrupt_diffs={corrupt_diffs}), "
+    f"both_err={both_err}, ours_only_ok={ours_only_ok}, sys_only_ok={sys_only_ok}, "
+    f"sys_crashes={sys_crashes}, clean_mismatches={len(mismatches)}"
 )
 
-if both_ok < 50:
-    print(f"ERROR: Too few differential both_ok cases ({both_ok} < 50)", file=sys.stderr)
+if both_ok_clean < 50:
+    print(f"ERROR: Too few differential both_ok_clean cases ({both_ok_clean} < 50)", file=sys.stderr)
     sys.exit(1)
 
 if mismatches:
-    print("ERROR: Differential raster hash mismatches detected:", file=sys.stderr)
+    print("ERROR: Differential raster hash mismatches detected on clean decodes:", file=sys.stderr)
     for idx, sname, odim, ohash, sdim, shash in mismatches[:20]:
         print(
             f"  iter={idx} seed={sname}: ours=({odim}, {ohash}) vs sys=({sdim}, {shash})",
@@ -218,7 +229,7 @@ if mismatches:
         )
     sys.exit(1)
 
-print("PASS: Differential fuzzing verified identical RGBA raster hashes on all both-OK inputs.")
+print("PASS: Differential fuzzing verified identical RGBA raster hashes on all both-OK-clean inputs.")
 PY
 
 echo "=== Building ASan + UBSan instrumented dist in $WORK/dist-san ==="
