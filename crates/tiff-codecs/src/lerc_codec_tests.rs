@@ -46,22 +46,9 @@ use tiff_io::tag_value::TagValue;
 use super::*;
 use crate::pipeline::TiffPipeline;
 use crate::registry::CodecRegistry;
-
-#[repr(C)]
-struct ZstdCCtx {
-    _private: [u8; 0],
-}
-
-extern "C" {
-    fn ZSTD_createCCtx() -> *mut ZstdCCtx;
-    fn ZSTD_freeCCtx(cctx: *mut ZstdCCtx) -> usize;
-    fn ZSTD_compressStream(
-        zcs: *mut ZstdCCtx,
-        output: *mut ZstdOutBuffer,
-        input: *mut ZstdInBuffer,
-    ) -> usize;
-    fn ZSTD_endStream(zcs: *mut ZstdCCtx, output: *mut ZstdOutBuffer) -> usize;
-}
+use crate::zstd_codec::ffi::{
+    ZstdCCtx, ZSTD_compressStream, ZSTD_createCCtx, ZSTD_endStream, ZSTD_freeCCtx,
+};
 
 struct ZstdCCtxGuard(*mut ZstdCCtx);
 

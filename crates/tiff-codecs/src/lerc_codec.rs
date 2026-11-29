@@ -25,7 +25,7 @@
 //! ESRI LERC compression codec (`COMPRESSION_LERC = 34887`), backed by system `libLerc` 4.1.0,
 //! `zlib`, and `libzstd`.
 
-use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void, CStr};
+use std::ffi::{c_int, c_uint, c_void, CStr};
 use std::ptr;
 
 use tiff_core::alloc::AllocTracker;
@@ -42,6 +42,11 @@ use tiff_io::field::{codec_fields_for_scheme, FieldDescriptor};
 
 use crate::codec::{check_out_capacity, ChunkInfo, CompressionBombGuard, CompressionCodec};
 use crate::zlib_raw::{zlib_compress_into, zlib_decompress_bounded, ZLIB_DEFAULT_COMPRESSION};
+use crate::zstd_codec::ffi::{
+    ZstdDCtx, ZstdInBuffer, ZstdOutBuffer, ZSTD_compress, ZSTD_compressBound, ZSTD_createDCtx,
+    ZSTD_decompressStream, ZSTD_freeDCtx, ZSTD_getErrorName, ZSTD_getFrameContentSize,
+    ZSTD_isError, ZSTD_maxCLevel, ZSTD_CONTENTSIZE_ERROR, ZSTD_CONTENTSIZE_UNKNOWN,
+};
 
 #[cfg(test)]
 #[path = "lerc_codec_tests.rs"]
@@ -52,8 +57,6 @@ const LERC_DEFAULT_ZSTD_LEVEL: i32 = 9;
 const LERC_INFO_LEN: usize = 11;
 const LERC_MAGIC: &[u8; 6] = b"Lerc2 ";
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
-const ZSTD_CONTENTSIZE_UNKNOWN: u64 = u64::MAX;
-const ZSTD_CONTENTSIZE_ERROR: u64 = u64::MAX - 1;
 const ZSTD_STAGE_LEN: usize = 16 * 1024;
 
 // Indices into `lerc_getBlobInfo`'s `infoArray` matching `<Lerc_types.h>`.
@@ -119,25 +122,6 @@ impl LercDataType {
     }
 }
 
-#[repr(C)]
-struct ZstdInBuffer {
-    src: *const c_void,
-    size: usize,
-    pos: usize,
-}
-
-#[repr(C)]
-struct ZstdOutBuffer {
-    dst: *mut c_void,
-    size: usize,
-    pos: usize,
-}
-
-#[repr(C)]
-struct ZstdDCtx {
-    _private: [u8; 0],
-}
-
 extern "C" {
     fn lerc_computeCompressedSizeForVersion(
         p_data: *const c_void,
@@ -190,26 +174,6 @@ extern "C" {
         data_type: c_uint,
         p_data: *mut c_void,
     ) -> c_uint;
-
-    fn ZSTD_maxCLevel() -> c_int;
-    fn ZSTD_compressBound(src_size: usize) -> usize;
-    fn ZSTD_compress(
-        dst: *mut c_void,
-        dst_capacity: usize,
-        src: *const c_void,
-        src_size: usize,
-        compression_level: c_int,
-    ) -> usize;
-    fn ZSTD_getFrameContentSize(src: *const c_void, src_size: usize) -> c_ulonglong;
-    fn ZSTD_isError(result: usize) -> c_uint;
-    fn ZSTD_getErrorName(result: usize) -> *const c_char;
-    fn ZSTD_createDCtx() -> *mut ZstdDCtx;
-    fn ZSTD_freeDCtx(dctx: *mut ZstdDCtx) -> usize;
-    fn ZSTD_decompressStream(
-        dctx: *mut ZstdDCtx,
-        output: *mut ZstdOutBuffer,
-        input: *mut ZstdInBuffer,
-    ) -> usize;
 }
 
 struct ZstdDCtxGuard(*mut ZstdDCtx);

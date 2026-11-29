@@ -50,91 +50,106 @@ const DEFAULT_WINDOW_LOG_MAX: u32 = 27;
 /// Default compression bomb ratio limit (accommodates legitimate uniform strips under Zstd RLE blocks).
 const DEFAULT_MAX_BOMB_RATIO: u64 = 100_000;
 
-mod ffi {
+pub(crate) mod ffi {
     use std::ffi::{c_char, c_int, c_uint, c_void};
     use std::marker::{PhantomData, PhantomPinned};
 
     /// Opaque handle representing `ZSTD_CCtx`.
     #[repr(C)]
-    pub(super) struct ZstdCCtx {
+    pub(crate) struct ZstdCCtx {
         _data: [u8; 0],
         _marker: PhantomData<(*mut u8, PhantomPinned)>,
     }
 
     /// Opaque handle representing `ZSTD_DCtx`.
     #[repr(C)]
-    pub(super) struct ZstdDCtx {
+    pub(crate) struct ZstdDCtx {
         _data: [u8; 0],
         _marker: PhantomData<(*mut u8, PhantomPinned)>,
     }
 
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
-    pub(super) struct ZstdInBuffer {
-        pub(super) src: *const c_void,
-        pub(super) size: usize,
-        pub(super) pos: usize,
+    pub(crate) struct ZstdInBuffer {
+        pub(crate) src: *const c_void,
+        pub(crate) size: usize,
+        pub(crate) pos: usize,
     }
 
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
-    pub(super) struct ZstdOutBuffer {
-        pub(super) dst: *mut c_void,
-        pub(super) size: usize,
-        pub(super) pos: usize,
+    pub(crate) struct ZstdOutBuffer {
+        pub(crate) dst: *mut c_void,
+        pub(crate) size: usize,
+        pub(crate) pos: usize,
     }
 
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
-    pub(super) struct ZstdBounds {
-        pub(super) _error: usize,
-        pub(super) lower_bound: c_int,
-        pub(super) upper_bound: c_int,
+    pub(crate) struct ZstdBounds {
+        pub(crate) _error: usize,
+        pub(crate) lower_bound: c_int,
+        pub(crate) upper_bound: c_int,
     }
 
-    pub(super) const ZSTD_C_COMPRESSION_LEVEL: c_int = 100;
-    pub(super) const ZSTD_D_WINDOW_LOG_MAX: c_int = 100;
-    pub(super) const ZSTD_RESET_SESSION_ONLY: c_int = 1;
+    pub(crate) const ZSTD_C_COMPRESSION_LEVEL: c_int = 100;
+    pub(crate) const ZSTD_D_WINDOW_LOG_MAX: c_int = 100;
+    pub(crate) const ZSTD_RESET_SESSION_ONLY: c_int = 1;
 
-    pub(super) const ZSTD_CONTENTSIZE_UNKNOWN: u64 = u64::MAX;
-    pub(super) const ZSTD_CONTENTSIZE_ERROR: u64 = u64::MAX - 1;
-    pub(super) const ZSTD_ERROR_FRAME_PARAMETER_WINDOW_TOO_LARGE: c_int = 16;
+    pub(crate) const ZSTD_CONTENTSIZE_UNKNOWN: u64 = u64::MAX;
+    pub(crate) const ZSTD_CONTENTSIZE_ERROR: u64 = u64::MAX - 1;
+    pub(crate) const ZSTD_ERROR_FRAME_PARAMETER_WINDOW_TOO_LARGE: c_int = 16;
 
     extern "C" {
-        pub(super) fn ZSTD_versionNumber() -> c_uint;
-        pub(super) fn ZSTD_isError(code: usize) -> c_uint;
-        pub(super) fn ZSTD_getErrorName(code: usize) -> *const c_char;
-        pub(super) fn ZSTD_getErrorCode(function_result: usize) -> c_int;
-        pub(super) fn ZSTD_compressBound(src_size: usize) -> usize;
-        pub(super) fn ZSTD_minCLevel() -> c_int;
-        pub(super) fn ZSTD_maxCLevel() -> c_int;
+        pub(crate) fn ZSTD_versionNumber() -> c_uint;
+        pub(crate) fn ZSTD_isError(code: usize) -> c_uint;
+        pub(crate) fn ZSTD_getErrorName(code: usize) -> *const c_char;
+        pub(crate) fn ZSTD_getErrorCode(function_result: usize) -> c_int;
+        pub(crate) fn ZSTD_compressBound(src_size: usize) -> usize;
+        pub(crate) fn ZSTD_compress(
+            dst: *mut c_void,
+            dst_capacity: usize,
+            src: *const c_void,
+            src_size: usize,
+            compression_level: c_int,
+        ) -> usize;
+        pub(crate) fn ZSTD_minCLevel() -> c_int;
+        pub(crate) fn ZSTD_maxCLevel() -> c_int;
 
-        pub(super) fn ZSTD_createCCtx() -> *mut ZstdCCtx;
-        pub(super) fn ZSTD_freeCCtx(cctx: *mut ZstdCCtx) -> usize;
-        pub(super) fn ZSTD_CCtx_setParameter(
+        pub(crate) fn ZSTD_createCCtx() -> *mut ZstdCCtx;
+        pub(crate) fn ZSTD_freeCCtx(cctx: *mut ZstdCCtx) -> usize;
+        pub(crate) fn ZSTD_CCtx_setParameter(
             cctx: *mut ZstdCCtx,
             param: c_int,
             value: c_int,
         ) -> usize;
-        pub(super) fn ZSTD_compress2(
+        pub(crate) fn ZSTD_compress2(
             cctx: *mut ZstdCCtx,
             dst: *mut c_void,
             dst_capacity: usize,
             src: *const c_void,
             src_size: usize,
         ) -> usize;
+        #[cfg(test)]
+        pub(crate) fn ZSTD_compressStream(
+            zcs: *mut ZstdCCtx,
+            output: *mut ZstdOutBuffer,
+            input: *mut ZstdInBuffer,
+        ) -> usize;
+        #[cfg(test)]
+        pub(crate) fn ZSTD_endStream(zcs: *mut ZstdCCtx, output: *mut ZstdOutBuffer) -> usize;
 
-        pub(super) fn ZSTD_createDCtx() -> *mut ZstdDCtx;
-        pub(super) fn ZSTD_freeDCtx(dctx: *mut ZstdDCtx) -> usize;
-        pub(super) fn ZSTD_DCtx_reset(dctx: *mut ZstdDCtx, reset: c_int) -> usize;
-        pub(super) fn ZSTD_DCtx_setParameter(
+        pub(crate) fn ZSTD_createDCtx() -> *mut ZstdDCtx;
+        pub(crate) fn ZSTD_freeDCtx(dctx: *mut ZstdDCtx) -> usize;
+        pub(crate) fn ZSTD_DCtx_reset(dctx: *mut ZstdDCtx, reset: c_int) -> usize;
+        pub(crate) fn ZSTD_DCtx_setParameter(
             dctx: *mut ZstdDCtx,
             param: c_int,
             value: c_int,
         ) -> usize;
-        pub(super) fn ZSTD_dParam_getBounds(d_param: c_int) -> ZstdBounds;
-        pub(super) fn ZSTD_getFrameContentSize(src: *const c_void, src_size: usize) -> u64;
-        pub(super) fn ZSTD_decompressStream(
+        pub(crate) fn ZSTD_dParam_getBounds(d_param: c_int) -> ZstdBounds;
+        pub(crate) fn ZSTD_getFrameContentSize(src: *const c_void, src_size: usize) -> u64;
+        pub(crate) fn ZSTD_decompressStream(
             zds: *mut ZstdDCtx,
             output: *mut ZstdOutBuffer,
             input: *mut ZstdInBuffer,
