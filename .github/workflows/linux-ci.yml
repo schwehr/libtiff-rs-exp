@@ -1,0 +1,281 @@
+name: Linux CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  rust-and-capi:
+    name: Rust & C/C++ ABI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install system libraries and toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            clang \
+            pkg-config \
+            python3 \
+            libtiff-dev \
+            libtiff-tools \
+            zlib1g-dev \
+            libdeflate-dev \
+            libzstd-dev \
+            liblzma-dev \
+            libjpeg-dev \
+            libwebp-dev \
+            liblerc-dev \
+            libjbig-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check workspace hygiene
+        run: ./scripts/check_hygiene.sh
+
+      - name: Run Rust tests and rustdoc checks
+        run: |
+          rustc -vV
+          cargo --version
+          cargo test --workspace
+          cargo test --doc --workspace
+          cargo test -p tiff-codecs --no-default-features
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+      - name: Build release libraries and run C/C++ ABI + ASan/UBSan suite
+        run: |
+          ./scripts/build_release_libs.sh release
+          ./tests/c_abi/run_tests.sh
+
+      - name: Verify LINK_JBIG=0 release build
+        run: |
+          tmp_nojbig="$(mktemp -d)"
+          trap 'rm -rf "$tmp_nojbig"' EXIT
+          LINK_JBIG=0 DIST_DIR="$tmp_nojbig" ./scripts/build_release_libs.sh release
+
+  debian-abi-and-downstream:
+    name: LibTIFF 4.7.2 ABI & Downstream Consumers (Debian forky)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container:
+      image: debian:forky
+      options: --cap-add=SYS_PTRACE
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      LIBTIFF_RS_CC: /usr/lib/llvm-22/bin/clang
+      CLANG: /usr/lib/llvm-22/bin/clang
+      CLANGXX: /usr/lib/llvm-22/bin/clang++
+    steps:
+      - name: Install system libraries, toolchains, and downstream consumers
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            git \
+            build-essential \
+            dpkg-dev \
+            binutils \
+            pkg-config \
+            diffutils \
+            coreutils \
+            clang-22 \
+            libclang-rt-22-dev \
+            libtiff-dev \
+            libtiff6 \
+            libtiffxx6 \
+            libtiff-tools \
+            zlib1g-dev \
+            libdeflate-dev \
+            libzstd-dev \
+            liblzma-dev \
+            libjpeg-dev \
+            libwebp-dev \
+            liblerc-dev \
+            libjbig-dev \
+            imagemagick \
+            libgeotiff-dev \
+            gdal-bin \
+            python3-gdal \
+            proj-data \
+            python3 \
+            python3-pil \
+            python3-numpy
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust 1.96.1 toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain 1.96.1 --component clippy
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Run hygiene, clippy, rustdoc, and Rust test suites
+        run: |
+          rustc -vV
+          cargo --version
+          ./scripts/check_hygiene.sh
+          cargo clippy --workspace --all-targets -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+          cargo test --workspace
+          cargo test --doc --workspace
+          cargo test -p tiff-codecs --no-default-features
+
+      - name: Build release libraries and verify LibTIFF 4.7.2 ABI parity
+        run: |
+          ./scripts/build_release_libs.sh release
+          ./scripts/verify_abi.sh
+          ./tests/c_abi/run_tests.sh
+
+      - name: Test ImageMagick 7 downstream drop-in
+        run: ./tests/downstream/test_imagemagick.sh
+
+      - name: Test libgeotiff downstream drop-in
+        run: ./tests/downstream/test_libgeotiff.sh
+
+      - name: Test GDAL downstream drop-in
+        run: ./tests/downstream/test_gdal.sh
+
+      - name: Test Pillow downstream drop-in
+        run: ./tests/downstream/test_pillow.sh
+
+      - name: Test libtiff CLI tools (tiffinfo & tiffcp)
+        run: ./tests/downstream/test_tiff_tools.sh
+
+      - name: Test OpenCV, Leptonica, and VisionWorkbench harnesses + ASan/UBSan
+        run: ./tests/downstream/run_harnesses.sh
+
+  fuzz:
+    name: Differential & ASan/UBSan Fuzzing (Debian forky)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: debian:forky
+      options: --cap-add=SYS_PTRACE
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      LIBTIFF_RS_CC: /usr/lib/llvm-22/bin/clang
+      CLANG: /usr/lib/llvm-22/bin/clang
+      CLANGXX: /usr/lib/llvm-22/bin/clang++
+    steps:
+      - name: Install system libraries and toolchains
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            git \
+            build-essential \
+            dpkg-dev \
+            binutils \
+            pkg-config \
+            coreutils \
+            python3 \
+            clang-22 \
+            libclang-rt-22-dev \
+            libtiff-dev \
+            libtiff6 \
+            libtiffxx6 \
+            zlib1g-dev \
+            libdeflate-dev \
+            libzstd-dev \
+            liblzma-dev \
+            libjpeg-dev \
+            libwebp-dev \
+            liblerc-dev \
+            libjbig-dev
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust 1.96.1 toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain 1.96.1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build release libraries and run C API differential + ASan/UBSan fuzzer
+        run: |
+          ./scripts/build_release_libs.sh release
+          ./tests/fuzz/run_fuzz.sh
+
+  coverage:
+    name: 98% Coverage Gate (Debian forky)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: debian:forky
+      options: --cap-add=SYS_PTRACE
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      LIBTIFF_RS_CC: /usr/lib/llvm-22/bin/clang
+      CC: /usr/lib/llvm-22/bin/clang
+      CXX: /usr/lib/llvm-22/bin/clang++
+      MIN_COV: "98"
+    steps:
+      - name: Install system libraries and toolchains
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            git \
+            build-essential \
+            dpkg-dev \
+            binutils \
+            pkg-config \
+            coreutils \
+            python3 \
+            clang-22 \
+            libclang-rt-22-dev \
+            llvm-22 \
+            libtiff-dev \
+            libtiff6 \
+            libtiffxx6 \
+            libtiff-tools \
+            zlib1g-dev \
+            libdeflate-dev \
+            libzstd-dev \
+            liblzma-dev \
+            libjpeg-dev \
+            libwebp-dev \
+            liblerc-dev \
+            libjbig-dev
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust 1.96.1 toolchain with llvm-tools
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain 1.96.1 --component llvm-tools
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Enforce >=98% line and region coverage
+        run: ./scripts/coverage.sh
