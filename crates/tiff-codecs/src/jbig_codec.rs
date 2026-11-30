@@ -164,6 +164,8 @@ mod imp {
         xmax: c_ulong,
         ymax: c_ulong,
         dmax: c_int,
+        // Present in patched libjbig builds; unused padding for older builds.
+        maxmem: usize,
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -175,12 +177,13 @@ mod imp {
         assert!(offset_of!(JbgEncState, file) == 160);
         assert!(offset_of!(JbgEncState, comment_len) == 184);
 
-        assert!(size_of::<JbgDecState>() == 1320);
+        assert!(size_of::<JbgDecState>() == 1328);
         assert!(align_of::<JbgDecState>() == 8);
         assert!(offset_of!(JbgDecState, planes) == 24);
         assert!(offset_of!(JbgDecState, xmax) == 1296);
         assert!(offset_of!(JbgDecState, ymax) == 1304);
         assert!(offset_of!(JbgDecState, dmax) == 1312);
+        assert!(offset_of!(JbgDecState, maxmem) == 1320);
     };
 
     extern "C" {
@@ -206,6 +209,29 @@ mod imp {
         fn jbg_dec_free(s: *mut JbgDecState);
         fn jbg_strerror(errnum: c_int) -> *const c_char;
         fn jbg_newlen(bie: *mut u8, len: usize) -> c_int;
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn decoder_init_does_not_overwrite_adjacent_memory() {
+        #[repr(C)]
+        struct GuardedState {
+            state: JbgDecState,
+            guard: [u8; 32],
+        }
+
+        // SAFETY: All-zero storage is valid for the C state prior to initialization.
+        let state = unsafe { MaybeUninit::<JbgDecState>::zeroed().assume_init() };
+        let mut guarded = GuardedState {
+            state,
+            guard: [0xa5; 32],
+        };
+        // SAFETY: The decoder state is initialized and freed exactly once.
+        unsafe {
+            jbg_dec_init(&mut guarded.state);
+            jbg_dec_free(&mut guarded.state);
+        }
+        assert_eq!(guarded.guard, [0xa5; 32]);
     }
 
     pub(super) struct JbgEncGuard {
